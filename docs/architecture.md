@@ -1,62 +1,79 @@
-# 系统架构与模块设计
+# 系统架构与代码组织
 
-ImageStitcher 采用标准 `src` 布局与清晰的职责分层，将“原始多视野 2D/3D 拼接”和“单张已拼接大图后处理去缝”解耦为两个独立的零权重纯物理子包，并通过统一的清单校验层与命令行入口对外暴露服务。
+`ImageStitcher` 采用标准 Python `src` 布局，核心设计原则只有三条：
+1. **职责单一、文件名见名知意**：每个文件只管拼接流水线里的一个环节，不把几千行代码堆成一团；
+2. **模态策略集中管理**：荧光、无标记定量相位、透射明场的差异全部收口到 `modality.py` 一张表里，不在各模块里到处藏隐晦判断；
+3. **零外部模型权重，CPU / CUDA 同一套代码**：所有计算基于 PyTorch、SciPy、OpenCV 数值算子，3D 融合按 Z 轴分块流式执行，压低显存与内存占用。
 
 ---
 
-## 1. 模块职责划分
+## 1. 模块清单与职责
 
-| 层级 / 文件 | 职责说明 |
+### 顶层接口与契约层（`src/image_stitcher/`）
+
+| 文件 | 负责什么 |
 | :--- | :--- |
-| `inference.py` & `src/image_stitcher/cli.py` | 顶层 CLI 入口与文件夹级 TIFF 批处理运行器，自动解析 `stitch_context.json` 并写出 ImageJ 兼容 TIFF 与 `.stitch_report.json` |
-| `src/image_stitcher/catalog.py` | 统一算法目录发现（扫描 `*/algorithm.json`）、线程安全生命周期状态机 `Algorithm` 与高层 Python 函数入口 |
-| `src/image_stitcher/manifest.py` | AlgoHub 兼容的 `named_arrays_v1` 契约校验（参数范围、输入/输出轴与位深、NaN/Inf 拦截与错误脱敏） |
-| `tile_stitching/grid_layout.py` | **阶段 0**：光栅/蛇形/逆顺螺旋标称坐标生成、视野解包、输出位深量化与最大全覆盖内接矩形裁切 |
-| `tile_stitching/flatfield_correction.py` | **阶段 1 & 3.5**：成像模态自动识别、手动/自动暗角估计、稀疏暗背景重叠比值暗角与无标记偶基底重叠差分碗面求解 |
-| `tile_stitching/registration_3d.py` | **阶段 2**：GPU/CPU 2D/3D DoG/梯度 FFT-NCC、2D Immerkaer 噪声估计、解析 Legendre 固定孔径亚像素 RBNCC 与扫描拓扑评分 |
-| `tile_stitching/pose_optimization.py` | **阶段 3**：2D/3D 各向异性四级多尺度 Huber IRLS 弹簧网络全局位姿图平差 |
-| `tile_stitching/photometry_equalizer.py` | **阶段 4**：荧光/明场乘性对数增益图拉普拉斯求解与无标记 3D Z 平滑逐层加性基线均衡 |
-| `tile_stitching/seam_blending.py` | **阶段 5**：升余弦羽化、自适应重叠淡入淡出、归一化卷积多频段拉普拉斯金字塔与幺正傅里叶能量守恒 C² 屏蔽泊松融合 |
-| `tile_stitching/pipeline.py` | 串联阶段 0~5 的主流程编排器，输出统一 `outputs / scalars / diagnostics` 结构 |
-| `mosaic_seam_removal/grid_detector.py` | 查看器黑边剥离、对数域一维差分梳状谱基频节距检测、倍频/亚谐波消歧与接缝羽化宽度估计 |
-| `mosaic_seam_removal/shading_solver.py` | 周期盒式宏观参考提取、标准单元共享暗角映射、虚拟分块 MRF 增益均衡与二维调和跨缝消痕 |
+| `inference.py` & `cli.py` | 命令行入口与文件夹级 TIFF 批处理（支持自动读 `stitch_context.json`、自然排序、写出 ImageJ 兼容 TIFF 与 `.stitch_report.json`） |
+| `catalog.py` | 扫描发现包内算法清单，提供线程安全的 `Algorithm` 生命周期封装（`init / run / release`）及高层函数 `stitch_tiles` / `remove_mosaic_seams` |
+| `manifest.py` | 运行前后的硬校验：参数类型与范围检查、数组维度/位深/字节序校验、NaN/Inf 拦截以及异常信息路径脱敏 |
+
+### 多视野 2D/3D 拼接核心（`src/image_stitcher/tile_stitching/`）
+
+| 阶段 | 文件 | 负责什么 |
+| :---: | :--- | :--- |
+| **策略中心** | `modality.py` | 定义 `fluorescence` / `quantitative_phase` / `brightfield` 三类模态、自动判别规则，以及 `ModalityPolicy` 策略表 |
+| **阶段 0** | `grid_layout.py` | 计算光栅、蛇形、逆/顺时针中心螺旋的标称坐标，处理图块解包、输出位深回写与最大无黑边内接矩形裁切 |
+| **阶段 1 & 3.5** | `flatfield_correction.py` | 阶段 1 平场/暗角/加性碗面初校正，以及阶段 3.5 基于重叠区比值（暗背景共聚焦）与重叠区差分（无标记定量相位）的样本无关精修 |
+| **阶段 2** | `registration_3d.py` | 快速粗 FFT-NCC 拓扑评分（供 `scan_order="auto"`），以及全分辨率 2D/3D DoG-FFT-NCC + Immerkaer 噪声 + Legendre 亚像素 RBNCC 精配准 |
+| **阶段 3** | `pose_optimization.py` | 2D / 3D 各向异性四级多尺度 Huber IRLS 弹簧网络全局平差（空视野由载物台弱弹簧拉住不漂移） |
+| **阶段 4** | `photometry_equalizer.py` | 荧光/明场乘性对数增益图拉普拉斯求解；无标记 3D 数据 Z 轴平滑逐层加性基线均衡（支持内部就地更新省内存） |
+| **阶段 5** | `seam_blending.py` | 升余弦羽化、自适应重叠淡入淡出、归一化卷积多频段金字塔，以及单遍合流 Z-chunk 能量守恒 C² 屏蔽泊松融合 |
+| **总编排** | `pipeline.py` | 按顺序把阶段 0 到阶段 5 串起来，管理中间大数组释放并返回统一的 `outputs / scalars / diagnostics` |
+
+### 单图盲去缝模块（`src/image_stitcher/mosaic_seam_removal/`）
+
+| 文件 | 负责什么 |
+| :--- | :--- |
+| `grid_detector.py` | 剥离查看器黑边，在对数域一维差分梳状谱上搜索亚像素网格周期、首缝偏移与接缝羽化宽度 |
+| `shading_solver.py` | 周期盒式宏观参考提取、标准单元暗角映射、接缝两侧斜率补偿 MRF 分块均衡、切向阶跃抵消与二维调和插值 |
+| `pipeline.py` | 串联单图去缝流程，支持灰度及 RGB 图像 |
 
 ---
 
-## 2. 六阶段多视野拼接数据流
+## 2. 多视野拼接全流程
 
 ```mermaid
 flowchart TD
-    IN["输入: 2D/3D 视野集合 tiles (N, Y, X) 或 (N, Z, Y, X)"] --> S0["阶段 0: 边缘预裁切 + 模态自动判别 + 四向扫描拓扑判别 (grid_layout.py)"]
-    S0 --> S1["阶段 1: 多模态平场暗角 / 加性背景碗面初校正 (flatfield_correction.py)"]
-    S1 --> S2["阶段 2: GPU/CPU 2D/3D 尺度不变 DoG/梯度 FFT-NCC + 亚像素 RBNCC (registration_3d.py)"]
-    S2 --> S3["阶段 3: 2D/3D 多尺度 Huber IRLS 弹簧网络全局位姿平差 (pose_optimization.py)"]
-    S3 --> BRANCH{"稀疏暗背景荧光 或 无标记定量相位?"}
-    BRANCH -- "是 (有效配准边 >= 2)" --> S35["阶段 3.5: 样本无关重叠比值暗角 / 偶基底差分碗面精修 (flatfield_correction.py)"]
-    BRANCH -- "否 (宽场/明场/手动平场)" --> S4
+    IN["输入: 2D/3D 视野集合 (N, Y, X) 或 (N, Z, Y, X)"] --> S0["阶段 0: 预裁边 + 模态自动识别 (modality.py) + 扫描拓扑判别 (grid_layout.py)"]
+    S0 --> S1["阶段 1: 乘性暗角或加性碗面初校正 (flatfield_correction.py)"]
+    S1 --> S2["阶段 2: 2D/3D 尺度不变 DoG/梯度 FFT-NCC + 亚像素 RBNCC 配准 (registration_3d.py)"]
+    S2 --> S3["阶段 3: 2D/3D 多尺度 Huber 弹簧网络全局位姿平差 (pose_optimization.py)"]
+    S3 --> CHECK{"稀疏暗背景共聚焦 或 无标记定量相位?"}
+    CHECK -- "是 (有效配准边 >= 2)" --> S35["阶段 3.5: 利用重叠区几何精修样本无关暗角 / 偶基底碗面 (flatfield_correction.py)"]
+    CHECK -- "否 (宽场 / 明场 / 手动平场)" --> S4
     S35 --> S4["阶段 4: 乘性对数增益 或 Z 平滑逐层加性基线均衡 (photometry_equalizer.py)"]
-    S4 --> S5["阶段 5: 羽化 / 多频段金字塔 / 幺正傅里叶能量守恒 C2 屏蔽泊松融合 (seam_blending.py)"]
-    S5 --> POST["暗底回加 + 智能边角中位数填充 + 可选最大内接矩形裁切 + 原位深量化"]
+    S4 --> S5["阶段 5: 羽化 / 多频段金字塔 / 单遍 Z-chunk 能量守恒屏蔽泊松融合 (seam_blending.py)"]
+    S5 --> POST["按模态回加暗底或中位数补边 + 可选无黑边裁切 + 原位深输出"]
     POST --> OUT["输出: outputs.image + scalars + diagnostics"]
 ```
 
 ---
 
-## 3. 单张已拼接大图盲去缝数据流
+## 3. 单图盲去缝流程
 
 ```mermaid
 flowchart TD
-    M_IN["输入: 含暗角方格与十字接缝的单张拼接图 (Y, X) 或 (Y, X, C)"] --> M1["步骤 1: 自动剥离查看器黑边 + 对数域差分梳状谱检测亚像素节距 (grid_detector.py)"]
-    M1 --> M2["步骤 2: 周期盒式宏观参考 + 标准单元共享暗角曲面逆补偿 (shading_solver.py)"]
-    M2 --> M3["步骤 3: 接缝两侧斜率补偿外推 + 虚拟分块 2D MRF 光度均衡 (shading_solver.py)"]
-    M3 --> M4["步骤 4: 切向升余弦阶跃抵消 + 高低频分离二维调和十字路口插值 (shading_solver.py)"]
-    M4 --> M_OUT["输出: 消缝图像 + 可选 shading_field + 跨缝能量降幅标量"]
+    M_IN["输入: 已合并但残留网格暗角与十字黑缝的单张大图"] --> M1["步骤 1: 自动去黑边 + 对数域差分梳状谱检出亚像素周期节距 (grid_detector.py)"]
+    M1 --> M2["步骤 2: 提取宏观无纹波参考场 + 逆补偿共享周期暗角曲面 (shading_solver.py)"]
+    M2 --> M3["步骤 3: 接缝两侧线性外推扣生物斜率 + 虚拟分块 MRF 增益均衡 (shading_solver.py)"]
+    M3 --> M4["步骤 4: 切向升余弦消 1-px 阶跃 + 高低频分离二维调和抹平十字黑缝 (shading_solver.py)"]
+    M4 --> M_OUT["输出: 修复后图像 + 可选暗角场 + 跨缝能量降幅"]
 ```
 
 ---
 
-## 4. 显存与性能工程保障
+## 4. 速度与资源控制设计
 
-- **按 Z 轴自适应流式分块**：三维多频段融合（`multiband`）与屏蔽泊松融合（`poisson`）均先在二维空间预计算各视野覆盖掩膜与权重金字塔，随后按显存预算对 Z 层动态分块送入 GPU 计算。实测 `65 × 2506 × 2496 float32` 全卷在 RTX 5090 上峰值显存仅 **2.75 GB**（多频段仅 **2.23 GB**），杜绝大模型显存溢出。
-- **双通道统一输入与零权重部署**：所有算法均基于 PyTorch / SciPy / OpenCV 纯数值算子实现，无需下载任何神经网络权重文件，同一套代码透明运行于 `cpu` 与 `cuda:0`。
-- **完整可追溯诊断字典**：每次执行均在 `diagnostics` 中返回精确位姿、单边 RBNCC/PSR、闭环残差、平场系数、光度增益/逐层偏置及拓扑判别得分，CLI 模式同步落盘 `.stitch_report.json` 以便复现审计。
+- **自动拓扑判别轻量化**：`scan_order="auto"` 只需要判断扫描顺序，不需要跑完整亚像素精化。`score_scan_topology` 会先按需抽层（3D 最多抽 5 层）并等比例缩放到 `<= 512 px`，只跑粗 FFT-NCC 峰值打分，把 3×3 大图的拓扑搜索从 80 多秒压到 3 秒级，同时完全不影响后续正式的全分辨率精配准。
+- **泊松融合单遍 Z-chunk 合流**：`_assemble_poisson_zyx` 不再先把整卷多频段结果落回 CPU 内存，而是在同一个 Z-chunk 循环内，把每个视野切片只上传 GPU 一次，同时算出该批切片的多频段基线和梯度场，并复用预先算好的 2D DCT-II 相位表与特征值分母。这样既省掉了整卷中间体内存（实测降耗约 50%），又把 65 层大卷峰值显存稳稳压在 ~2.1–2.8 GB。
+- **主内存防冗余拷贝**：阶段 3.5 重算平场前主动释放旧副本；阶段 4 在内部副本上执行就地光度均衡（`inplace=True`），在不改动调用方原数组的前提下省去整套三维体的二次拷贝。

@@ -135,7 +135,7 @@ def test_docs_showcase_assets_mermaid_and_zero_broken_markdown_links() -> None:
     assert (REPO_ROOT / "tmp" / ".gitkeep").is_file()
 
     docs_dir = REPO_ROOT / "docs"
-    for name in ("README.md", "architecture.md", "algorithm_principles.md", "benchmark_report.md"):
+    for name in ("README.md", "user_guide.md", "architecture.md", "algorithm_principles.md", "benchmark_report.md"):
         assert (docs_dir / name).is_file(), f"缺少技术文档 docs/{name}"
 
     arch_text = (docs_dir / "architecture.md").read_text(encoding="utf-8")

@@ -17,7 +17,14 @@ import cv2
 import numpy as np
 from scipy.ndimage import gaussian_filter, grey_closing, grey_opening, map_coordinates
 
-SUPPORTED_MODALITIES = ("auto", "fluorescence", "quantitative_phase", "brightfield")
+from .modality import (
+    MODALITY_BRIGHTFIELD,
+    MODALITY_QUANTITATIVE_PHASE,
+    SUPPORTED_MODALITIES,
+    detect_imaging_modality,
+    get_modality_policy,
+)
+
 SUPPORTED_VIGNETTING_MODES = (
     "auto",
     "circular",
@@ -52,55 +59,6 @@ def _project_lateral(tile: np.ndarray) -> np.ndarray:
     if arr.ndim == 2:
         return arr
     raise ValueError(f"输入视野维度必须为 2D (Y, X) 或 3D (Z, Y, X)，当前为 {arr.shape}")
-
-
-def detect_imaging_modality(tiles: list[np.ndarray] | np.ndarray) -> tuple[str, dict[str, float]]:
-    """根据多视野强度分布的偏度、符号与动态范围自动判别成像模态。"""
-    planes = [_project_lateral(t) for t in tiles]
-    # 确定性等距下采样，确保大尺寸视野（如 2048x2048）也能毫秒级完成统计
-    samples = []
-    for p in planes:
-        step_y = max(1, p.shape[0] // 128)
-        step_x = max(1, p.shape[1] // 128)
-        samples.append(p[::step_y, ::step_x].ravel())
-    vals = np.concatenate(samples).astype(np.float64)
-
-    v_min = float(np.min(vals))
-    v_max = float(np.max(vals))
-    p1, p10, p50, p90, p99 = [float(x) for x in np.percentile(vals, [1.0, 10.0, 50.0, 90.0, 99.0])]
-    std = float(np.std(vals))
-    rel_std = std / max(abs(p50), 1e-6)
-    upper_tail = max(p99 - p50, 0.0)
-    lower_tail = max(p50 - p1, 0.0)
-
-    first_dtype = np.asarray(tiles[0]).dtype
-    stats = {
-        "min": v_min,
-        "p1": p1,
-        "p10": p10,
-        "p50": p50,
-        "p90": p90,
-        "p99": p99,
-        "max": v_max,
-        "std": std,
-        "rel_std": rel_std,
-    }
-
-    # 1. 存在负值有符号相位，或浮点数组围绕非零介质基底（如水折射率 1.333）窄幅双极性波动 -> 定量相位/折射率
-    if v_min < -1e-4:
-        return "quantitative_phase", stats
-    if first_dtype.kind == "f" and abs(p50) > 0.1 and rel_std < 0.08:
-        return "quantitative_phase", stats
-
-    # 2. 透射明场：高亮度均匀背景叠加暗吸收细胞，分布呈明显负偏态（下尾远大于上尾）
-    if v_max > 0.0 and p50 > 0.35 * v_max and lower_tail > 1.6 * max(upper_tail, 1e-6):
-        return "brightfield", stats
-
-    # 3. 16 位整数偏移编码的定量相位/折射率（高直流偏置 + 窄对称波动）
-    if p50 > 1000.0 and rel_std < 0.04 and upper_tail < 1.8 * max(lower_tail, 1e-6):
-        return "quantitative_phase", stats
-
-    return "fluorescence", stats
 
 
 def _design_matrix(u: np.ndarray, v: np.ndarray, basis: str) -> tuple[np.ndarray, np.ndarray]:
@@ -836,14 +794,9 @@ def estimate_vignetting(
         raise ValueError("所有输入视野必须具有相同的横向尺寸 (Y, X)")
 
     detected_modality, mod_stats = detect_imaging_modality(planes) if modality == "auto" else (modality, {})
-    resolved_mode = mode
-    if mode == "auto":
-        if detected_modality == "quantitative_phase":
-            resolved_mode = "additive_polynomial"
-        elif detected_modality == "brightfield":
-            resolved_mode = "ellipsoidal"
-        else:
-            resolved_mode = "polynomial"
+    policy = get_modality_policy(detected_modality)
+    # mode="auto" 时直接查询当前模态的显式策略表，避免隐式分支散落
+    resolved_mode = policy.default_vignetting_mode if mode == "auto" else mode
 
     ones = np.ones((h, w), dtype=np.float32)
     zeros = np.zeros((h, w), dtype=np.float32)
@@ -857,7 +810,7 @@ def estimate_vignetting(
         if df.shape != (h, w):
             df = cv2.resize(df, (w, h), interpolation=cv2.INTER_LINEAR)
 
-        if detected_modality == "quantitative_phase" or resolved_mode == "additive_polynomial":
+        if detected_modality == MODALITY_QUANTITATIVE_PHASE or resolved_mode == "additive_polynomial":
             bowl = (ff - float(np.mean(ff))).astype(np.float32)
             return VignettingProfile(
                 shading=ones,
@@ -935,7 +888,7 @@ def estimate_vignetting(
         )
 
     # 荧光与透射明场乘性照明暗角分支
-    is_brightfield = detected_modality == "brightfield"
+    is_brightfield = detected_modality == MODALITY_BRIGHTFIELD
     if dark_field is not None:
         df = _project_lateral(dark_field)
         dark_offset = cv2.resize(df, (w, h), interpolation=cv2.INTER_LINEAR) if df.shape != (h, w) else df
@@ -1114,7 +1067,7 @@ def apply_vignetting_correction(tile: np.ndarray, profile: VignettingProfile) ->
         raise ValueError(f"输入视野维度必须为 2D 或 3D，当前为 {arr.shape}")
 
     inv_s = compute_vignetting_factor(profile)
-    if profile.modality == "brightfield" and float(np.max(np.abs(profile.dark_offset))) < 1e-6:
+    if profile.modality == MODALITY_BRIGHTFIELD and float(np.max(np.abs(profile.dark_offset))) < 1e-6:
         if arr.ndim == 2:
             return (arr * inv_s).astype(np.float32)
         if arr.ndim == 3:

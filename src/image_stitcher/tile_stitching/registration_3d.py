@@ -12,9 +12,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import cv2
 import numpy as np
 import torch
 import torch.nn.functional as F
+
+from .modality import get_modality_policy
 
 
 @dataclass(frozen=True)
@@ -110,7 +113,8 @@ def _extract_strip_features(
         device=device, dtype=torch.float32
     )
 
-    if modality in {"fluorescence", "brightfield"}:
+    # 根据显式模态策略决定是否转换至对数域（荧光线性化乘性暗角，明场线性化光密度；定量相位保持线性双极性）
+    if get_modality_policy(modality).use_log_registration:
         flat = sub.reshape(-1)
         stride = max(1, flat.numel() // 131072)
         sample = flat[::stride]
@@ -752,6 +756,117 @@ def register_pair_3d_rbncc(
     return shift_dz, shift_dy, shift_dx, float(np.clip(best_rbncc, 0.0, 1.0)), float(top_psr), int(best_area), True
 
 
+def _coarse_pair_ncc_score(
+    tile_i: np.ndarray,
+    tile_j: np.ndarray,
+    nominal_dy: float,
+    nominal_dx: float,
+    *,
+    modality: str,
+    max_shift_px: float,
+    device: str = "cpu",
+) -> float:
+    """仅做粗粒度 FFT-NCC 峰值评估（跳过亚像素精化），专供扫描拓扑自动判别使用。"""
+    vi = _as_zyx_float32(tile_i)
+    vj = _as_zyx_float32(tile_j)
+    _, h, w = vi.shape
+
+    w0_y = int(round(max(0.0, nominal_dy)))
+    w0_x = int(round(max(0.0, nominal_dx)))
+    w1_y = int(round(min(float(h), float(h) + nominal_dy)))
+    w1_x = int(round(min(float(w), float(w) + nominal_dx)))
+    ov_h = w1_y - w0_y
+    ov_w = w1_x - w0_x
+    if ov_h < 8 or ov_w < 8:
+        return 0.0
+
+    rad_xy = max(1, int(np.ceil(max_shift_px)))
+    yi0, yi1 = w0_y, w1_y
+    xi0, xi1 = w0_x, w1_x
+    nom_yj0 = int(round(w0_y - nominal_dy))
+    nom_xj0 = int(round(w0_x - nominal_dx))
+    yj0 = max(0, nom_yj0 - rad_xy)
+    yj1 = min(h, nom_yj0 + ov_h + rad_xy)
+    xj0 = max(0, nom_xj0 - rad_xy)
+    xj1 = min(w, nom_xj0 + ov_w + rad_xy)
+
+    min_t_y = max(6, int(round(ov_h * 0.50)))
+    min_t_x = max(6, int(round(ov_w * 0.50)))
+    cap_y = min(rad_xy, max(2, ov_h // 4))
+    cap_x = min(rad_xy, max(2, ov_w // 4))
+    need_top = min(cap_y, max(0, rad_xy - (nom_yj0 - yj0)))
+    need_bot = min(cap_y, max(0, rad_xy - (yj1 - (nom_yj0 + ov_h))))
+    need_left = min(cap_x, max(0, rad_xy - (nom_xj0 - xj0)))
+    need_right = min(cap_x, max(0, rad_xy - (xj1 - (nom_xj0 + ov_w))))
+
+    avail_y = max(0, ov_h - min_t_y)
+    avail_x = max(0, ov_w - min_t_x)
+    if (need_top + need_bot) > avail_y and (need_top + need_bot) > 0:
+        sy_sc = avail_y / float(need_top + need_bot)
+        trim_top, trim_bot = int(np.floor(need_top * sy_sc)), int(np.floor(need_bot * sy_sc))
+    else:
+        trim_top, trim_bot = need_top, need_bot
+    if (need_left + need_right) > avail_x and (need_left + need_right) > 0:
+        sx_sc = avail_x / float(need_left + need_right)
+        trim_left, trim_right = int(np.floor(need_left * sx_sc)), int(np.floor(need_right * sx_sc))
+    else:
+        trim_left, trim_right = need_left, need_right
+    trim_top, trim_bot = max(1, trim_top), max(1, trim_bot)
+    trim_left, trim_right = max(1, trim_left), max(1, trim_right)
+
+    ty0, ty1 = trim_top, ov_h - trim_bot
+    tx0, tx1 = trim_left, ov_w - trim_right
+    if (ty1 - ty0) < 6 or (tx1 - tx0) < 6:
+        return 0.0
+
+    min_dim = min(h, w)
+    if modality == "quantitative_phase":
+        sigma_fine = 0.80 if min_dim <= 384 else 1.2
+        sigma_coarse = float(np.clip(min(ov_h, ov_w) / 5.0, 4.0, 11.0))
+    else:
+        sigma_fine = 0.65 if min_dim <= 512 else 0.90
+        sigma_coarse = float(np.clip(min(ov_h, ov_w) / 5.0, 3.2, 10.0))
+
+    narrow_overlap = min(ov_h, ov_w) < 40
+    dev = torch.device(device)
+    with torch.no_grad():
+        _, gya, gxa, doga, noise_a = _extract_strip_features(
+            vi, yi0, yi1, xi0, xi1, modality=modality, sigma_fine=sigma_fine, sigma_coarse=sigma_coarse, device=dev
+        )
+        _, gyb, gxb, dogb, noise_b = _extract_strip_features(
+            vj, yj0, yj1, xj0, xj1, modality=modality, sigma_fine=sigma_fine, sigma_coarse=sigma_coarse, device=dev
+        )
+        noise_sigma = max(0.5 * (noise_a + noise_b), 1e-8)
+
+        if narrow_overlap:
+            ty_c, sy_c = gya[:, ty0:ty1, tx0:tx1], gyb
+            tx_c, sx_c = gxa[:, ty0:ty1, tx0:tx1], gxb
+            if sy_c.shape[1] < ty_c.shape[1] or sy_c.shape[2] < ty_c.shape[2]:
+                return 0.0
+            eps_c = float(ty_c.numel()) * float(max(0.8 * noise_sigma, 1e-7)) ** 2
+            ncc_map = 0.5 * (
+                _fft_exact_ncc_3d(sy_c, ty_c, eps_var=eps_c, align_z=False)
+                + _fft_exact_ncc_3d(sx_c, tx_c, eps_var=eps_c, align_z=False)
+            )
+        else:
+            tmpl_c, srch_c = doga[:, ty0:ty1, tx0:tx1], dogb
+            if srch_c.shape[1] < tmpl_c.shape[1] or srch_c.shape[2] < tmpl_c.shape[2]:
+                return 0.0
+            eps_c = float(tmpl_c.numel()) * float(max(1.5 * noise_sigma, 1e-7)) ** 2
+            ncc_map = _fft_exact_ncc_3d(srch_c, tmpl_c, eps_var=eps_c, align_z=False)
+
+        _, oy, ox = ncc_map.shape
+        ys_idx = torch.arange(oy, device=dev, dtype=torch.float32)
+        xs_idx = torch.arange(ox, device=dev, dtype=torch.float32)
+        sdy_grid = (float(yi0 + ty0) - (float(yj0) + ys_idx))[:, None] - float(nominal_dy)
+        sdx_grid = (float(xi0 + tx0) - (float(xj0) + xs_idx))[None, :] - float(nominal_dx)
+        valid_xy = (sdy_grid * sdy_grid + sdx_grid * sdx_grid) <= float(max_shift_px + 1.0) ** 2
+        if not bool(valid_xy.any().item()):
+            return 0.0
+        peak = float(ncc_map[0][valid_xy].max().item())
+        return float(np.clip(peak, 0.0, 1.0))
+
+
 def score_scan_topology(
     tiles: list[np.ndarray],
     positions_yx: np.ndarray,
@@ -759,38 +874,70 @@ def score_scan_topology(
     modality: str,
     max_shift_px: float,
     device: str = "cpu",
+    max_eval_dim: int = 512,
 ) -> float:
-    """快速评估某组候选网格拓扑坐标的平均相邻互相关得分，用于自动判别光栅/蛇形/螺旋顺序。"""
-    n = len(tiles)
-    first = _as_zyx_float32(tiles[0])
-    z_dim, h, w = first.shape
-    # 三维数据仅抽取代表性的最多 5 层快速打分，兼顾准确性与速度
-    z_indices = np.linspace(0, z_dim - 1, min(z_dim, 5), dtype=int)
-    sub_tiles = [_as_zyx_float32(t)[z_indices] for t in tiles]
+    """快速评估候选扫描拓扑的平均相邻互相关得分（自动降采样 + 纯粗 FFT-NCC，零亚像素冗余开销）。
 
-    min_area = max(64, int(0.05 * h * w))
+    此函数仅用于 `scan_order="auto"` 判别光栅/蛇形/逆顺螺旋顺序，不会改变后续正式配准的全分辨率精度。
+    """
+    n = len(tiles)
+    first = np.asarray(tiles[0])
+    is_3d = first.ndim == 3
+    z_dim = first.shape[0] if is_3d else 1
+    h, w = first.shape[-2], first.shape[-1]
+    z_indices = np.linspace(0, z_dim - 1, min(z_dim, 5), dtype=int)
+
+    def _sample_z_planes(tile: np.ndarray) -> np.ndarray:
+        """先按 z_indices 抽层再转 float32，避免为 65+ 层三维体整卷拷贝无用焦面。"""
+        arr = np.asarray(tile)
+        if arr.ndim == 3:
+            return np.asarray(arr[z_indices], dtype=np.float32)
+        return np.asarray(arr, dtype=np.float32)[None, :, :]
+
+    # 视野边长超过 max_eval_dim 时做等比例区域降采样，大幅缩短 3x3 以上大图的拓扑搜索耗时
+    max_hw = max(h, w)
+    if max_hw > max_eval_dim:
+        scale = float(max_eval_dim) / float(max_hw)
+        dh = max(32, int(round(h * scale)))
+        dw = max(32, int(round(w * scale)))
+        sy_eff = float(dh) / float(h)
+        sx_eff = float(dw) / float(w)
+        sub_tiles = [
+            np.stack(
+                [cv2.resize(plane, (dw, dh), interpolation=cv2.INTER_AREA) for plane in _sample_z_planes(t)],
+                axis=0,
+            )
+            for t in tiles
+        ]
+        pos_s = np.column_stack([positions_yx[:, 0] * sy_eff, positions_yx[:, 1] * sx_eff])
+        shift_s = max(4.0, float(max_shift_px) * max(sy_eff, sx_eff))
+        eh, ew = dh, dw
+    else:
+        sub_tiles = [_sample_z_planes(t) for t in tiles]
+        pos_s = positions_yx
+        shift_s = float(max_shift_px)
+        eh, ew = h, w
+
+    min_area = max(64, int(0.05 * eh * ew))
     scores: list[float] = []
     for i in range(n):
         for j in range(i + 1, n):
-            nom_dy = float(positions_yx[j, 0] - positions_yx[i, 0])
-            nom_dx = float(positions_yx[j, 1] - positions_yx[i, 1])
-            ov_h = min(h, h + nom_dy) - max(0.0, nom_dy)
-            ov_w = min(w, w + nom_dx) - max(0.0, nom_dx)
-            if ov_h < 10 or ov_w < 10 or (ov_h * ov_w) < min_area:
+            nom_dy = float(pos_s[j, 0] - pos_s[i, 0])
+            nom_dx = float(pos_s[j, 1] - pos_s[i, 1])
+            ov_h = min(eh, eh + nom_dy) - max(0.0, nom_dy)
+            ov_w = min(ew, ew + nom_dx) - max(0.0, nom_dx)
+            if ov_h < 8 or ov_w < 8 or (ov_h * ov_w) < min_area:
                 continue
-            _, _, _, rbncc, _, _, _ = register_pair_3d_rbncc(
+            sc = _coarse_pair_ncc_score(
                 sub_tiles[i],
                 sub_tiles[j],
                 nom_dy,
                 nom_dx,
                 modality=modality,
-                align_z=False,
-                max_shift_px=max_shift_px,
-                min_overlap_px=8,
-                min_rbncc=0.05,
+                max_shift_px=shift_s,
                 device=device,
             )
-            scores.append(rbncc)
+            scores.append(sc)
     return float(np.mean(scores)) if scores else 0.0
 
 

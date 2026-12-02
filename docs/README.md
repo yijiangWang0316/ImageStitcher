@@ -1,10 +1,11 @@
-# ImageStitcher 技术文档索引
+# ImageStitcher 文档目录
 
-本目录收录 ImageStitcher 的完整工程架构、数学原理、实测基准报告与高分辨率视觉对比图集：
+按阅读目的直接选对应的文档即可：
 
-| 文档 | 内容摘要 |
+| 文档 | 适合谁看 / 里面写了什么 |
 | :--- | :--- |
-| [architecture.md](architecture.md) | 整体包结构、六阶段拼接与单图去缝的数据流 Mermaid 流程图、契约校验体系与扩展指南 |
-| [algorithm_principles.md](algorithm_principles.md) | 多模态平场/偶基底碗面、Immerkaer + Legendre 3D RBNCC、Huber 位姿图、幺正傅里叶能量守恒屏蔽泊松融合的完整数学推导，以及与 SVI Huygens 的逐阶段对比 |
-| [benchmark_report.md](benchmark_report.md) | 无标记 3D PGT、SVI 官方 Abberior 3×3 共聚焦、宽场 5 阶段基准、单图盲去缝及 6 项极端压力测试的定量指标与可视化对比 |
-| [showcase/README.md](showcase/README.md) | 全部 7 张实测高分辨率对比截图的索引与解读说明 |
+| **[使用手册（user_guide.md）](user_guide.md)** | **第一次上手必看**。按荧光、共聚焦、3D PGT 无标记、明场给出选参速查表，手把手演示命令行与 Python 调用、报告怎么看、拼歪或有缝怎么排查。 |
+| **[系统架构（architecture.md）](architecture.md)** | 想读代码或二次开发看这篇。说明包结构、各文件职责、`modality.py` 模态策略如何贯穿全流程，以及 Z-chunk 显存与内存控制思路。 |
+| **[算法原理（algorithm_principles.md）](algorithm_principles.md)** | 关心底层物理和数学细节看这篇。按“实际问题 → 原因 → 解法与公式”的顺序讲清每一步算法，并客观对比商业软件 SVI Huygens。 |
+| **[实测报告（benchmark_report.md）](benchmark_report.md)** | 关心速度、显存和量化指标看这篇。记录了真实 3D PGT、Abberior 3×3 共聚焦、宽场基准、单图去缝和 6 项压力测试的完整数据。 |
+| **[效果画廊（showcase/README.md）](showcase/README.md)** | 集中查看 7 张高分辨率实测对比截图及看图要点。 |

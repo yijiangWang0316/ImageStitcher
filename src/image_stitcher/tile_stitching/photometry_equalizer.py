@@ -15,6 +15,7 @@ from typing import Any
 import numpy as np
 from scipy.ndimage import map_coordinates
 
+from .modality import get_modality_policy
 from .registration_3d import PairRegistration
 
 SUPPORTED_PHOTOMETRY_MODES = ("auto", "multiplicative", "additive", "additive_per_slice", "none")
@@ -326,10 +327,11 @@ def equalize_photometry(
 
     resolved = mode
     if mode == "auto":
-        if modality == "quantitative_phase":
-            resolved = "additive_per_slice" if (is_3d and tile_list[0].shape[0] > 1) else "additive"
-        else:
-            resolved = "multiplicative"
+        # 按显式模态策略表选择 2D 或 3D 默认光度/基线模型
+        policy = get_modality_policy(modality)
+        resolved = (
+            policy.default_photometry_3d if (is_3d and tile_list[0].shape[0] > 1) else policy.default_photometry_2d
+        )
 
     if resolved == "none":
         return PhotometryResult(
@@ -354,10 +356,32 @@ def equalize_photometry(
 def apply_photometry(
     tiles: list[np.ndarray] | np.ndarray,
     photometry: PhotometryResult,
+    *,
+    inplace: bool = False,
 ) -> list[np.ndarray]:
-    """将求解出的每视野乘性增益 g_i 或加性偏置 b_i 应用到视野集合。"""
+    """将求解出的每视野乘性增益 g_i 或加性偏置 b_i 应用到视野集合。
+
+    当 `inplace=True` 且输入元素已经是内部生成的 float32 数组时，直接就地修改，
+    避免为大体积三维栈（如 4×65×1920×1920）额外拷贝数 GB 主内存。
+    """
     out: list[np.ndarray] = []
     for k, tile in enumerate(tiles):
+        if inplace and isinstance(tile, np.ndarray) and tile.dtype == np.float32 and tile.flags.writeable:
+            arr = tile
+            if photometry.mode == "multiplicative":
+                arr *= float(photometry.gains[k])
+            elif photometry.mode == "additive_per_slice" and arr.ndim == 3:
+                arr += photometry.offsets[k][:, None, None]
+            elif photometry.mode != "none":
+                off_val = (
+                    float(np.mean(photometry.offsets[k]))
+                    if photometry.offsets.ndim > 1
+                    else float(photometry.offsets[k])
+                )
+                arr += off_val
+            out.append(arr)
+            continue
+
         arr = np.asarray(tile, dtype=np.float32)
         if photometry.mode == "none":
             out.append(arr)

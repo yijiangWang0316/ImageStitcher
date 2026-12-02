@@ -9,9 +9,14 @@ from scipy.ndimage import gaussian_filter, map_coordinates
 
 from image_stitcher import stitch_tiles
 from image_stitcher.tile_stitching import (
+    MODALITY_BRIGHTFIELD,
+    MODALITY_FLUORESCENCE,
+    MODALITY_POLICIES,
+    MODALITY_QUANTITATIVE_PHASE,
     build_nominal_grid_positions,
     compute_penalty_and_clip,
     estimate_vignetting,
+    get_modality_policy,
 )
 
 
@@ -468,3 +473,29 @@ def test_poisson_gradient_blending_overlap_bowl_and_noise_continuity() -> None:
     std_r = _hf_std(out_n[12:116, 150:200])
     assert 0.85 <= (std_r / std_l) <= 1.15, f"亚像素移位导致右视野高频噪声衰减: {std_r:.2e} vs {std_l:.2e}"
     assert 0.85 <= (std_m / std_l) <= 1.15, f"重叠中点高频噪声方差凹陷: {std_m:.2e} vs {std_l:.2e}"
+
+
+def test_modality_policy_table_and_input_immutability() -> None:
+    """验证显式模态策略表完整性，以及主流程就地内存优化绝不修改调用方原始输入数组。"""
+    assert set(MODALITY_POLICIES) == {
+        MODALITY_FLUORESCENCE,
+        MODALITY_QUANTITATIVE_PHASE,
+        MODALITY_BRIGHTFIELD,
+    }
+    assert get_modality_policy(MODALITY_FLUORESCENCE).use_log_registration is True
+    assert get_modality_policy(MODALITY_QUANTITATIVE_PHASE).use_log_registration is False
+    assert get_modality_policy(MODALITY_QUANTITATIVE_PHASE).default_photometry_3d == "additive_per_slice"
+    assert get_modality_policy(MODALITY_BRIGHTFIELD).default_fill_mode == "median"
+    with pytest.raises(ValueError):
+        get_modality_policy("unknown_modality")
+
+    # 确认 float32 输入数组传入后不会被阶段 4 就地均衡意外改写
+    rng = np.random.default_rng(11)
+    tiles = [(1.333 + rng.normal(0.0, 3e-4, size=(64, 64))).astype(np.float32) for _ in range(4)]
+    snapshots = [t.copy() for t in tiles]
+    res = stitch_tiles(tiles, grid_shape=(2, 2), overlap=0.25, blend_mode="poisson", device="cpu")
+    assert res["diagnostics"]["modality"] == MODALITY_QUANTITATIVE_PHASE
+    assert "定量相位" in res["diagnostics"]["modality_label"]
+    for orig, snap in zip(tiles, snapshots, strict=True):
+        assert np.array_equal(orig, snap)
+

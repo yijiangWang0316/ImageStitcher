@@ -19,7 +19,6 @@ import numpy as np
 
 from .flatfield_correction import (
     apply_vignetting_correction,
-    detect_imaging_modality,
     estimate_additive_bowl_from_overlaps,
     estimate_vignetting,
     estimate_vignetting_from_overlaps,
@@ -31,6 +30,12 @@ from .grid_layout import (
     infer_grid_shape,
     largest_inscribed_valid_bbox,
     unpack_tiles,
+)
+from .modality import (
+    MODALITY_FLUORESCENCE,
+    MODALITY_QUANTITATIVE_PHASE,
+    detect_imaging_modality,
+    get_modality_policy,
 )
 from .photometry_equalizer import apply_photometry, equalize_photometry
 from .pose_optimization import optimize_pose_graph
@@ -102,8 +107,9 @@ def run_tile_stitching(
         tile_list = raw_tiles
     tile_hw = (tile_list[0].shape[-2], tile_list[0].shape[-1])
 
-    # 阶段 0b：自动识别成像模态（荧光 / 无标记定量相位折射率 / 透射明场）
+    # 阶段 0b：自动识别成像模态，并取出该模态对应的显式物理策略配置（详见 modality.py）
     resolved_modality, mod_stats = detect_imaging_modality(tile_list) if modality == "auto" else (modality, {})
+    modality_policy = get_modality_policy(resolved_modality)
 
     # 阶段 0c：构建标称载物台坐标，并在 scan_order="auto" 时执行四向拓扑互相关竞争判别
     topology_check: dict[str, Any] = {"requested_scan_order": scan_order}
@@ -256,7 +262,7 @@ def run_tile_stitching(
 
         # 阶段 3.5：利用刚求解出的亚像素重叠几何，对暗背景稀疏荧光与无标记定量相位做样本无关平场/碗面精修
         if (
-            resolved_modality == "fluorescence"
+            resolved_modality == MODALITY_FLUORESCENCE
             and bool(vig_profile.diagnostics.get("sparse_dark_bg", False))
             and flat_field is None
             and vignetting_mode != "none"
@@ -271,9 +277,11 @@ def run_tile_stitching(
                 normalization=shading_normalization,
                 bounds=shading_bounds,
             )
+            # 先释放旧副本再重新校正，避免两份大三维体同时驻留主内存
+            del corrected_tiles
             corrected_tiles = [apply_vignetting_correction(t, vig_profile) for t in tile_list]
         elif (
-            resolved_modality == "quantitative_phase"
+            resolved_modality == MODALITY_QUANTITATIVE_PHASE
             and vig_profile.correction_kind == "additive"
             and flat_field is None
             and vignetting_mode != "none"
@@ -285,6 +293,7 @@ def run_tile_stitching(
                 modality=resolved_modality,
                 normalization=shading_normalization,
             )
+            del corrected_tiles
             corrected_tiles = [apply_vignetting_correction(t, vig_profile) for t in tile_list]
     else:
         links = (
@@ -307,7 +316,7 @@ def run_tile_stitching(
         clipped_links = 0
         pose_diag = {"num_links": len(links), "valid_links": sum(1 for lk in links if lk.valid)}
 
-    # 阶段 4：模态感知全局光度增益或加性逐层基线均衡
+    # 阶段 4：模态感知全局光度增益或加性逐层基线均衡（就地修改内部副本，绝不修改调用方原数组且省去整卷内存拷贝）
     if equalize_exposure and n_tiles > 1:
         phot = equalize_photometry(
             corrected_tiles,
@@ -316,7 +325,7 @@ def run_tile_stitching(
             mode=photometry_mode,
             modality=resolved_modality,
         )
-        equalized_tiles = apply_photometry(corrected_tiles, phot)
+        equalized_tiles = apply_photometry(corrected_tiles, phot, inplace=True)
         gains = phot.gains
         offsets = phot.offsets
         phot_rms = phot.residual_rms
@@ -337,6 +346,7 @@ def run_tile_stitching(
         pyramid_levels=pyramid_levels,
         device=device,
     )
+    del equalized_tiles, corrected_tiles
 
     covered = weight_map > 1e-6
     # 荧光乘性模式下按需加回估计的相机暗底基座
@@ -351,9 +361,9 @@ def run_tile_stitching(
         else:
             canvas_float = np.where(covered, canvas_float + pedestal_scalar, canvas_float)
 
-    # 无标记定量折射率（如 1.333）与明场未覆盖边角自动回填背景中位数，防止出现 0 值黑边悬崖
+    # 按模态策略决定未覆盖边角的默认填充（定量折射率与明场填中位数避免黑边悬崖，荧光填 0）
     use_median_fill = (fill_mode == "median") or (
-        fill_mode == "auto" and resolved_modality in {"quantitative_phase", "brightfield"}
+        fill_mode == "auto" and modality_policy.default_fill_mode == "median"
     )
     if use_median_fill and not bool(covered.all()):
         sample_plane = canvas_float[canvas_float.shape[0] // 2] if canvas_float.ndim == 3 else canvas_float
@@ -393,6 +403,7 @@ def run_tile_stitching(
             "version": "1.0.0",
             "device": device,
             "modality": resolved_modality,
+            "modality_label": modality_policy.label,
             "modality_stats": mod_stats,
             "border_crop_px": crop,
             "topology_check": topology_check,

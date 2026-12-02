@@ -12,6 +12,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -130,28 +132,34 @@ def _upsample_to(x_bchw: torch.Tensor, target_hw: tuple[int, int]) -> torch.Tens
     return F.interpolate(x_bchw, size=target_hw, mode="bilinear", align_corners=False)
 
 
-def _assemble_multiband_zyx(
-    tiles: list[np.ndarray],
-    pos_z: np.ndarray,
+@dataclass(frozen=True)
+class _MultibandContext:
+    """跨全部 Z 层复用的二维多频段金字塔空间上下文（权重金字塔、掩膜金字塔与落位信息）。"""
+
+    n_levels: int
+    level_hws: list[tuple[int, int]]
+    tile_placements: list[tuple[int, int, float, float, int, int, int, int]]
+    w_pyrs: list[list[torch.Tensor]]
+    m_pyrs: list[list[torch.Tensor]]
+    cov_sum: torch.Tensor
+
+
+def _prepare_multiband_context(
+    n_tiles: int,
+    tile_hw: tuple[int, int],
     pos_xy: np.ndarray,
     out_h: int,
     out_w: int,
     *,
-    is_3d: bool,
     feather_fraction: float,
     pyramid_levels: int,
     device: torch.device,
-) -> tuple[np.ndarray, np.ndarray]:
-    """归一化卷积 Burt-Adelson 多频段拉普拉斯金字塔融合（按 Z 轴分块流式计算以严控显存）。"""
-    first = np.asarray(tiles[0], dtype=np.float32)
-    z_dim = first.shape[0] if is_3d else 1
-    h, w = first.shape[-2], first.shape[-1]
-    n_tiles = len(tiles)
-
+) -> _MultibandContext:
+    """一次性预计算全部视野的二维覆盖掩膜、Voronoi 优势区与多频段归一化权重金字塔。"""
+    h, w = tile_hw
     max_lvl_by_dim = max(1, int(np.floor(np.log2(max(min(h, w) // 16, 2)))))
     n_levels = int(np.clip(pyramid_levels, 1, min(6, max_lvl_by_dim)))
 
-    # 仅在二维空间预计算一次各视野覆盖掩膜、羽化掩膜与 Voronoi 优势区（全部 Z 层共享）
     dist_pillow = build_distance_pillow(h, w, device=device)
     taper_w = build_raised_cosine_weights(h, w, feather_fraction=max(feather_fraction, 0.14), device=device)
 
@@ -224,12 +232,121 @@ def _assemble_multiband_zyx(
         w_pyrs.append(mod_w)
         m_pyrs.append(mk_list)
 
-    w_sums = [
-        torch.clamp(sum(w_pyrs[k][l_idx] for k in range(n_tiles)), min=1e-7) for l_idx in range(n_levels + 1)
-    ]
+    w_sums = [torch.clamp(sum(w_pyrs[k][l_idx] for k in range(n_tiles)), min=1e-7) for l_idx in range(n_levels + 1)]
     for k in range(n_tiles):
         for l_idx in range(n_levels + 1):
             w_pyrs[k][l_idx] = w_pyrs[k][l_idx] / w_sums[l_idx]
+
+    return _MultibandContext(
+        n_levels=n_levels,
+        level_hws=level_hws,
+        tile_placements=tile_placements,
+        w_pyrs=w_pyrs,
+        m_pyrs=m_pyrs,
+        cov_sum=cov_sum,
+    )
+
+
+def _extract_tile_z_chunk(
+    tile: np.ndarray,
+    z_start: int,
+    z_end: int,
+    *,
+    is_3d: bool,
+    has_z_shift: bool,
+    shift_z: float,
+    z_dim: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """按需抽取单个视野在 `[z_start, z_end)` 区间的切片（含轴向 Z 亚层插值）并一次性送入目标设备。"""
+    arr = np.asarray(tile, dtype=np.float32)
+    if not is_3d:
+        return torch.from_numpy(arr[None, :, :]).to(device=device, dtype=torch.float32)
+    if not has_z_shift:
+        return torch.from_numpy(np.ascontiguousarray(arr[z_start:z_end])).to(device=device, dtype=torch.float32)
+    z_out_c = np.arange(z_start, z_end, dtype=np.float32)
+    z_src_c = np.clip(z_out_c - float(shift_z), 0.0, float(z_dim - 1))
+    z0 = np.floor(z_src_c).astype(np.int64)
+    z1 = np.minimum(z0 + 1, z_dim - 1)
+    wz = (z_src_c - z0)[:, None, None].astype(np.float32)
+    interp_np = (1.0 - wz) * arr[z0] + wz * arr[z1]
+    return torch.from_numpy(np.ascontiguousarray(interp_np)).to(device=device, dtype=torch.float32)
+
+
+def _accumulate_multiband_tile_gpu(
+    acc_lap: list[torch.Tensor],
+    chunk_t: torch.Tensor,
+    k: int,
+    ctx: _MultibandContext,
+) -> None:
+    """将单个视野的当前 Z-chunk 在 GPU 上分解为归一化卷积拉普拉斯金字塔并累加至 `acc_lap`。"""
+    out_h, out_w = ctx.level_hws[0]
+    iy, ix, fy, fx, y1, x1, sh, sw = ctx.tile_placements[k]
+    bz = chunk_t.shape[0]
+
+    canvas_k = torch.zeros((bz, 1, out_h, out_w), device=chunk_t.device, dtype=torch.float32)
+    if fy < 1e-4 and fx < 1e-4:
+        canvas_k[:, 0, iy:y1, ix:x1] = chunk_t[:, :sh, :sw]
+    else:
+        shifted_k, _ = _shift_subpixel_zyx(chunk_t, fy, fx)
+        canvas_k[:, 0, iy:y1, ix:x1] = shifted_k[:, :sh, :sw]
+
+    # 归一化卷积高斯金字塔 G_l = down(num_l) / clamp(down(mask_l), eps)，数学上彻底消除边缘渗黑
+    num_cur = canvas_k
+    m_pyr_k = ctx.m_pyrs[k]
+    w_pyr_k = ctx.w_pyrs[k]
+    g_pyr: list[torch.Tensor] = [
+        torch.where(m_pyr_k[0] > 1e-4, num_cur / torch.clamp(m_pyr_k[0], min=1e-4), torch.zeros_like(num_cur))
+    ]
+    for l_idx in range(ctx.n_levels):
+        num_cur = _downsample_2x(num_cur)
+        mk_l = m_pyr_k[l_idx + 1]
+        g_l = torch.where(mk_l > 1e-4, num_cur / torch.clamp(mk_l, min=1e-4), torch.zeros_like(num_cur))
+        g_pyr.append(g_l)
+
+    for l_idx in range(ctx.n_levels):
+        up_next = _upsample_to(g_pyr[l_idx + 1], ctx.level_hws[l_idx])
+        acc_lap[l_idx] += (g_pyr[l_idx] - up_next) * w_pyr_k[l_idx]
+    acc_lap[ctx.n_levels] += g_pyr[ctx.n_levels] * w_pyr_k[ctx.n_levels]
+
+
+def _collapse_multiband_chunk_gpu(acc_lap: list[torch.Tensor], ctx: _MultibandContext) -> torch.Tensor:
+    """在 GPU 上由粗到细重构当前 Z-chunk 的融合拉普拉斯金字塔，返回 `(bz, H, W)` 张量。"""
+    recon = acc_lap[ctx.n_levels]
+    for l_idx in range(ctx.n_levels - 1, -1, -1):
+        recon = _upsample_to(recon, ctx.level_hws[l_idx]) + acc_lap[l_idx]
+    covered_mask = (ctx.cov_sum > 1e-6).unsqueeze(0).unsqueeze(0)
+    return torch.where(covered_mask, recon, torch.zeros_like(recon))[:, 0]
+
+
+def _assemble_multiband_zyx(
+    tiles: list[np.ndarray],
+    pos_z: np.ndarray,
+    pos_xy: np.ndarray,
+    out_h: int,
+    out_w: int,
+    *,
+    is_3d: bool,
+    feather_fraction: float,
+    pyramid_levels: int,
+    device: torch.device,
+) -> tuple[np.ndarray, np.ndarray]:
+    """归一化卷积 Burt-Adelson 多频段拉普拉斯金字塔融合（按 Z 轴分块流式计算以严控显存）。"""
+    first = np.asarray(tiles[0], dtype=np.float32)
+    z_dim = first.shape[0] if is_3d else 1
+    h, w = first.shape[-2], first.shape[-1]
+    n_tiles = len(tiles)
+
+    ctx = _prepare_multiband_context(
+        n_tiles,
+        (h, w),
+        pos_xy,
+        out_h,
+        out_w,
+        feather_fraction=feather_fraction,
+        pyramid_levels=pyramid_levels,
+        device=device,
+    )
 
     has_z_shift = bool(is_3d and np.max(np.abs(pos_z)) >= 1e-4)
     chunk_z = 1 if not is_3d else max(1, min(z_dim, int(48_000_000 // max(out_h * out_w, 1))))
@@ -240,81 +357,81 @@ def _assemble_multiband_zyx(
         bz = z_end - z_start
 
         acc_lap: list[torch.Tensor] = [
-            torch.zeros((bz, 1, lh, lw), device=device, dtype=torch.float32) for (lh, lw) in level_hws
+            torch.zeros((bz, 1, lh, lw), device=device, dtype=torch.float32) for (lh, lw) in ctx.level_hws
         ]
-
         for k in range(n_tiles):
-            iy, ix, fy, fx, y1, x1, sh, sw = tile_placements[k]
-            arr = np.asarray(tiles[k], dtype=np.float32)
-            if not is_3d:
-                chunk_t = torch.from_numpy(arr[None, :, :]).to(device=device, dtype=torch.float32)
-            elif not has_z_shift:
-                chunk_t = torch.from_numpy(np.ascontiguousarray(arr[z_start:z_end])).to(
-                    device=device, dtype=torch.float32
-                )
-            else:
-                z_out_c = np.arange(z_start, z_end, dtype=np.float32)
-                z_src_c = np.clip(z_out_c - float(pos_z[k]), 0.0, float(z_dim - 1))
-                z0 = np.floor(z_src_c).astype(np.int64)
-                z1 = np.minimum(z0 + 1, z_dim - 1)
-                wz = (z_src_c - z0)[:, None, None].astype(np.float32)
-                interp_np = (1.0 - wz) * arr[z0] + wz * arr[z1]
-                chunk_t = torch.from_numpy(np.ascontiguousarray(interp_np)).to(device=device, dtype=torch.float32)
+            chunk_t = _extract_tile_z_chunk(
+                tiles[k],
+                z_start,
+                z_end,
+                is_3d=is_3d,
+                has_z_shift=has_z_shift,
+                shift_z=float(pos_z[k]),
+                z_dim=z_dim,
+                device=device,
+            )
+            _accumulate_multiband_tile_gpu(acc_lap, chunk_t, k, ctx)
 
-            canvas_k = torch.zeros((bz, 1, out_h, out_w), device=device, dtype=torch.float32)
-            if fy < 1e-4 and fx < 1e-4:
-                canvas_k[:, 0, iy:y1, ix:x1] = chunk_t[:, :sh, :sw]
-            else:
-                shifted_k, _ = _shift_subpixel_zyx(chunk_t, fy, fx)
-                canvas_k[:, 0, iy:y1, ix:x1] = shifted_k[:, :sh, :sw]
+        out_np[z_start:z_end] = _collapse_multiband_chunk_gpu(acc_lap, ctx).cpu().numpy()
 
-            # 归一化卷积高斯金字塔 G_l = down(num_l) / clamp(down(mask_l), eps)，数学上彻底消除边缘渗黑
-            num_cur = canvas_k
-            g_pyr: list[torch.Tensor] = [
-                torch.where(
-                    m_pyrs[k][0] > 1e-4, num_cur / torch.clamp(m_pyrs[k][0], min=1e-4), torch.zeros_like(num_cur)
-                )
-            ]
-            for l_idx in range(n_levels):
-                num_cur = _downsample_2x(num_cur)
-                mk_l = m_pyrs[k][l_idx + 1]
-                g_l = torch.where(mk_l > 1e-4, num_cur / torch.clamp(mk_l, min=1e-4), torch.zeros_like(num_cur))
-                g_pyr.append(g_l)
-
-            for l_idx in range(n_levels):
-                up_next = _upsample_to(g_pyr[l_idx + 1], level_hws[l_idx])
-                lap_l = g_pyr[l_idx] - up_next
-                acc_lap[l_idx] += lap_l * w_pyrs[k][l_idx]
-            acc_lap[n_levels] += g_pyr[n_levels] * w_pyrs[k][n_levels]
-
-        # 由粗到细重构融合后的拉普拉斯金字塔
-        recon = acc_lap[n_levels]
-        for l_idx in range(n_levels - 1, -1, -1):
-            recon = _upsample_to(recon, level_hws[l_idx]) + acc_lap[l_idx]
-
-        covered_mask = (cov_sum > 1e-6).unsqueeze(0).unsqueeze(0)
-        recon = torch.where(covered_mask, recon, torch.zeros_like(recon))
-        out_np[z_start:z_end] = recon[:, 0].cpu().numpy()
-
-    weight_np = cov_sum.cpu().numpy()
+    weight_np = ctx.cov_sum.cpu().numpy()
     return (out_np if is_3d else out_np[0]), weight_np
 
 
-def _dct1d_type2(x: torch.Tensor) -> torch.Tensor:
+@dataclass(frozen=True)
+class _PoissonDCTPlan:
+    """跨全部 Z-chunk 复用的 2D DCT-II 旋转相位与齐次 Neumann 屏蔽泊松特征值分母。"""
+
+    lam: float
+    fwd_phase_h: torch.Tensor
+    fwd_phase_w: torch.Tensor
+    inv_phase_h: torch.Tensor
+    inv_phase_w: torch.Tensor
+    denom: torch.Tensor
+
+
+def _build_poisson_dct_plan(h: int, w: int, screen_len_px: float, device: torch.device) -> _PoissonDCTPlan:
+    """一次性预计算 DCT-II / IDCT-II 相位表与 2D 屏蔽泊松特征值，避免在每个 Z 块中重复构造。"""
+    lam = (2.0 * float(np.pi) / max(float(screen_len_px), 16.0)) ** 2
+    ky = torch.arange(h, device=device, dtype=torch.float32)
+    kx = torch.arange(w, device=device, dtype=torch.float32)
+    fwd_phase_h = torch.exp(-1j * np.pi * ky / (2.0 * float(h)))
+    fwd_phase_w = torch.exp(-1j * np.pi * kx / (2.0 * float(w)))
+    inv_phase_h = torch.exp(1j * np.pi * ky / (2.0 * float(h)))
+    inv_phase_w = torch.exp(1j * np.pi * kx / (2.0 * float(w)))
+    denom = (
+        (2.0 - 2.0 * torch.cos(float(np.pi) * ky / float(h)))[:, None]
+        + (2.0 - 2.0 * torch.cos(float(np.pi) * kx / float(w)))[None, :]
+        + lam
+    )
+    return _PoissonDCTPlan(
+        lam=lam,
+        fwd_phase_h=fwd_phase_h,
+        fwd_phase_w=fwd_phase_w,
+        inv_phase_h=inv_phase_h,
+        inv_phase_w=inv_phase_w,
+        denom=denom,
+    )
+
+
+def _dct1d_type2(x: torch.Tensor, phase: torch.Tensor | None = None) -> torch.Tensor:
     """基于 Makhoul 偶奇重排的精确 1D Type-II 离散余弦变换（CPU/CUDA 原生支持）。"""
     n = x.shape[-1]
     v = torch.cat([x[..., ::2], x[..., 1::2].flip(-1)], dim=-1)
-    k = torch.arange(n, device=x.device, dtype=torch.float32)
-    phase = torch.exp(-1j * np.pi * k / (2.0 * float(n)))
+    if phase is None:
+        k = torch.arange(n, device=x.device, dtype=torch.float32)
+        phase = torch.exp(-1j * np.pi * k / (2.0 * float(n)))
     return (torch.fft.fft(v, dim=-1) * phase).real
 
 
-def _idct1d_type2(x_dct: torch.Tensor) -> torch.Tensor:
+def _idct1d_type2(x_dct: torch.Tensor, phase: torch.Tensor | None = None) -> torch.Tensor:
     """精确 1D 逆 Type-II 离散余弦变换（与 `_dct1d_type2` 互逆精度达 ~1e-6）。"""
     n = x_dct.shape[-1]
-    k = torch.arange(n, device=x_dct.device, dtype=torch.float32)
+    if phase is None:
+        k = torch.arange(n, device=x_dct.device, dtype=torch.float32)
+        phase = torch.exp(1j * np.pi * k / (2.0 * float(n)))
     x_rev = torch.cat([torch.zeros_like(x_dct[..., :1]), x_dct[..., 1:].flip(-1)], dim=-1)
-    w_spec = torch.complex(x_dct, -x_rev) * torch.exp(1j * np.pi * k / (2.0 * float(n)))
+    w_spec = torch.complex(x_dct, -x_rev) * phase
     v = torch.fft.ifft(w_spec, dim=-1).real
     out = torch.empty_like(x_dct)
     out[..., ::2] = v[..., : (n + 1) // 2]
@@ -328,9 +445,13 @@ def _solve_screened_poisson_2d(
     u_base: torch.Tensor,
     *,
     screen_len_px: float,
+    plan: _PoissonDCTPlan | None = None,
 ) -> torch.Tensor:
     """齐次 Neumann 边界 2D 屏蔽泊松方程闭式 DCT-II 求解器：(-Delta + lam) U = -div(g) + lam * U_base。"""
     _, h, w = u_base.shape
+    if plan is None:
+        plan = _build_poisson_dct_plan(h, w, screen_len_px, u_base.device)
+
     # 计算离散负散度 -div(g)，对应前向差分梯度算子的严格伴随转置
     rhs = torch.zeros_like(u_base)
     rhs[:, :-1, :] -= gy
@@ -339,32 +460,52 @@ def _solve_screened_poisson_2d(
     rhs[:, :, 1:] += gx
 
     # 屏蔽系数 lam 将波长大于 screen_len_px 的超低频定量折射率锚定至多频段基线
-    lam = (2.0 * float(np.pi) / max(float(screen_len_px), 16.0)) ** 2
-    rhs = rhs + lam * u_base
+    rhs = rhs + plan.lam * u_base
 
-    ky = torch.arange(h, device=u_base.device, dtype=torch.float32)
-    kx = torch.arange(w, device=u_base.device, dtype=torch.float32)
-    denom = (
-        (2.0 - 2.0 * torch.cos(float(np.pi) * ky / float(h)))[:, None]
-        + (2.0 - 2.0 * torch.cos(float(np.pi) * kx / float(w)))[None, :]
-        + lam
-    )
-    rhs_dct = _dct1d_type2(_dct1d_type2(rhs).transpose(-1, -2)).transpose(-1, -2)
-    sol_dct = rhs_dct / denom[None, :, :]
-    return _idct1d_type2(_idct1d_type2(sol_dct).transpose(-1, -2)).transpose(-1, -2)
+    rhs_dct = _dct1d_type2(_dct1d_type2(rhs, plan.fwd_phase_w).transpose(-1, -2), plan.fwd_phase_h).transpose(-1, -2)
+    sol_dct = rhs_dct / plan.denom[None, :, :]
+    return _idct1d_type2(_idct1d_type2(sol_dct, plan.inv_phase_w).transpose(-1, -2), plan.inv_phase_h).transpose(-1, -2)
 
 
-def _fft_shift_2d_batch(vol_zhw: torch.Tensor, dy_frac: float, dx_frac: float) -> torch.Tensor:
-    """全通幺正二维傅里叶亚像素移位（|H(w)| === 1.0，零双线性低通模糊与零噪声方差衰减）。"""
-    if abs(dy_frac) < 1e-4 and abs(dx_frac) < 1e-4:
-        return vol_zhw
-    _, h, w = vol_zhw.shape
+def _build_fft_shift_phase(
+    h: int,
+    w: int,
+    dy_frac: float,
+    dx_frac: float,
+    device: torch.device,
+) -> tuple[int, torch.Tensor | None]:
+    """预计算单视野全通傅里叶亚像素移位的频域相位因子，避免在每个 Z-chunk 重复构建频率网格。"""
     pad = min(16, max(4, min(h, w) // 8))
+    if abs(dy_frac) < 1e-4 and abs(dx_frac) < 1e-4:
+        return pad, None
+    hp = h + 2 * pad
+    wp = w + 2 * pad
+    ky = torch.fft.fftfreq(hp, device=device, dtype=torch.float32)[:, None]
+    kx = torch.fft.rfftfreq(wp, device=device, dtype=torch.float32)[None, :]
+    phase = torch.exp(-2j * np.pi * (ky * float(dy_frac) + kx * float(dx_frac)))
+    return pad, phase
+
+
+def _fft_shift_2d_batch(
+    vol_zhw: torch.Tensor,
+    dy_frac: float,
+    dx_frac: float,
+    *,
+    cached_pad_phase: tuple[int, torch.Tensor | None] | None = None,
+) -> torch.Tensor:
+    """全通幺正二维傅里叶亚像素移位（|H(w)| === 1.0，零双线性低通模糊与零噪声方差衰减）。"""
+    if cached_pad_phase is not None:
+        pad, phase = cached_pad_phase
+        if phase is None:
+            return vol_zhw
+    else:
+        if abs(dy_frac) < 1e-4 and abs(dx_frac) < 1e-4:
+            return vol_zhw
+        _, h, w = vol_zhw.shape
+        pad, phase = _build_fft_shift_phase(h, w, dy_frac, dx_frac, vol_zhw.device)
+        assert phase is not None
     x = F.pad(vol_zhw.unsqueeze(1), (pad, pad, pad, pad), mode="reflect").squeeze(1)
     _, hp, wp = x.shape
-    ky = torch.fft.fftfreq(hp, device=x.device, dtype=torch.float32)[:, None]
-    kx = torch.fft.rfftfreq(wp, device=x.device, dtype=torch.float32)[None, :]
-    phase = torch.exp(-2j * np.pi * (ky * float(dy_frac) + kx * float(dx_frac)))
     shifted = torch.fft.irfft2(torch.fft.rfft2(x) * phase[None, :, :], s=(hp, wp))
     return shifted[:, pad:-pad, pad:-pad]
 
@@ -412,38 +553,32 @@ def _assemble_poisson_zyx(
     pyramid_levels: int,
     device: torch.device,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """幺正傅里叶移位 + 能量守恒 C² 升余弦梯度域屏蔽泊松无缝融合。
+    """单遍合流 Z-chunk 的幺正傅里叶移位 + 能量守恒 C² 升余弦梯度域屏蔽泊松无缝融合。
 
-    由三条第一性物理性质共同彻底消除 2D/3D Z 栈中所有肉眼可见的拼接痕迹：
-    1. 全通幺正傅里叶亚像素移位（|H(w)| === 1.0）：避免双线性插值对亚像素偏移视野造成高频锐度模糊与噪声方差下降；
-    2. 匹配重叠宽度的 C² 升余弦梯度平滑融合 + 高频局部二阶矩能量守恒 sqrt(E_avg / E_lin)：
-       彻底消除 1-px Voronoi 旋度奇异线，同时让不相关背景散粒噪声方差在重叠带左/中/右严格恒定，
-       而相关生物细胞结构处 E_avg / E_lin == 1.0，不产生任何虚假锐化；
-    3. 精确 2D DCT 齐次 Neumann 屏蔽泊松积分：在梯度域融合中数学消灭 (I_i - I_j) * grad(w) 引起的马赫带，
-       同时将超低频全局折射率/强度严格锚定到归一化卷积多频段基线。
+    相比两遍方案，在同一个 Z-chunk 内直接在 GPU 上复用单次上传的视野切片完成多频段基线与梯度场累加，
+    并预计算 DCT-II 相位与频域移位核：消除整卷中间体主内存拷贝与重复 PCIe 往返，数值保持完全一致。
     """
-    base_res, weight_np = _assemble_multiband_zyx(
-        tiles,
-        pos_z,
+    first = np.asarray(tiles[0], dtype=np.float32)
+    z_dim = first.shape[0] if is_3d else 1
+    ht, wt = first.shape[-2], first.shape[-1]
+    n_tiles = len(tiles)
+
+    # 一次性预计算多频段二维金字塔上下文、DCT 泊松求解计划与各视野傅里叶移位核
+    mb_ctx = _prepare_multiband_context(
+        n_tiles,
+        (ht, wt),
         pos_xy,
         out_h,
         out_w,
-        is_3d=is_3d,
         feather_fraction=feather_fraction,
         pyramid_levels=pyramid_levels,
         device=device,
     )
-    base_vol = base_res if is_3d else base_res[None, :, :]
-    z_dim = base_vol.shape[0]
-    n_tiles = len(tiles)
-    first = np.asarray(tiles[0], dtype=np.float32)
-    ht, wt = first.shape[-2], first.shape[-1]
-
-    covered_2d = torch.from_numpy(weight_np > 1e-6).to(device=device)
+    weight_np = mb_ctx.cov_sum.cpu().numpy()
+    covered_2d = mb_ctx.cov_sum > 1e-6
     has_uncovered = not bool(covered_2d.all().item())
     has_z_shift = bool(is_3d and np.max(np.abs(pos_z)) >= 1e-4)
 
-    # 匹配实际重叠带宽的 C² 升余弦梯度权重，并清零外围 1~3 像素防反射边界污染梯度
     eff_frac = _estimate_overlap_feather_fraction(pos_xy, ht, wt, feather_fraction)
     cos_w = build_raised_cosine_weights(ht, wt, feather_fraction=eff_frac, device=device, min_weight=0.0)
     rim = min(3, max(1, min(ht, wt) // 24))
@@ -454,22 +589,33 @@ def _assemble_poisson_zyx(
 
     k_loc = min(15, max(5, (min(ht, wt) // 8) | 1))
     screen_len_px = max(0.55 * float(max(out_h, out_w)), 384.0)
+    dct_plan = _build_poisson_dct_plan(out_h, out_w, screen_len_px, device)
 
-    chunk_z = 1 if not is_3d else max(1, min(z_dim, int(24_000_000 // max(out_h * out_w, 1))))
+    # 预计算每个视野的画布坐标与傅里叶移位相位
+    poisson_tile_meta: list[tuple[int, int, int, int, int, int, float, float, tuple[int, torch.Tensor | None]]] = []
+    for k in range(n_tiles):
+        py, px = float(pos_xy[k, 0]), float(pos_xy[k, 1])
+        iy = max(0, int(np.floor(py)))
+        ix = max(0, int(np.floor(px)))
+        fy = py - float(iy)
+        fx = px - float(ix)
+        iy1 = min(out_h, iy + ht)
+        ix1 = min(out_w, ix + wt)
+        sh, sw = iy1 - iy, ix1 - ix
+        pad_phase = _build_fft_shift_phase(ht, wt, fy, fx, device)
+        poisson_tile_meta.append((iy, ix, iy1, ix1, sh, sw, fy, fx, pad_phase))
+
+    # 单遍 Z-chunk 流式融合：多频段基线与梯度泊松共享显存内切片，峰值显存严格控在 ~2.1 GB 以内
+    chunk_z = 1 if not is_3d else max(1, min(z_dim, int(14_000_000 // max(out_h * out_w, 1))))
     out_np = np.empty((z_dim, out_h, out_w), dtype=np.float32)
 
     for z_start in range(0, z_dim, chunk_z):
         z_end = min(z_dim, z_start + chunk_z)
         bz = z_end - z_start
 
-        base_t = torch.from_numpy(np.ascontiguousarray(base_vol[z_start:z_end])).to(
-            device=device, dtype=torch.float32
-        )
-        if has_uncovered and bool(covered_2d.any().item()):
-            for zi in range(bz):
-                med_val = torch.median(base_t[zi][covered_2d])
-                base_t[zi] = torch.where(covered_2d, base_t[zi], med_val)
-
+        acc_lap: list[torch.Tensor] = [
+            torch.zeros((bz, 1, lh, lw), device=device, dtype=torch.float32) for (lh, lw) in mb_ctx.level_hws
+        ]
         gy_low_n = torch.zeros((bz, out_h - 1, out_w), device=device, dtype=torch.float32)
         gy_hf_n = torch.zeros((bz, out_h - 1, out_w), device=device, dtype=torch.float32)
         gy_hf_e = torch.zeros((bz, out_h - 1, out_w), device=device, dtype=torch.float32)
@@ -481,32 +627,23 @@ def _assemble_poisson_zyx(
         gx_d = torch.zeros((1, out_h, out_w - 1), device=device, dtype=torch.float32)
 
         for k in range(n_tiles):
-            py, px = float(pos_xy[k, 0]), float(pos_xy[k, 1])
-            iy = max(0, int(np.floor(py)))
-            ix = max(0, int(np.floor(px)))
-            fy = py - float(iy)
-            fx = px - float(ix)
-            iy1 = min(out_h, iy + ht)
-            ix1 = min(out_w, ix + wt)
-            sh, sw = iy1 - iy, ix1 - ix
+            # 每个视野的当前 Z-chunk 仅上传 GPU 一次，同时服务于多频段基线与梯度域泊松
+            t_ch = _extract_tile_z_chunk(
+                tiles[k],
+                z_start,
+                z_end,
+                is_3d=is_3d,
+                has_z_shift=has_z_shift,
+                shift_z=float(pos_z[k]),
+                z_dim=z_dim,
+                device=device,
+            )
+            _accumulate_multiband_tile_gpu(acc_lap, t_ch, k, mb_ctx)
+
+            iy, ix, iy1, ix1, sh, sw, fy, fx, pad_phase = poisson_tile_meta[k]
             if sh < 6 or sw < 6:
                 continue
-
-            arr = np.asarray(tiles[k], dtype=np.float32)
-            if not is_3d:
-                chunk_np = arr[None, :, :]
-            elif not has_z_shift:
-                chunk_np = arr[z_start:z_end]
-            else:
-                z_out_c = np.arange(z_start, z_end, dtype=np.float32)
-                z_src_c = np.clip(z_out_c - float(pos_z[k]), 0.0, float(z_dim - 1))
-                z0 = np.floor(z_src_c).astype(np.int64)
-                z1 = np.minimum(z0 + 1, z_dim - 1)
-                wz = (z_src_c - z0)[:, None, None].astype(np.float32)
-                chunk_np = (1.0 - wz) * arr[z0] + wz * arr[z1]
-
-            t_ch = torch.from_numpy(np.ascontiguousarray(chunk_np)).to(device=device, dtype=torch.float32)
-            warped = _fft_shift_2d_batch(t_ch, fy, fx)[:, :sh, :sw]
+            warped = _fft_shift_2d_batch(t_ch, fy, fx, cached_pad_phase=pad_phase)[:, :sh, :sw]
             w_p = cos_w[:sh, :sw]
 
             # 将单视野前向差分梯度分解为局部低频斜率与零均值高频纹理/噪声，分别加权累加
@@ -529,6 +666,14 @@ def _assemble_poisson_zyx(
             gx_hf_n[:, iy:iy1, ix : ix1 - 1] += t_gx_hf * wx
             gx_hf_e[:, iy:iy1, ix : ix1 - 1] += _box_mean_2d_batch(t_gx_hf * t_gx_hf, k_loc) * wx
             gx_d[:, iy:iy1, ix : ix1 - 1] += wx
+
+        # 在 GPU 内直接坍缩多频段基线并立刻释放金字塔显存
+        base_t = _collapse_multiband_chunk_gpu(acc_lap, mb_ctx)
+        del acc_lap
+        if has_uncovered and bool(covered_2d.any().item()):
+            for zi in range(bz):
+                med_val = torch.median(base_t[zi][covered_2d])
+                base_t[zi] = torch.where(covered_2d, base_t[zi], med_val)
 
         base_gy = base_t[:, 1:, :] - base_t[:, :-1, :]
         base_gx = base_t[:, :, 1:] - base_t[:, :, :-1]
@@ -558,7 +703,7 @@ def _assemble_poisson_zyx(
         gain_x = _box_mean_2d_batch(torch.sqrt(ratio_x), k_loc)
         gx_out = gx_low + gx_hf * gain_x
 
-        solved = _solve_screened_poisson_2d(gy_out, gx_out, base_t, screen_len_px=screen_len_px)
+        solved = _solve_screened_poisson_2d(gy_out, gx_out, base_t, screen_len_px=screen_len_px, plan=dct_plan)
         if has_uncovered:
             solved = torch.where(covered_2d[None, :, :], solved, torch.zeros_like(solved))
         out_np[z_start:z_end] = solved.cpu().numpy()

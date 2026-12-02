@@ -4,7 +4,6 @@ from .flatfield_correction import (
     VignettingProfile,
     apply_vignetting_correction,
     compute_vignetting_factor,
-    detect_imaging_modality,
     estimate_additive_bowl_from_overlaps,
     estimate_vignetting,
     estimate_vignetting_from_overlaps,
@@ -14,6 +13,17 @@ from .grid_layout import (
     build_nominal_grid_positions,
     generate_spiral_grid_order,
     infer_grid_shape,
+)
+from .modality import (
+    MODALITY_AUTO,
+    MODALITY_BRIGHTFIELD,
+    MODALITY_FLUORESCENCE,
+    MODALITY_POLICIES,
+    MODALITY_QUANTITATIVE_PHASE,
+    SUPPORTED_MODALITIES,
+    ModalityPolicy,
+    detect_imaging_modality,
+    get_modality_policy,
 )
 from .photometry_equalizer import PhotometryResult, apply_photometry, equalize_photometry
 from .pipeline import run_tile_stitching
@@ -27,10 +37,17 @@ from .registration_3d import (
 from .seam_blending import SUPPORTED_BLEND_MODES, assemble_tiles_stitch, build_raised_cosine_weights
 
 __all__ = [
+    "MODALITY_AUTO",
+    "MODALITY_BRIGHTFIELD",
+    "MODALITY_FLUORESCENCE",
+    "MODALITY_POLICIES",
+    "MODALITY_QUANTITATIVE_PHASE",
+    "ModalityPolicy",
     "PairRegistration",
     "PhotometryResult",
     "PoseGraphResult",
     "SUPPORTED_BLEND_MODES",
+    "SUPPORTED_MODALITIES",
     "SUPPORTED_SCAN_ORDERS",
     "VignettingProfile",
     "apply_photometry",
@@ -46,6 +63,7 @@ __all__ = [
     "estimate_vignetting",
     "estimate_vignetting_from_overlaps",
     "generate_spiral_grid_order",
+    "get_modality_policy",
     "infer_grid_shape",
     "optimize_pose_graph",
     "register_overlapping_tiles",
