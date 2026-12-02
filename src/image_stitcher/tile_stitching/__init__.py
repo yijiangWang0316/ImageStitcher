@@ -1,0 +1,55 @@
+"""2D/3D 全模态多视野显微图像物理拼接子包。"""
+
+from .flatfield_correction import (
+    VignettingProfile,
+    apply_vignetting_correction,
+    compute_vignetting_factor,
+    detect_imaging_modality,
+    estimate_additive_bowl_from_overlaps,
+    estimate_vignetting,
+    estimate_vignetting_from_overlaps,
+)
+from .grid_layout import (
+    SUPPORTED_SCAN_ORDERS,
+    build_nominal_grid_positions,
+    generate_spiral_grid_order,
+    infer_grid_shape,
+)
+from .photometry_equalizer import PhotometryResult, apply_photometry, equalize_photometry
+from .pipeline import run_tile_stitching
+from .pose_optimization import PoseGraphResult, compute_penalty_and_clip, optimize_pose_graph
+from .registration_3d import (
+    PairRegistration,
+    register_overlapping_tiles,
+    register_pair_3d_rbncc,
+    score_scan_topology,
+)
+from .seam_blending import SUPPORTED_BLEND_MODES, assemble_tiles_stitch, build_raised_cosine_weights
+
+__all__ = [
+    "PairRegistration",
+    "PhotometryResult",
+    "PoseGraphResult",
+    "SUPPORTED_BLEND_MODES",
+    "SUPPORTED_SCAN_ORDERS",
+    "VignettingProfile",
+    "apply_photometry",
+    "apply_vignetting_correction",
+    "assemble_tiles_stitch",
+    "build_nominal_grid_positions",
+    "build_raised_cosine_weights",
+    "compute_penalty_and_clip",
+    "compute_vignetting_factor",
+    "detect_imaging_modality",
+    "equalize_photometry",
+    "estimate_additive_bowl_from_overlaps",
+    "estimate_vignetting",
+    "estimate_vignetting_from_overlaps",
+    "generate_spiral_grid_order",
+    "infer_grid_shape",
+    "optimize_pose_graph",
+    "register_overlapping_tiles",
+    "register_pair_3d_rbncc",
+    "run_tile_stitching",
+    "score_scan_topology",
+]

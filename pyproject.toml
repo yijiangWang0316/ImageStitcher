@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "image-stitcher"
+version = "1.0.0"
+description = "Physics-driven 2D/3D multi-modality microscopy tile stitching and post-stitch mosaic seam removal"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26,<3",
+    "scipy>=1.12",
+    "opencv-python>=4.9",
+    "tifffile>=2024.5",
+    "torch>=2.2",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3",
+    "ruff>=0.9",
+    "markdown-it-py>=3.0",
+]
+
+[project.scripts]
+image-stitcher = "image_stitcher.cli:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"image_stitcher.tile_stitching" = ["algorithm.json"]
+"image_stitcher.mosaic_seam_removal" = ["algorithm.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "."]
+addopts = "-p no:cacheprovider"
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]

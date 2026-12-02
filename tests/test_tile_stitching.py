@@ -1,0 +1,470 @@
+"""2D/3D 全模态多视野物理拼接（tile_stitching）核心精度与稳定性单元测试。"""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+import torch
+from scipy.ndimage import gaussian_filter, map_coordinates
+
+from image_stitcher import stitch_tiles
+from image_stitcher.tile_stitching import (
+    build_nominal_grid_positions,
+    compute_penalty_and_clip,
+    estimate_vignetting,
+)
+
+
+def _make_biological_canvas(height: int, width: int, seed: int = 123) -> np.ndarray:
+    """构造含连续背景、细胞核与高频亮点的合成荧光生物画布。"""
+    rng = np.random.default_rng(seed)
+    canvas = np.full((height, width), 28.0, dtype=np.float32)
+    yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
+    for _ in range(55):
+        cy = rng.uniform(14.0, height - 14.0)
+        cx = rng.uniform(14.0, width - 14.0)
+        sy = rng.uniform(2.2, 7.5)
+        sx = rng.uniform(2.2, 7.5)
+        amp = rng.uniform(100.0, 320.0)
+        canvas += amp * np.exp(-0.5 * (((yy - cy) / sy) ** 2 + ((xx - cx) / sx) ** 2))
+    for _ in range(130):
+        py = rng.uniform(10.0, height - 10.0)
+        px = rng.uniform(10.0, width - 10.0)
+        canvas += rng.uniform(130.0, 380.0) * np.exp(-0.5 * (((yy - py) / 1.35) ** 2 + ((xx - px) / 1.35) ** 2))
+    return canvas
+
+
+def test_subpixel_registration_and_5stage_stitching_accuracy() -> None:
+    """验证强暗角与曝光跳变下的 3x4 宽场荧光全局亚像素配准误差 < 0.25 px 且光度准确恢复。"""
+    rng = np.random.default_rng(42)
+    ht, wt = 120, 128
+    canvas = _make_biological_canvas(340, 480, seed=42)
+
+    ty, tx = np.mgrid[0:ht, 0:wt].astype(np.float32)
+    r2 = ((ty - 58.0) / 85.0) ** 2 + ((tx - 66.0) / 85.0) ** 2
+    true_vig = np.clip(1.0 - 0.45 * r2, 0.48, 1.0).astype(np.float32)
+
+    nom = build_nominal_grid_positions((3, 4), (ht, wt), overlap=0.20, scan_order="raster") + 10.0
+    jitter = rng.uniform(-3.6, 3.6, size=nom.shape)
+    jitter[0] = 0.0
+    true_pos = nom + jitter
+
+    true_exposure = np.exp(rng.uniform(-0.18, 0.18, size=12))
+    true_exposure /= np.exp(np.mean(np.log(true_exposure)))
+
+    tiles = []
+    for k in range(12):
+        py, px = true_pos[k]
+        clean = map_coordinates(canvas, [ty + py, tx + px], order=3, mode="nearest")
+        noisy = 25.0 + clean * true_vig * true_exposure[k] + rng.normal(0.0, 0.9, size=(ht, wt))
+        tiles.append(np.clip(np.rint(noisy), 0, 65535).astype(np.uint16))
+
+    result = stitch_tiles(tiles, nom, equalize_exposure=True, vignetting_mode="polynomial", device="cpu")
+    stitched = result["outputs"]["image"]
+    assert stitched.dtype == np.uint16
+    assert stitched.ndim == 2 and stitched.shape[0] > ht and stitched.shape[1] > wt
+
+    est_pos = result["diagnostics"]["positions"]
+    pos_err = np.linalg.norm((est_pos - est_pos[0]) - (true_pos - true_pos[0]), axis=1)
+    assert float(np.max(pos_err)) < 0.25, f"亚像素最大误差超过 0.25 px: {np.max(pos_err):.4f}"
+    assert float(np.mean(pos_err[1:])) < 0.15
+    assert result["scalars"]["mean_rbncc"] > 0.85
+    assert result["scalars"]["registered_pairs"] >= 15
+
+    est_gains = result["diagnostics"]["gains"]
+    est_norm = est_gains / np.exp(np.mean(np.log(est_gains)))
+    target_norm = (1.0 / true_exposure) / np.exp(np.mean(np.log(1.0 / true_exposure)))
+    gain_rms = float(np.sqrt(np.mean((est_norm - target_norm) ** 2)))
+    assert gain_rms < 0.08
+
+
+@pytest.mark.parametrize("mode", ["polynomial", "log_polar"])
+@pytest.mark.parametrize("norm", ["peak", "mean"])
+def test_vignetting_flatfield_estimation_bounds_and_recovery(mode: str, norm: str) -> None:
+    """验证多项式与对数极坐标平场估计在 peak/mean 归一化下准确恢复有界平滑暗角场。"""
+    rng = np.random.default_rng(7)
+    ht, wt = 96, 104
+    ty, tx = np.mgrid[0:ht, 0:wt].astype(np.float32)
+    r2 = ((ty - 44.0) / 68.0) ** 2 + ((tx - 55.0) / 68.0) ** 2
+    gt_s = np.clip(1.0 - 0.40 * r2, 0.52, 1.0).astype(np.float32)
+
+    tiles = []
+    for _ in range(9):
+        bg = np.full((ht, wt), 60.0, dtype=np.float32)
+        for _ in range(8):
+            cy, cx = rng.uniform(10, ht - 10), rng.uniform(10, wt - 10)
+            bg += 150.0 * np.exp(-0.5 * (((ty - cy) / 3.0) ** 2 + ((tx - cx) / 3.0) ** 2))
+        obs = 20.0 + bg * gt_s + rng.normal(0.0, 0.8, size=(ht, wt)).astype(np.float32)
+        tiles.append(obs)
+
+    prof = estimate_vignetting(tiles, mode=mode, normalization=norm, bounds=(0.35, 1.25))
+    assert prof.shading.shape == (ht, wt)
+    assert float(np.min(prof.shading)) >= 0.35 - 1e-6
+    assert float(np.max(prof.shading)) <= 1.25 + 1e-6
+    if norm == "peak":
+        assert abs(float(np.max(prof.shading)) - 1.0) < 1e-4
+    else:
+        assert abs(float(np.mean(prof.shading)) - 1.0) < 2e-2
+
+    rms_shape = float(np.sqrt(np.mean((prof.shading / prof.shading.max() - gt_s / gt_s.max()) ** 2)))
+    assert rms_shape < 0.06
+
+
+def test_dark_empty_tile_spring_tether_and_outlier_clip() -> None:
+    """验证纯暗空白视野由载物台弱弹簧稳定锚定且 Huber 截断正确标记离群边。"""
+    rng = np.random.default_rng(99)
+    ht, wt = 96, 96
+    canvas = _make_biological_canvas(220, 220, seed=99)
+    nom = build_nominal_grid_positions((2, 2), (ht, wt), overlap=0.20, scan_order="snake")
+    ty, tx = np.mgrid[0:ht, 0:wt].astype(np.float32)
+
+    tiles = []
+    for k, (py, px) in enumerate(nom):
+        if k == 2:
+            tiles.append(np.clip(25.0 + rng.normal(0.0, 1.2, size=(ht, wt)), 0, 255).astype(np.uint8))
+        else:
+            patch = map_coordinates(canvas, [ty + py, tx + px], order=1)
+            tiles.append(np.clip(25.0 + patch * 0.4, 0, 255).astype(np.uint8))
+
+    res = stitch_tiles(tiles, grid_shape=(2, 2), overlap=0.20, scan_order="snake")
+    est_pos = res["diagnostics"]["positions"]
+    drift = np.linalg.norm((est_pos - est_pos[0]) - (nom - nom[0]), axis=1)
+    assert float(np.max(drift)) < 0.50
+    assert abs(float(res["diagnostics"]["gains"][2]) - 1.0) < 0.05
+
+    residuals = np.array([[0.1, -0.1], [0.2, 0.0], [9.0, -6.0]], dtype=np.float64)
+    weights, clipped = compute_penalty_and_clip(residuals, huber_clip=2.0)
+    assert clipped == 1
+    assert weights[0] == 1.0 and weights[2] < 0.25
+
+
+def test_3d_volumetric_tile_stitching_and_cuda_parity() -> None:
+    """验证三维 (Z, Y, X) 荧光体拼接在 CPU 与 CUDA 上数值一致。"""
+    z_dim, ht, wt = 6, 80, 88
+    canvas_2d = _make_biological_canvas(170, 190, seed=314)
+    nom = build_nominal_grid_positions((2, 2), (ht, wt), overlap=0.20)
+    ty, tx = np.mgrid[0:ht, 0:wt].astype(np.float32)
+
+    tiles_3d = []
+    for py, px in nom:
+        base_patch = map_coordinates(canvas_2d, [ty + py + 1.25, tx + px - 0.75], order=1)
+        vol = np.stack(
+            [gaussian_filter(base_patch, sigma=0.6 + 0.3 * z) * (0.8 + 0.08 * z) for z in range(z_dim)],
+            axis=0,
+        ).astype(np.float32)
+        tiles_3d.append(vol)
+
+    res_cpu = stitch_tiles(tiles_3d, nom, baseline_mode="zero", device="cpu")
+    vol_cpu = res_cpu["outputs"]["image"]
+    assert vol_cpu.ndim == 3 and vol_cpu.shape[0] == z_dim
+    assert vol_cpu.dtype == np.float32
+
+    if torch.cuda.is_available():
+        res_gpu = stitch_tiles(tiles_3d, nom, baseline_mode="zero", device="cuda:0")
+        vol_gpu = res_gpu["outputs"]["image"]
+        assert vol_gpu.shape == vol_cpu.shape
+        assert float(np.max(np.abs(vol_gpu - vol_cpu))) < 1e-2
+
+
+def test_3d_quantitative_phase_ri_z_alignment_snake_auto_and_multiband() -> None:
+    """验证无标记 3D RI 自动模态判别、蛇形拓扑自动识别、三维 XY/Z 精配准与多频段融合。"""
+    rng = np.random.default_rng(77)
+    z_full, hc, wc = 22, 240, 240
+    zz, yy, xx = np.mgrid[0:z_full, 0:hc, 0:wc].astype(np.float32)
+    vol_gt = np.full((z_full, hc, wc), 1.3330, dtype=np.float32)
+    for _ in range(90):
+        cz = rng.uniform(4.0, z_full - 4.0)
+        cy = rng.uniform(16.0, hc - 16.0)
+        cx = rng.uniform(16.0, wc - 16.0)
+        sz, sy, sx = rng.uniform(1.5, 3.0), rng.uniform(2.5, 7.0), rng.uniform(2.5, 7.0)
+        sign = 1.0 if rng.random() > 0.35 else -0.6
+        vol_gt += (
+            sign
+            * rng.uniform(0.001, 0.004)
+            * np.exp(-0.5 * (((zz - cz) / sz) ** 2 + ((yy - cy) / sy) ** 2 + ((xx - cx) / sx) ** 2))
+        )
+
+    zt, ht, wt = 16, 128, 128
+    nom_snake = build_nominal_grid_positions((2, 2), (ht, wt), overlap=0.25, scan_order="snake")
+    true_3d = np.column_stack(
+        [
+            np.array([3.0, 4.35, 2.20, 3.60]),
+            nom_snake + np.array([[10.0, 10.0], [12.4, 7.7], [8.3, 13.2], [11.6, 11.8]]),
+        ]
+    )
+    by, bx = np.mgrid[0:ht, 0:wt].astype(np.float32)
+    rb2 = ((by - 63.5) / 90.0) ** 2 + ((bx - 63.5) / 90.0) ** 2
+    true_bowl = (0.0009 * rb2 - float(np.mean(0.0009 * rb2))).astype(np.float32)
+    true_off = np.array([0.00025, -0.00030, 0.00018, -0.00013], dtype=np.float32)
+    tz, tyy, txx = np.mgrid[0:zt, 0:ht, 0:wt].astype(np.float32)
+
+    tiles_ri = []
+    for k in range(4):
+        pz, py, px = true_3d[k]
+        patch = map_coordinates(vol_gt, [tz + pz, tyy + py, txx + px], order=1, mode="nearest").astype(np.float32)
+        obs = patch + true_bowl[None, :, :] + true_off[k] + rng.normal(0.0, 4e-5, size=(zt, ht, wt)).astype(np.float32)
+        tiles_ri.append(obs)
+
+    dev = "cuda:0" if torch.cuda.is_available() else "cpu"
+    res = stitch_tiles(
+        tiles_ri,
+        grid_shape=(2, 2),
+        overlap=0.25,
+        scan_order="auto",
+        blend_mode="multiband",
+        device=dev,
+    )
+    d = res["diagnostics"]
+    assert d["modality"] == "quantitative_phase"
+    assert d["vignetting_mode"].startswith("additive_polynomial")
+    assert d["photometry_mode"] == "additive_per_slice"
+    assert d["topology_check"]["resolved_scan_order"] == "snake"
+
+    est3 = d["positions"]
+    rel_true = true_3d - true_3d[0]
+    rel_est = est3 - est3[0]
+    err_z = np.abs(rel_est[:, 0] - rel_true[:, 0])
+    err_xy = np.linalg.norm(rel_est[:, 1:3] - rel_true[:, 1:3], axis=1)
+    assert float(np.max(err_xy)) < 0.25, f"3D RI XY 误差超标: {err_xy.max():.4f}"
+    assert float(np.max(err_z)) < 0.15, f"3D RI Z 误差超标: {err_z.max():.4f}"
+
+    out = res["outputs"]["image"]
+    assert out.ndim == 3 and out.shape[0] == zt and out.dtype == np.float32
+    assert float(out.min()) > 1.320
+    assert abs(float(out.mean()) - 1.3330) < 0.0015
+
+
+def test_brightfield_manual_flatfield_and_multiband_constant_preservation() -> None:
+    """验证透射明场模态识别、手动平场校正与多频段融合的常数场无偏保持性。"""
+    rng = np.random.default_rng(19)
+    ht, wt = 96, 104
+    by, bx = np.mgrid[0:ht, 0:wt].astype(np.float32)
+    bf_vig = np.clip(1.0 - 0.28 * (((by - 48.0) / 72.0) ** 2 + ((bx - 52.0) / 76.0) ** 2), 0.68, 1.0).astype(
+        np.float32
+    )
+    canvas = np.full((220, 240), 215.0, dtype=np.float32)
+    yy, xx = np.mgrid[0:220, 0:240].astype(np.float32)
+    for _ in range(70):
+        cy, cx = rng.uniform(12, 208), rng.uniform(12, 228)
+        canvas -= rng.uniform(45, 115) * np.exp(-0.5 * (((yy - cy) / 3.5) ** 2 + ((xx - cx) / 3.5) ** 2))
+    canvas = np.clip(canvas, 25, 240)
+
+    nom = build_nominal_grid_positions((2, 2), (ht, wt), overlap=0.22, scan_order="raster") + 10.0
+    true_pos = nom + np.array([[0.0, 0.0], [1.6, -1.8], [-1.4, 2.1], [0.8, 0.9]])
+    tiles = [
+        np.clip(
+            np.rint(map_coordinates(canvas, [by + py, bx + px], order=3, mode="nearest") * bf_vig), 0, 255
+        ).astype(np.uint8)
+        for py, px in true_pos
+    ]
+    res_bf = stitch_tiles(
+        tiles,
+        nom,
+        flat_field=220.0 * bf_vig,
+        blend_mode="overlap_cosine",
+        device="cpu",
+    )
+    assert res_bf["diagnostics"]["modality"] == "brightfield"
+    assert res_bf["diagnostics"]["vignetting_mode"] == "manual_multiplicative"
+    est = res_bf["diagnostics"]["positions"]
+    err = np.linalg.norm((est - est[0]) - (true_pos - true_pos[0]), axis=1)
+    assert float(np.max(err)) < 0.20
+
+    const_tiles = [np.full((64, 64), 1.333, dtype=np.float32) for _ in range(4)]
+    res_const = stitch_tiles(
+        const_tiles,
+        grid_shape=(2, 2),
+        overlap=0.25,
+        vignetting_mode="none",
+        register=False,
+        equalize_exposure=False,
+        blend_mode="multiband",
+        device="cpu",
+    )
+    assert float(np.max(np.abs(res_const["outputs"]["image"] - 1.333))) < 1e-4
+
+
+def test_spiral_auto_detect_and_sparse_dark_bg_overlap_vignetting() -> None:
+    """验证 3x3 逆时针螺旋拓扑自动识别，以及零背景稀疏共聚焦在平坦与 2.2x 强暗角下的无偏平场求解。"""
+    rng = np.random.default_rng(2026)
+    ht, wt = 128, 128
+    nom_sp = build_nominal_grid_positions((3, 3), (ht, wt), overlap=0.20, scan_order="spiral_ccw")
+    step = int(round(ht * 0.80))
+    hc, wc = 3 * step + ht + 20, 3 * step + wt + 20
+    cyy, cxx = np.mgrid[0:hc, 0:wc].astype(np.float32)
+
+    canvas = np.zeros((hc, wc), dtype=np.float32)
+    for _ in range(180):
+        cy, cx = rng.uniform(10, hc - 10), rng.uniform(10, wc - 10)
+        sy, sx = rng.uniform(3.5, 8.0), rng.uniform(3.5, 8.0)
+        canvas += rng.uniform(45.0, 110.0) * np.exp(-0.5 * (((cyy - cy) / sy) ** 2 + ((cxx - cx) / sx) ** 2))
+    for _ in range(360):
+        py, px = rng.uniform(8, hc - 8), rng.uniform(8, wc - 8)
+        canvas += rng.uniform(60.0, 160.0) * np.exp(-0.5 * (((cyy - py) / 1.5) ** 2 + ((cxx - px) / 1.5) ** 2))
+
+    jitter = rng.uniform(-2.0, 2.0, size=nom_sp.shape)
+    jitter[0] = 0.0
+    true_pos = nom_sp + 10.0 + jitter
+    ty, tx = np.mgrid[0:ht, 0:wt].astype(np.float32)
+
+    # 场景 A：无暗角平坦共聚焦 -> 不得伪造虚假暗角
+    flat_tiles = [
+        np.clip(
+            map_coordinates(canvas, [ty + py, tx + px], order=3, mode="nearest") + rng.normal(0.0, 0.8, size=(ht, wt)),
+            0.0,
+            65535.0,
+        ).astype(np.float32)
+        for py, px in true_pos
+    ]
+    res_flat = stitch_tiles(
+        flat_tiles,
+        grid_shape=(3, 3),
+        overlap=0.20,
+        scan_order="auto",
+        vignetting_mode="polynomial",
+        blend_mode="feather",
+        device="cpu",
+    )
+    assert res_flat["diagnostics"]["topology_check"]["resolved_scan_order"] == "spiral_ccw"
+    assert res_flat["scalars"]["registered_pairs"] >= 10
+    assert res_flat["scalars"]["vignetting_peak_to_corner"] < 1.12
+    est_f = res_flat["diagnostics"]["positions"]
+    err_f = np.linalg.norm((est_f - est_f[0]) - (true_pos - true_pos[0]), axis=1)
+    assert float(np.max(err_f)) < 0.35
+
+    # 场景 B：同款零背景稀疏样本施加 2.2x 强暗角 -> 阶段 3.5 重叠比值恢复 RMS < 0.04
+    r2 = ((ty - 63.5) / 90.0) ** 2 + ((tx - 63.5) / 90.0) ** 2
+    gt_s = np.clip(1.0 - 0.52 * r2, 0.45, 1.0).astype(np.float32)
+    vig_tiles = [
+        np.clip(
+            map_coordinates(canvas, [ty + py, tx + px], order=3, mode="nearest")
+            * gt_s
+            * float(rng.uniform(0.85, 1.18))
+            + rng.normal(0.0, 0.8, size=(ht, wt)),
+            0.0,
+            65535.0,
+        ).astype(np.float32)
+        for py, px in true_pos
+    ]
+    res_vig = stitch_tiles(
+        vig_tiles,
+        grid_shape=(3, 3),
+        overlap=0.20,
+        scan_order="spiral_ccw",
+        vignetting_mode="ellipsoidal",
+        blend_mode="feather",
+        device="cpu",
+    )
+    est_s = res_vig["diagnostics"]["shading"]
+    rms_s = float(np.sqrt(np.mean((est_s - gt_s) ** 2)))
+    assert rms_s < 0.04, f"稀疏暗背景重叠比值暗角恢复 RMS 超标: {rms_s:.4f}"
+
+
+def test_extreme_edges_zero_overlap_and_large_z_drift() -> None:
+    """验证 overlap=0.0 零重叠安全退化与 ±2.5 层大幅轴向 Z 漂移三维配准精度。"""
+    z0_tiles = [np.full((64, 64), 1.333 + 1e-4 * k, dtype=np.float32) for k in range(4)]
+    res_z0 = stitch_tiles(z0_tiles, grid_shape=(2, 2), overlap=0.0, scan_order="raster", device="cpu")
+    assert res_z0["outputs"]["image"].shape == (128, 128)
+    assert res_z0["scalars"]["registered_pairs"] == 0
+
+    rng = np.random.default_rng(31415)
+    zf, hc, wc = 22, 180, 180
+    zz, yy, xx = np.mgrid[0:zf, 0:hc, 0:wc].astype(np.float32)
+    vol = np.full((zf, hc, wc), 1.333, dtype=np.float32)
+    for _ in range(70):
+        cz, cy, cx = rng.uniform(3, zf - 3), rng.uniform(10, hc - 10), rng.uniform(10, wc - 10)
+        vol += rng.choice([-0.002, 0.003]) * np.exp(
+            -0.5 * (((zz - cz) / 1.8) ** 2 + ((yy - cy) / 4.0) ** 2 + ((xx - cx) / 4.0) ** 2)
+        )
+    zt, ht, wt = 14, 96, 96
+    nom = build_nominal_grid_positions((2, 2), (ht, wt), overlap=0.22, scan_order="raster")
+    true_3d = np.column_stack([np.array([4.0, 6.4, 1.7, 5.1]), nom + 8.0])
+    tz, ty, tx = np.mgrid[0:zt, 0:ht, 0:wt].astype(np.float32)
+    tiles_z = [
+        map_coordinates(vol, [tz + pz, ty + py, tx + px], order=1, mode="nearest").astype(np.float32)
+        for pz, py, px in true_3d
+    ]
+    res_lz = stitch_tiles(tiles_z, nom, max_shift_z=5, blend_mode="feather", device="cpu")
+    est_z = res_lz["diagnostics"]["positions"][:, 0]
+    err_z = np.abs((est_z - est_z[0]) - (true_3d[:, 0] - true_3d[0, 0]))
+    assert float(np.max(err_z)) < 0.25, f"大 Z 漂移轴向误差超标: {err_z.max():.4f}"
+
+
+def test_poisson_gradient_blending_overlap_bowl_and_noise_continuity() -> None:
+    """验证重叠区偶基底加性碗面、幺正傅里叶 + 能量守恒 C² 屏蔽泊松的马赫带消除与噪声方差连续性。"""
+    # 1. 常数场无偏保持性
+    const_tiles = [np.full((64, 64), 1.333, dtype=np.float32) for _ in range(4)]
+    res_c = stitch_tiles(
+        const_tiles,
+        grid_shape=(2, 2),
+        overlap=0.25,
+        vignetting_mode="none",
+        register=False,
+        equalize_exposure=False,
+        blend_mode="poisson",
+        device="cpu",
+    )
+    assert float(np.max(np.abs(res_c["outputs"]["image"] - 1.333))) < 1e-4
+
+    # 2. 强 1.2e-3 RIU 碗面 + 非对称单视野缺锥纵向晕轮斜坡
+    rng = np.random.default_rng(707)
+    ht, wt = 128, 128
+    nom = build_nominal_grid_positions((2, 2), (ht, wt), overlap=0.25, scan_order="raster")
+    hc, wc = 240, 240
+    cyy, cxx = np.mgrid[0:hc, 0:wc].astype(np.float32)
+    gt = np.full((hc, wc), 1.3330, dtype=np.float32)
+    for _ in range(45):
+        cy, cx = rng.uniform(12, hc - 12), rng.uniform(12, wc - 12)
+        gt += rng.choice([-0.002, 0.003]) * np.exp(-0.5 * (((cyy - cy) / 4.0) ** 2 + ((cxx - cx) / 4.0) ** 2))
+    gt[:100, 60:220] = 1.3330
+
+    ty, tx = np.mgrid[0:ht, 0:wt].astype(np.float32)
+    u = (ty - 63.5) / 90.0
+    v = (tx - 63.5) / 90.0
+    true_bowl = (0.0012 * (u * u + v * v)).astype(np.float32)
+    true_bowl -= float(true_bowl.mean())
+    tile0_ramp = (0.0004 * u).astype(np.float32)
+
+    tiles = []
+    for k, (py, px) in enumerate(nom):
+        patch = map_coordinates(gt, [ty + py + 6.0, tx + px + 6.0], order=1, mode="nearest").astype(np.float32)
+        tiles.append(patch + true_bowl + (tile0_ramp if k == 0 else 0.0))
+
+    res_fea = stitch_tiles(tiles, nom, blend_mode="feather", device="cpu")
+    res_poi = stitch_tiles(tiles, nom, blend_mode="poisson", device="cpu")
+
+    est_bowl = res_poi["diagnostics"]["additive_background"]
+    assert res_poi["diagnostics"]["vignetting_mode"] == "additive_polynomial_overlap"
+    bowl_rms = float(np.sqrt(np.mean((est_bowl - true_bowl) ** 2)))
+    assert bowl_rms < 1.5e-4, f"重叠区偶基底碗面 RMS 误差超标: {bowl_rms:.2e}"
+
+    im_fea = res_fea["outputs"]["image"]
+    im_poi = res_poi["outputs"]["image"]
+    seam_fea = float(np.ptp(im_fea[10:70, 80:145].mean(axis=0)))
+    seam_poi = float(np.ptp(im_poi[10:70, 80:145].mean(axis=0)))
+    assert seam_poi < 0.65 * seam_fea, f"泊松接缝 ({seam_poi:.2e}) 未显著优于羽化 ({seam_fea:.2e})"
+    assert abs(float(im_poi.mean()) - float(im_fea.mean())) < 2e-4
+
+    # 3. 分数亚像素移位与重叠中点处高频噪声标准差连续性验证（无双线性衰减、无 0.707x 凹坑）
+    rng_n = np.random.default_rng(909)
+    n_tiles = [(1.3330 + rng_n.normal(0.0, 2.5e-4, size=(128, 128))).astype(np.float32) for _ in range(2)]
+    pos_frac = np.array([[0.0, 0.0], [0.45, 96.45]], dtype=np.float64)
+    res_n = stitch_tiles(
+        n_tiles,
+        pos_frac,
+        vignetting_mode="none",
+        register=False,
+        equalize_exposure=False,
+        blend_mode="poisson",
+        device="cpu",
+    )
+    out_n = res_n["outputs"]["image"]
+
+    def _hf_std(patch: np.ndarray) -> float:
+        return float((patch[1:, :] - patch[:-1, :]).std() / np.sqrt(2.0))
+
+    std_l = _hf_std(out_n[12:116, 20:70])
+    std_m = _hf_std(out_n[12:116, 102:122])
+    std_r = _hf_std(out_n[12:116, 150:200])
+    assert 0.85 <= (std_r / std_l) <= 1.15, f"亚像素移位导致右视野高频噪声衰减: {std_r:.2e} vs {std_l:.2e}"
+    assert 0.85 <= (std_m / std_l) <= 1.15, f"重叠中点高频噪声方差凹陷: {std_m:.2e} vs {std_l:.2e}"

@@ -1,0 +1,24 @@
+# Python 字节码与缓存目录
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# 虚拟环境与构建产物
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+.publish/
+
+# 大体积显微数据与临时输出（保留 tmp/.gitkeep 占位）
+*.tif
+*.tiff
+*.obf
+*.h5
+*.hdf5
+/tmp/*
+!/tmp/.gitkeep

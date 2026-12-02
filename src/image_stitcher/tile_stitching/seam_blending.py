@@ -1,0 +1,724 @@
+"""阶段 5：GPU/CPU 2D 与 3D 亚像素无缝接缝融合模块。
+
+支持 6 种覆盖不同光学模态需求的融合策略：
+- `feather`：升余弦距边界羽化权重融合（经典荧光拼接主力）；
+- `overlap_cosine`：按实际相邻重叠宽度自适应匹配的余弦交叉淡入淡出；
+- `linear`：线性斜坡过渡；
+- `multiband`：归一化卷积 Burt-Adelson 多频段拉普拉斯金字塔融合（高低频分离，消除低频晕轮）；
+- `poisson`：幺正二维傅里叶亚像素移位 + 能量守恒 C² 升余弦梯度域屏蔽泊松求解器
+  （无标记 3D PGT / 定量相位首选：同时消除缺锥晕轮马赫带、1-px 切缝线与噪声方差悬崖，且 100% 保持光学锐度）；
+- `overwrite`：直接硬覆盖（仅用于快速几何预览与消融基准）。
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+SUPPORTED_BLEND_MODES = ("feather", "overlap_cosine", "linear", "multiband", "poisson", "overwrite")
+
+
+def build_raised_cosine_weights(
+    height: int,
+    width: int,
+    *,
+    feather_fraction: float = 0.20,
+    device: torch.device | str = "cpu",
+    min_weight: float = 1e-4,
+) -> torch.Tensor:
+    """构造二维可分离升余弦距边界羽化枕形权重（边界处一阶导数为 0，平滑过渡）。"""
+    dev = torch.device(device)
+    by = max(2.0, float(height) * float(np.clip(feather_fraction, 0.02, 0.5)))
+    bx = max(2.0, float(width) * float(np.clip(feather_fraction, 0.02, 0.5)))
+
+    ys = torch.arange(height, device=dev, dtype=torch.float32) + 0.5
+    xs = torch.arange(width, device=dev, dtype=torch.float32) + 0.5
+    dy = torch.minimum(ys, float(height) - ys)
+    dx = torch.minimum(xs, float(width) - xs)
+
+    wy = torch.sin(0.5 * torch.pi * torch.clamp(dy / by, 0.0, 1.0)).pow(2)
+    wx = torch.sin(0.5 * torch.pi * torch.clamp(dx / bx, 0.0, 1.0)).pow(2)
+    return torch.clamp(wy[:, None] * wx[None, :], min=min_weight)
+
+
+def build_distance_pillow(height: int, width: int, device: torch.device | str = "cpu") -> torch.Tensor:
+    """构造切比雪夫距边界距离图，用于生成各视野的 Voronoi 中分接缝掩膜。"""
+    dev = torch.device(device)
+    ys = torch.arange(height, device=dev, dtype=torch.float32) + 0.5
+    xs = torch.arange(width, device=dev, dtype=torch.float32) + 0.5
+    dy = torch.minimum(ys, float(height) - ys)
+    dx = torch.minimum(xs, float(width) - xs)
+    return torch.minimum(dy[:, None], dx[None, :])
+
+
+def _shift_subpixel_zyx(
+    tensor_zyx: torch.Tensor,
+    frac_y: float,
+    frac_x: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """利用双线性散射（splatting）将 `(B, H, W)` 张量亚像素移位至 `(B, H+1, W+1)` 画布块。"""
+    _, h, w = tensor_zyx.shape
+    dev = tensor_zyx.device
+    padded = F.pad(tensor_zyx, (1, 1, 1, 1), mode="constant", value=0.0)
+    mask = F.pad(torch.ones((1, h, w), device=dev, dtype=torch.float32), (1, 1, 1, 1), mode="constant", value=0.0)
+
+    wy1 = float(frac_y)
+    wy0 = 1.0 - wy1
+    wx1 = float(frac_x)
+    wx0 = 1.0 - wx1
+
+    p00 = padded[:, 1 : h + 2, 1 : w + 2]
+    p01 = padded[:, 1 : h + 2, 0 : w + 1]
+    p10 = padded[:, 0 : h + 1, 1 : w + 2]
+    p11 = padded[:, 0 : h + 1, 0 : w + 1]
+    shifted = (wy0 * wx0) * p00 + (wy0 * wx1) * p01 + (wy1 * wx0) * p10 + (wy1 * wx1) * p11
+
+    m00 = mask[:, 1 : h + 2, 1 : w + 2]
+    m01 = mask[:, 1 : h + 2, 0 : w + 1]
+    m10 = mask[:, 0 : h + 1, 1 : w + 2]
+    m11 = mask[:, 0 : h + 1, 0 : w + 1]
+    shifted_mask = (wy0 * wx0) * m00 + (wy0 * wx1) * m01 + (wy1 * wx0) * m10 + (wy1 * wx1) * m11
+    return shifted, shifted_mask
+
+
+def _resample_tile_z(tile_zyx: torch.Tensor, shift_z: float) -> tuple[torch.Tensor, torch.Tensor]:
+    """按连续轴向偏移 `shift_z` 对三维视野 `(Z, H, W)` 执行线性重采样，并返回边界权重。"""
+    z_dim = tile_zyx.shape[0]
+    dev = tile_zyx.device
+    if z_dim <= 1 or abs(shift_z) < 1e-4:
+        return tile_zyx, torch.ones((z_dim, 1, 1), device=dev, dtype=torch.float32)
+
+    z_out = torch.arange(z_dim, device=dev, dtype=torch.float32)
+    z_src = z_out - float(shift_z)
+    in_bounds = (z_src >= -0.5) & (z_src <= float(z_dim - 1) + 0.5)
+    z_clamped = torch.clamp(z_src, 0.0, float(z_dim - 1))
+    z0 = torch.floor(z_clamped).long()
+    z1 = torch.clamp(z0 + 1, max=z_dim - 1)
+    wz = (z_clamped - z0.float()).view(-1, 1, 1)
+    interp = (1.0 - wz) * tile_zyx[z0] + wz * tile_zyx[z1]
+    # 越界末端保留极小兜底权重 1e-3，避免仅被单视野覆盖的边缘焦面出现空洞
+    z_weight = torch.where(in_bounds, torch.ones_like(z_out), torch.full_like(z_out, 1e-3)).view(-1, 1, 1)
+    return interp, z_weight
+
+
+def _blur_2d_5tap(x_bchw: torch.Tensor) -> torch.Tensor:
+    """可分离 Burt-Adelson 五抽头二项式低通滤波 `[1, 4, 6, 4, 1] / 16`。"""
+    k = torch.tensor([1.0, 4.0, 6.0, 4.0, 1.0], device=x_bchw.device, dtype=x_bchw.dtype) / 16.0
+    c = x_bchw.shape[1]
+    kh = k.view(1, 1, 1, 5).expand(c, 1, 1, 5)
+    kv = k.view(1, 1, 5, 1).expand(c, 1, 5, 1)
+    h, w = x_bchw.shape[-2], x_bchw.shape[-1]
+    px = min(2, max(w - 1, 0))
+    py = min(2, max(h - 1, 0))
+    out = x_bchw
+    if px == 2:
+        out = F.conv2d(F.pad(out, (2, 2, 0, 0), mode="reflect"), kh, groups=c)
+    if py == 2:
+        out = F.conv2d(F.pad(out, (0, 0, 2, 2), mode="reflect"), kv, groups=c)
+    return out
+
+
+def _downsample_2x(x_bchw: torch.Tensor) -> torch.Tensor:
+    """金字塔二级降采样。"""
+    blurred = _blur_2d_5tap(x_bchw)
+    return blurred[:, :, ::2, ::2]
+
+
+def _upsample_to(x_bchw: torch.Tensor, target_hw: tuple[int, int]) -> torch.Tensor:
+    """双线性上采样至精确目标分辨率，兼容任意奇偶画布尺寸。"""
+    return F.interpolate(x_bchw, size=target_hw, mode="bilinear", align_corners=False)
+
+
+def _assemble_multiband_zyx(
+    tiles: list[np.ndarray],
+    pos_z: np.ndarray,
+    pos_xy: np.ndarray,
+    out_h: int,
+    out_w: int,
+    *,
+    is_3d: bool,
+    feather_fraction: float,
+    pyramid_levels: int,
+    device: torch.device,
+) -> tuple[np.ndarray, np.ndarray]:
+    """归一化卷积 Burt-Adelson 多频段拉普拉斯金字塔融合（按 Z 轴分块流式计算以严控显存）。"""
+    first = np.asarray(tiles[0], dtype=np.float32)
+    z_dim = first.shape[0] if is_3d else 1
+    h, w = first.shape[-2], first.shape[-1]
+    n_tiles = len(tiles)
+
+    max_lvl_by_dim = max(1, int(np.floor(np.log2(max(min(h, w) // 16, 2)))))
+    n_levels = int(np.clip(pyramid_levels, 1, min(6, max_lvl_by_dim)))
+
+    # 仅在二维空间预计算一次各视野覆盖掩膜、羽化掩膜与 Voronoi 优势区（全部 Z 层共享）
+    dist_pillow = build_distance_pillow(h, w, device=device)
+    taper_w = build_raised_cosine_weights(h, w, feather_fraction=max(feather_fraction, 0.14), device=device)
+
+    foot_masks: list[torch.Tensor] = []
+    taper_masks: list[torch.Tensor] = []
+    dist_canvas = torch.full((n_tiles, out_h, out_w), -1.0, device=device, dtype=torch.float32)
+    cov_sum = torch.zeros((out_h, out_w), device=device, dtype=torch.float32)
+
+    tile_placements: list[tuple[int, int, float, float, int, int, int, int]] = []
+    for k in range(n_tiles):
+        py, px = float(pos_xy[k, 0]), float(pos_xy[k, 1])
+        iy, ix = int(np.floor(py)), int(np.floor(px))
+        fy, fx = py - iy, px - ix
+
+        m_k = torch.zeros((out_h, out_w), device=device, dtype=torch.float32)
+        t_k = torch.zeros((out_h, out_w), device=device, dtype=torch.float32)
+        if fy < 1e-4 and fx < 1e-4:
+            y1, x1 = min(iy + h, out_h), min(ix + w, out_w)
+            sh, sw = y1 - iy, x1 - ix
+            m_k[iy:y1, ix:x1] = 1.0
+            t_k[iy:y1, ix:x1] = taper_w[:sh, :sw]
+            dist_canvas[k, iy:y1, ix:x1] = dist_pillow[:sh, :sw]
+            tile_placements.append((iy, ix, 0.0, 0.0, y1, x1, sh, sw))
+        else:
+            sh_d, sh_m = _shift_subpixel_zyx(dist_pillow.unsqueeze(0), fy, fx)
+            sh_t, _ = _shift_subpixel_zyx(taper_w.unsqueeze(0), fy, fx)
+            y1, x1 = min(iy + h + 1, out_h), min(ix + w + 1, out_w)
+            sh, sw = y1 - iy, x1 - ix
+            mk_patch = torch.clamp(sh_m[0, :sh, :sw], 0.0, 1.0)
+            m_k[iy:y1, ix:x1] = mk_patch
+            t_k[iy:y1, ix:x1] = sh_t[0, :sh, :sw]
+            dist_canvas[k, iy:y1, ix:x1] = torch.where(
+                mk_patch > 1e-3, sh_d[0, :sh, :sw] / torch.clamp(mk_patch, min=1e-3), torch.full_like(mk_patch, -1.0)
+            )
+            tile_placements.append((iy, ix, fy, fx, y1, x1, sh, sw))
+        foot_masks.append(m_k)
+        taper_masks.append(t_k)
+        cov_sum += m_k
+
+    # 构造带平局均分的 Voronoi 优势掩膜（任意被覆盖像素上各视野权重之和严格为 1）
+    max_d = dist_canvas.max(dim=0, keepdim=True).values
+    is_win = (dist_canvas >= (max_d - 1e-4)) & (dist_canvas >= 0.0)
+    win_cnt = torch.clamp(is_win.float().sum(dim=0, keepdim=True), min=1.0)
+    voronoi = is_win.float() / win_cnt
+
+    level_hws: list[tuple[int, int]] = [(out_h, out_w)]
+    cur_h, cur_w = out_h, out_w
+    for _ in range(n_levels):
+        cur_h = (cur_h + 1) // 2
+        cur_w = (cur_w + 1) // 2
+        level_hws.append((cur_h, cur_w))
+
+    w_pyrs: list[list[torch.Tensor]] = []
+    m_pyrs: list[list[torch.Tensor]] = []
+    for k in range(n_tiles):
+        wk_list = [voronoi[k : k + 1].unsqueeze(0)]
+        tk_cur = taper_masks[k : k + 1][0].unsqueeze(0).unsqueeze(0)
+        mk_list = [foot_masks[k : k + 1][0].unsqueeze(0).unsqueeze(0)]
+        tk_list = [tk_cur]
+        for _ in range(n_levels):
+            wk_list.append(_downsample_2x(wk_list[-1]))
+            mk_list.append(_downsample_2x(mk_list[-1]))
+            tk_list.append(_downsample_2x(tk_list[-1]))
+        # 高/中频细节按平滑后的 Voronoi 切换（避免重影），最粗低频残差层改用全宽羽化权重以平滑过渡低频晕轮
+        mod_w = []
+        for l_idx in range(n_levels):
+            w_raw = wk_list[l_idx] * torch.clamp(tk_list[l_idx], min=1e-4) * (mk_list[l_idx] > 1e-3).float()
+            mod_w.append(w_raw)
+        mod_w.append(torch.clamp(tk_list[n_levels], min=1e-4) * (mk_list[n_levels] > 1e-3).float())
+        w_pyrs.append(mod_w)
+        m_pyrs.append(mk_list)
+
+    w_sums = [
+        torch.clamp(sum(w_pyrs[k][l_idx] for k in range(n_tiles)), min=1e-7) for l_idx in range(n_levels + 1)
+    ]
+    for k in range(n_tiles):
+        for l_idx in range(n_levels + 1):
+            w_pyrs[k][l_idx] = w_pyrs[k][l_idx] / w_sums[l_idx]
+
+    has_z_shift = bool(is_3d and np.max(np.abs(pos_z)) >= 1e-4)
+    chunk_z = 1 if not is_3d else max(1, min(z_dim, int(48_000_000 // max(out_h * out_w, 1))))
+    out_np = np.zeros((z_dim, out_h, out_w), dtype=np.float32)
+
+    for z_start in range(0, z_dim, chunk_z):
+        z_end = min(z_dim, z_start + chunk_z)
+        bz = z_end - z_start
+
+        acc_lap: list[torch.Tensor] = [
+            torch.zeros((bz, 1, lh, lw), device=device, dtype=torch.float32) for (lh, lw) in level_hws
+        ]
+
+        for k in range(n_tiles):
+            iy, ix, fy, fx, y1, x1, sh, sw = tile_placements[k]
+            arr = np.asarray(tiles[k], dtype=np.float32)
+            if not is_3d:
+                chunk_t = torch.from_numpy(arr[None, :, :]).to(device=device, dtype=torch.float32)
+            elif not has_z_shift:
+                chunk_t = torch.from_numpy(np.ascontiguousarray(arr[z_start:z_end])).to(
+                    device=device, dtype=torch.float32
+                )
+            else:
+                z_out_c = np.arange(z_start, z_end, dtype=np.float32)
+                z_src_c = np.clip(z_out_c - float(pos_z[k]), 0.0, float(z_dim - 1))
+                z0 = np.floor(z_src_c).astype(np.int64)
+                z1 = np.minimum(z0 + 1, z_dim - 1)
+                wz = (z_src_c - z0)[:, None, None].astype(np.float32)
+                interp_np = (1.0 - wz) * arr[z0] + wz * arr[z1]
+                chunk_t = torch.from_numpy(np.ascontiguousarray(interp_np)).to(device=device, dtype=torch.float32)
+
+            canvas_k = torch.zeros((bz, 1, out_h, out_w), device=device, dtype=torch.float32)
+            if fy < 1e-4 and fx < 1e-4:
+                canvas_k[:, 0, iy:y1, ix:x1] = chunk_t[:, :sh, :sw]
+            else:
+                shifted_k, _ = _shift_subpixel_zyx(chunk_t, fy, fx)
+                canvas_k[:, 0, iy:y1, ix:x1] = shifted_k[:, :sh, :sw]
+
+            # 归一化卷积高斯金字塔 G_l = down(num_l) / clamp(down(mask_l), eps)，数学上彻底消除边缘渗黑
+            num_cur = canvas_k
+            g_pyr: list[torch.Tensor] = [
+                torch.where(
+                    m_pyrs[k][0] > 1e-4, num_cur / torch.clamp(m_pyrs[k][0], min=1e-4), torch.zeros_like(num_cur)
+                )
+            ]
+            for l_idx in range(n_levels):
+                num_cur = _downsample_2x(num_cur)
+                mk_l = m_pyrs[k][l_idx + 1]
+                g_l = torch.where(mk_l > 1e-4, num_cur / torch.clamp(mk_l, min=1e-4), torch.zeros_like(num_cur))
+                g_pyr.append(g_l)
+
+            for l_idx in range(n_levels):
+                up_next = _upsample_to(g_pyr[l_idx + 1], level_hws[l_idx])
+                lap_l = g_pyr[l_idx] - up_next
+                acc_lap[l_idx] += lap_l * w_pyrs[k][l_idx]
+            acc_lap[n_levels] += g_pyr[n_levels] * w_pyrs[k][n_levels]
+
+        # 由粗到细重构融合后的拉普拉斯金字塔
+        recon = acc_lap[n_levels]
+        for l_idx in range(n_levels - 1, -1, -1):
+            recon = _upsample_to(recon, level_hws[l_idx]) + acc_lap[l_idx]
+
+        covered_mask = (cov_sum > 1e-6).unsqueeze(0).unsqueeze(0)
+        recon = torch.where(covered_mask, recon, torch.zeros_like(recon))
+        out_np[z_start:z_end] = recon[:, 0].cpu().numpy()
+
+    weight_np = cov_sum.cpu().numpy()
+    return (out_np if is_3d else out_np[0]), weight_np
+
+
+def _dct1d_type2(x: torch.Tensor) -> torch.Tensor:
+    """基于 Makhoul 偶奇重排的精确 1D Type-II 离散余弦变换（CPU/CUDA 原生支持）。"""
+    n = x.shape[-1]
+    v = torch.cat([x[..., ::2], x[..., 1::2].flip(-1)], dim=-1)
+    k = torch.arange(n, device=x.device, dtype=torch.float32)
+    phase = torch.exp(-1j * np.pi * k / (2.0 * float(n)))
+    return (torch.fft.fft(v, dim=-1) * phase).real
+
+
+def _idct1d_type2(x_dct: torch.Tensor) -> torch.Tensor:
+    """精确 1D 逆 Type-II 离散余弦变换（与 `_dct1d_type2` 互逆精度达 ~1e-6）。"""
+    n = x_dct.shape[-1]
+    k = torch.arange(n, device=x_dct.device, dtype=torch.float32)
+    x_rev = torch.cat([torch.zeros_like(x_dct[..., :1]), x_dct[..., 1:].flip(-1)], dim=-1)
+    w_spec = torch.complex(x_dct, -x_rev) * torch.exp(1j * np.pi * k / (2.0 * float(n)))
+    v = torch.fft.ifft(w_spec, dim=-1).real
+    out = torch.empty_like(x_dct)
+    out[..., ::2] = v[..., : (n + 1) // 2]
+    out[..., 1::2] = v[..., (n + 1) // 2 :].flip(-1)
+    return out
+
+
+def _solve_screened_poisson_2d(
+    gy: torch.Tensor,
+    gx: torch.Tensor,
+    u_base: torch.Tensor,
+    *,
+    screen_len_px: float,
+) -> torch.Tensor:
+    """齐次 Neumann 边界 2D 屏蔽泊松方程闭式 DCT-II 求解器：(-Delta + lam) U = -div(g) + lam * U_base。"""
+    _, h, w = u_base.shape
+    # 计算离散负散度 -div(g)，对应前向差分梯度算子的严格伴随转置
+    rhs = torch.zeros_like(u_base)
+    rhs[:, :-1, :] -= gy
+    rhs[:, 1:, :] += gy
+    rhs[:, :, :-1] -= gx
+    rhs[:, :, 1:] += gx
+
+    # 屏蔽系数 lam 将波长大于 screen_len_px 的超低频定量折射率锚定至多频段基线
+    lam = (2.0 * float(np.pi) / max(float(screen_len_px), 16.0)) ** 2
+    rhs = rhs + lam * u_base
+
+    ky = torch.arange(h, device=u_base.device, dtype=torch.float32)
+    kx = torch.arange(w, device=u_base.device, dtype=torch.float32)
+    denom = (
+        (2.0 - 2.0 * torch.cos(float(np.pi) * ky / float(h)))[:, None]
+        + (2.0 - 2.0 * torch.cos(float(np.pi) * kx / float(w)))[None, :]
+        + lam
+    )
+    rhs_dct = _dct1d_type2(_dct1d_type2(rhs).transpose(-1, -2)).transpose(-1, -2)
+    sol_dct = rhs_dct / denom[None, :, :]
+    return _idct1d_type2(_idct1d_type2(sol_dct).transpose(-1, -2)).transpose(-1, -2)
+
+
+def _fft_shift_2d_batch(vol_zhw: torch.Tensor, dy_frac: float, dx_frac: float) -> torch.Tensor:
+    """全通幺正二维傅里叶亚像素移位（|H(w)| === 1.0，零双线性低通模糊与零噪声方差衰减）。"""
+    if abs(dy_frac) < 1e-4 and abs(dx_frac) < 1e-4:
+        return vol_zhw
+    _, h, w = vol_zhw.shape
+    pad = min(16, max(4, min(h, w) // 8))
+    x = F.pad(vol_zhw.unsqueeze(1), (pad, pad, pad, pad), mode="reflect").squeeze(1)
+    _, hp, wp = x.shape
+    ky = torch.fft.fftfreq(hp, device=x.device, dtype=torch.float32)[:, None]
+    kx = torch.fft.rfftfreq(wp, device=x.device, dtype=torch.float32)[None, :]
+    phase = torch.exp(-2j * np.pi * (ky * float(dy_frac) + kx * float(dx_frac)))
+    shifted = torch.fft.irfft2(torch.fft.rfft2(x) * phase[None, :, :], s=(hp, wp))
+    return shifted[:, pad:-pad, pad:-pad]
+
+
+def _box_mean_2d_batch(vol_zhw: torch.Tensor, ksize: int) -> torch.Tensor:
+    """对 `(Z, H, W)` 批次执行反射边界局部二维均值滤波。"""
+    p = ksize // 2
+    return F.avg_pool2d(
+        F.pad(vol_zhw.unsqueeze(1), (p, p, p, p), mode="reflect"), kernel_size=ksize, stride=1
+    ).squeeze(1)
+
+
+def _estimate_overlap_feather_fraction(
+    pos_xy: np.ndarray,
+    h: int,
+    w: int,
+    fallback: float,
+) -> float:
+    """从已求解的相邻视野间距自动推断实际重叠带宽度比例。"""
+    if len(pos_xy) < 2:
+        return float(np.clip(fallback, 0.04, 0.45))
+    dists: list[float] = []
+    for a in range(len(pos_xy)):
+        for b in range(a + 1, len(pos_xy)):
+            dy = abs(float(pos_xy[b, 0] - pos_xy[a, 0]))
+            dx = abs(float(pos_xy[b, 1] - pos_xy[a, 1]))
+            if dy < h and dx < w:
+                if dy > dx and (h - dy) > 4:
+                    dists.append((h - dy) / float(h))
+                elif dx >= dy and (w - dx) > 4:
+                    dists.append((w - dx) / float(w))
+    ov_est = min(dists) if dists else fallback
+    return float(np.clip(ov_est * 0.95, 0.04, 0.45))
+
+
+def _assemble_poisson_zyx(
+    tiles: list[np.ndarray],
+    pos_z: np.ndarray,
+    pos_xy: np.ndarray,
+    out_h: int,
+    out_w: int,
+    *,
+    is_3d: bool,
+    feather_fraction: float,
+    pyramid_levels: int,
+    device: torch.device,
+) -> tuple[np.ndarray, np.ndarray]:
+    """幺正傅里叶移位 + 能量守恒 C² 升余弦梯度域屏蔽泊松无缝融合。
+
+    由三条第一性物理性质共同彻底消除 2D/3D Z 栈中所有肉眼可见的拼接痕迹：
+    1. 全通幺正傅里叶亚像素移位（|H(w)| === 1.0）：避免双线性插值对亚像素偏移视野造成高频锐度模糊与噪声方差下降；
+    2. 匹配重叠宽度的 C² 升余弦梯度平滑融合 + 高频局部二阶矩能量守恒 sqrt(E_avg / E_lin)：
+       彻底消除 1-px Voronoi 旋度奇异线，同时让不相关背景散粒噪声方差在重叠带左/中/右严格恒定，
+       而相关生物细胞结构处 E_avg / E_lin == 1.0，不产生任何虚假锐化；
+    3. 精确 2D DCT 齐次 Neumann 屏蔽泊松积分：在梯度域融合中数学消灭 (I_i - I_j) * grad(w) 引起的马赫带，
+       同时将超低频全局折射率/强度严格锚定到归一化卷积多频段基线。
+    """
+    base_res, weight_np = _assemble_multiband_zyx(
+        tiles,
+        pos_z,
+        pos_xy,
+        out_h,
+        out_w,
+        is_3d=is_3d,
+        feather_fraction=feather_fraction,
+        pyramid_levels=pyramid_levels,
+        device=device,
+    )
+    base_vol = base_res if is_3d else base_res[None, :, :]
+    z_dim = base_vol.shape[0]
+    n_tiles = len(tiles)
+    first = np.asarray(tiles[0], dtype=np.float32)
+    ht, wt = first.shape[-2], first.shape[-1]
+
+    covered_2d = torch.from_numpy(weight_np > 1e-6).to(device=device)
+    has_uncovered = not bool(covered_2d.all().item())
+    has_z_shift = bool(is_3d and np.max(np.abs(pos_z)) >= 1e-4)
+
+    # 匹配实际重叠带宽的 C² 升余弦梯度权重，并清零外围 1~3 像素防反射边界污染梯度
+    eff_frac = _estimate_overlap_feather_fraction(pos_xy, ht, wt, feather_fraction)
+    cos_w = build_raised_cosine_weights(ht, wt, feather_fraction=eff_frac, device=device, min_weight=0.0)
+    rim = min(3, max(1, min(ht, wt) // 24))
+    cos_w[:rim, :] = 0.0
+    cos_w[-rim:, :] = 0.0
+    cos_w[:, :rim] = 0.0
+    cos_w[:, -rim:] = 0.0
+
+    k_loc = min(15, max(5, (min(ht, wt) // 8) | 1))
+    screen_len_px = max(0.55 * float(max(out_h, out_w)), 384.0)
+
+    chunk_z = 1 if not is_3d else max(1, min(z_dim, int(24_000_000 // max(out_h * out_w, 1))))
+    out_np = np.empty((z_dim, out_h, out_w), dtype=np.float32)
+
+    for z_start in range(0, z_dim, chunk_z):
+        z_end = min(z_dim, z_start + chunk_z)
+        bz = z_end - z_start
+
+        base_t = torch.from_numpy(np.ascontiguousarray(base_vol[z_start:z_end])).to(
+            device=device, dtype=torch.float32
+        )
+        if has_uncovered and bool(covered_2d.any().item()):
+            for zi in range(bz):
+                med_val = torch.median(base_t[zi][covered_2d])
+                base_t[zi] = torch.where(covered_2d, base_t[zi], med_val)
+
+        gy_low_n = torch.zeros((bz, out_h - 1, out_w), device=device, dtype=torch.float32)
+        gy_hf_n = torch.zeros((bz, out_h - 1, out_w), device=device, dtype=torch.float32)
+        gy_hf_e = torch.zeros((bz, out_h - 1, out_w), device=device, dtype=torch.float32)
+        gy_d = torch.zeros((1, out_h - 1, out_w), device=device, dtype=torch.float32)
+
+        gx_low_n = torch.zeros((bz, out_h, out_w - 1), device=device, dtype=torch.float32)
+        gx_hf_n = torch.zeros((bz, out_h, out_w - 1), device=device, dtype=torch.float32)
+        gx_hf_e = torch.zeros((bz, out_h, out_w - 1), device=device, dtype=torch.float32)
+        gx_d = torch.zeros((1, out_h, out_w - 1), device=device, dtype=torch.float32)
+
+        for k in range(n_tiles):
+            py, px = float(pos_xy[k, 0]), float(pos_xy[k, 1])
+            iy = max(0, int(np.floor(py)))
+            ix = max(0, int(np.floor(px)))
+            fy = py - float(iy)
+            fx = px - float(ix)
+            iy1 = min(out_h, iy + ht)
+            ix1 = min(out_w, ix + wt)
+            sh, sw = iy1 - iy, ix1 - ix
+            if sh < 6 or sw < 6:
+                continue
+
+            arr = np.asarray(tiles[k], dtype=np.float32)
+            if not is_3d:
+                chunk_np = arr[None, :, :]
+            elif not has_z_shift:
+                chunk_np = arr[z_start:z_end]
+            else:
+                z_out_c = np.arange(z_start, z_end, dtype=np.float32)
+                z_src_c = np.clip(z_out_c - float(pos_z[k]), 0.0, float(z_dim - 1))
+                z0 = np.floor(z_src_c).astype(np.int64)
+                z1 = np.minimum(z0 + 1, z_dim - 1)
+                wz = (z_src_c - z0)[:, None, None].astype(np.float32)
+                chunk_np = (1.0 - wz) * arr[z0] + wz * arr[z1]
+
+            t_ch = torch.from_numpy(np.ascontiguousarray(chunk_np)).to(device=device, dtype=torch.float32)
+            warped = _fft_shift_2d_batch(t_ch, fy, fx)[:, :sh, :sw]
+            w_p = cos_w[:sh, :sw]
+
+            # 将单视野前向差分梯度分解为局部低频斜率与零均值高频纹理/噪声，分别加权累加
+            t_gy = warped[:, 1:, :] - warped[:, :-1, :]
+            t_gx = warped[:, :, 1:] - warped[:, :, :-1]
+            t_gy_low = _box_mean_2d_batch(t_gy, k_loc)
+            t_gy_hf = t_gy - t_gy_low
+            t_gx_low = _box_mean_2d_batch(t_gx, k_loc)
+            t_gx_hf = t_gx - t_gx_low
+
+            wy = torch.minimum(w_p[:-1, :], w_p[1:, :]).unsqueeze(0)
+            wx = torch.minimum(w_p[:, :-1], w_p[:, 1:]).unsqueeze(0)
+
+            gy_low_n[:, iy : iy1 - 1, ix:ix1] += t_gy_low * wy
+            gy_hf_n[:, iy : iy1 - 1, ix:ix1] += t_gy_hf * wy
+            gy_hf_e[:, iy : iy1 - 1, ix:ix1] += _box_mean_2d_batch(t_gy_hf * t_gy_hf, k_loc) * wy
+            gy_d[:, iy : iy1 - 1, ix:ix1] += wy
+
+            gx_low_n[:, iy:iy1, ix : ix1 - 1] += t_gx_low * wx
+            gx_hf_n[:, iy:iy1, ix : ix1 - 1] += t_gx_hf * wx
+            gx_hf_e[:, iy:iy1, ix : ix1 - 1] += _box_mean_2d_batch(t_gx_hf * t_gx_hf, k_loc) * wx
+            gx_d[:, iy:iy1, ix : ix1 - 1] += wx
+
+        base_gy = base_t[:, 1:, :] - base_t[:, :-1, :]
+        base_gx = base_t[:, :, 1:] - base_t[:, :, :-1]
+
+        # 局部二阶矩能量守恒恢复系数 gain = sqrt(E_avg / E_lin)
+        gy_low = torch.where(gy_d > 1e-6, gy_low_n / torch.clamp(gy_d, min=1e-6), base_gy)
+        gy_hf = torch.where(gy_d > 1e-6, gy_hf_n / torch.clamp(gy_d, min=1e-6), torch.zeros_like(base_gy))
+        gy_e_avg = torch.where(gy_d > 1e-6, gy_hf_e / torch.clamp(gy_d, min=1e-6), torch.zeros_like(base_gy))
+        gy_e_lin = _box_mean_2d_batch(gy_hf * gy_hf, k_loc)
+        ratio_y = torch.where(
+            (gy_e_avg > 1e-12) & (gy_e_lin > 1e-12),
+            torch.clamp(gy_e_avg / torch.clamp(gy_e_lin, min=1e-12), min=1.0, max=2.25),
+            torch.ones_like(gy_e_avg),
+        )
+        gain_y = _box_mean_2d_batch(torch.sqrt(ratio_y), k_loc)
+        gy_out = gy_low + gy_hf * gain_y
+
+        gx_low = torch.where(gx_d > 1e-6, gx_low_n / torch.clamp(gx_d, min=1e-6), base_gx)
+        gx_hf = torch.where(gx_d > 1e-6, gx_hf_n / torch.clamp(gx_d, min=1e-6), torch.zeros_like(base_gx))
+        gx_e_avg = torch.where(gx_d > 1e-6, gx_hf_e / torch.clamp(gx_d, min=1e-6), torch.zeros_like(base_gx))
+        gx_e_lin = _box_mean_2d_batch(gx_hf * gx_hf, k_loc)
+        ratio_x = torch.where(
+            (gx_e_avg > 1e-12) & (gx_e_lin > 1e-12),
+            torch.clamp(gx_e_avg / torch.clamp(gx_e_lin, min=1e-12), min=1.0, max=2.25),
+            torch.ones_like(gx_e_avg),
+        )
+        gain_x = _box_mean_2d_batch(torch.sqrt(ratio_x), k_loc)
+        gx_out = gx_low + gx_hf * gain_x
+
+        solved = _solve_screened_poisson_2d(gy_out, gx_out, base_t, screen_len_px=screen_len_px)
+        if has_uncovered:
+            solved = torch.where(covered_2d[None, :, :], solved, torch.zeros_like(solved))
+        out_np[z_start:z_end] = solved.cpu().numpy()
+
+    return (out_np if is_3d else out_np[0]), weight_np
+
+
+def assemble_tiles_stitch(
+    tiles: list[np.ndarray] | np.ndarray,
+    positions: np.ndarray,
+    *,
+    feather_fraction: float = 0.20,
+    mode: str = "feather",
+    pyramid_levels: int = 5,
+    device: str = "cpu",
+) -> tuple[np.ndarray, np.ndarray]:
+    """阶段 5 主入口：按全局亚像素坐标将 2D `(Y, X)` 或 3D `(Z, Y, X)` 视野无缝拼装到统一画布。"""
+    if mode not in SUPPORTED_BLEND_MODES:
+        raise ValueError(f"不支持的融合模式 blend_mode={mode!r}")
+
+    first = np.asarray(tiles[0], dtype=np.float32)
+    is_3d = first.ndim == 3
+    if is_3d:
+        z_dim, h, w = first.shape
+    elif first.ndim == 2:
+        z_dim = 1
+        h, w = first.shape
+    else:
+        raise ValueError(f"输入视野维度必须为 2D (Y, X) 或 3D (Z, Y, X)，当前为 {first.shape}")
+
+    pos = np.asarray(positions, dtype=np.float64).copy()
+    if pos.shape[1] == 3:
+        # 轴向坐标以中位数居中，最大限度减少边缘 Z 层的越界截断
+        pos_z = pos[:, 0] - float(np.median(pos[:, 0]))
+        pos_xy = pos[:, 1:3]
+    else:
+        pos_z = np.zeros(pos.shape[0], dtype=np.float64)
+        pos_xy = pos
+
+    origin = np.min(pos_xy, axis=0)
+    pos_xy = pos_xy - origin
+    out_h = int(np.ceil(np.max(pos_xy[:, 0]) + h))
+    out_w = int(np.ceil(np.max(pos_xy[:, 1]) + w))
+
+    dev = torch.device(device)
+    with torch.no_grad():
+        if mode == "multiband":
+            return _assemble_multiband_zyx(
+                list(tiles),
+                pos_z,
+                pos_xy,
+                out_h,
+                out_w,
+                is_3d=is_3d,
+                feather_fraction=feather_fraction,
+                pyramid_levels=pyramid_levels,
+                device=dev,
+            )
+        if mode == "poisson":
+            return _assemble_poisson_zyx(
+                list(tiles),
+                pos_z,
+                pos_xy,
+                out_h,
+                out_w,
+                is_3d=is_3d,
+                feather_fraction=feather_fraction,
+                pyramid_levels=pyramid_levels,
+                device=dev,
+            )
+
+        if mode == "feather":
+            base_w = build_raised_cosine_weights(h, w, feather_fraction=feather_fraction, device=dev)
+        elif mode == "overlap_cosine":
+            # 自适应估计相邻重叠带宽度，使升余弦过渡严格匹配真实重叠区
+            eff_frac = _estimate_overlap_feather_fraction(pos_xy, h, w, feather_fraction)
+            base_w = build_raised_cosine_weights(h, w, feather_fraction=eff_frac, device=dev)
+        elif mode == "linear":
+            ys = torch.arange(h, device=dev, dtype=torch.float32) + 0.5
+            xs = torch.arange(w, device=dev, dtype=torch.float32) + 0.5
+            by = max(2.0, h * feather_fraction)
+            bx = max(2.0, w * feather_fraction)
+            wy = torch.clamp(torch.minimum(ys, float(h) - ys) / by, 1e-4, 1.0)
+            wx = torch.clamp(torch.minimum(xs, float(w) - xs) / bx, 1e-4, 1.0)
+            base_w = wy[:, None] * wx[None, :]
+        else:
+            base_w = torch.ones((h, w), device=dev, dtype=torch.float32)
+
+        has_z_shift = bool(is_3d and np.max(np.abs(pos_z)) >= 1e-4)
+        chunk_z = 1 if not is_3d else max(1, min(z_dim, int(128_000_000 // max(out_h * out_w, 1))))
+        out_np = np.zeros((z_dim, out_h, out_w), dtype=np.float32)
+        weight_2d_np = np.zeros((out_h, out_w), dtype=np.float32)
+
+        for z_start in range(0, z_dim, chunk_z):
+            z_end = min(z_dim, z_start + chunk_z)
+            bz = z_end - z_start
+            acc_num = torch.zeros((bz, out_h, out_w), device=dev, dtype=torch.float32)
+            acc_den = torch.zeros((bz if has_z_shift else 1, out_h, out_w), device=dev, dtype=torch.float32)
+
+            for k, (tile_np, (py, px)) in enumerate(zip(tiles, pos_xy, strict=True)):
+                arr = np.asarray(tile_np, dtype=np.float32)
+                if not is_3d:
+                    t_zyx = torch.from_numpy(arr[None, :, :]).to(device=dev, dtype=torch.float32)
+                    zw = torch.ones((1, 1, 1), device=dev, dtype=torch.float32)
+                elif not has_z_shift:
+                    t_zyx = torch.from_numpy(np.ascontiguousarray(arr[z_start:z_end])).to(
+                        device=dev, dtype=torch.float32
+                    )
+                    zw = torch.ones((1, 1, 1), device=dev, dtype=torch.float32)
+                else:
+                    full_t = torch.from_numpy(np.ascontiguousarray(arr)).to(device=dev, dtype=torch.float32)
+                    shifted_z, zw_all = _resample_tile_z(full_t, float(pos_z[k]))
+                    t_zyx = shifted_z[z_start:z_end]
+                    zw = zw_all[z_start:z_end]
+
+                iy = int(np.floor(py))
+                ix = int(np.floor(px))
+                fy = float(py - iy)
+                fx = float(px - ix)
+
+                if fy < 1e-4 and fx < 1e-4:
+                    y1 = min(iy + h, out_h)
+                    x1 = min(ix + w, out_w)
+                    sh = y1 - iy
+                    sw = x1 - ix
+                    w_patch = base_w[:sh, :sw][None, :, :] * zw
+                    if mode == "overwrite":
+                        acc_num[:, iy:y1, ix:x1] = t_zyx[:, :sh, :sw]
+                        acc_den[:, iy:y1, ix:x1] = 1.0
+                    else:
+                        acc_num[:, iy:y1, ix:x1] += t_zyx[:, :sh, :sw] * w_patch
+                        acc_den[:, iy:y1, ix:x1] += w_patch
+                else:
+                    weighted_tile = t_zyx * (base_w[None, :, :] * zw)
+                    shifted_num, _ = _shift_subpixel_zyx(weighted_tile, fy, fx)
+                    shifted_den_2d, _ = _shift_subpixel_zyx(base_w[None, :, :], fy, fx)
+                    y1 = min(iy + h + 1, out_h)
+                    x1 = min(ix + w + 1, out_w)
+                    sh = y1 - iy
+                    sw = x1 - ix
+                    if mode == "overwrite":
+                        raw_shifted, raw_mask = _shift_subpixel_zyx(t_zyx, fy, fx)
+                        valid = raw_mask[:, :sh, :sw] > 0.5
+                        expanded = valid.expand_as(acc_num[:, iy:y1, ix:x1])
+                        norm_patch = raw_shifted[:, :sh, :sw] / torch.clamp(raw_mask[:, :sh, :sw], min=1e-5)
+                        acc_num[:, iy:y1, ix:x1] = torch.where(expanded, norm_patch, acc_num[:, iy:y1, ix:x1])
+                        acc_den[:, iy:y1, ix:x1] = torch.where(
+                            valid.expand_as(acc_den[:, iy:y1, ix:x1]),
+                            torch.ones_like(acc_den[:, iy:y1, ix:x1]),
+                            acc_den[:, iy:y1, ix:x1],
+                        )
+                    else:
+                        acc_num[:, iy:y1, ix:x1] += shifted_num[:, :sh, :sw]
+                        acc_den[:, iy:y1, ix:x1] += shifted_den_2d[:, :sh, :sw] * zw
+
+            stitched_chunk = torch.where(
+                acc_den > 1e-7, acc_num / torch.clamp(acc_den, min=1e-7), torch.zeros_like(acc_num)
+            )
+            out_np[z_start:z_end] = stitched_chunk.cpu().numpy()
+            if z_start == 0:
+                weight_2d_np = acc_den[0].cpu().numpy()
+
+    return (out_np if is_3d else out_np[0]), weight_2d_np

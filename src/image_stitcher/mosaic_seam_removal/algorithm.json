@@ -1,0 +1,174 @@
+{
+  "id": "mosaic_seam_removal",
+  "name": "单图周期性拼接暗角块与十字接缝消除",
+  "version": "1.0.0",
+  "category": "postprocessing",
+  "modality": "fluorescence",
+  "language": "python",
+  "contract_version": "0.1.0",
+  "model_required": false,
+  "lifecycle": "request",
+  "supported_devices": [
+    "cpu",
+    "cuda"
+  ],
+  "method": "classical",
+  "vision_visible": false,
+  "description": "面向已合并但残留暗角枕形方格与矩形接缝的荧光大图：自动检测亚像素周期网格节距与裁剪起点，估计共享各向异性照明暗角曲面与分块曝光增益，并通过窄带切向阶跃抵消与二维调和边值插值消除水平、垂直及四角十字黑缝。",
+  "input": {
+    "axes": "YX",
+    "dtypes": [
+      "uint8",
+      "uint16",
+      "float32"
+    ],
+    "min_shape": [
+      48,
+      48
+    ],
+    "description": "已拼接的单通道荧光大图 (Y, X)，可含周期性暗角块与接缝阶跃。"
+  },
+  "output": {
+    "axes": "YX",
+    "dtype": "same",
+    "dtypes": [
+      "uint8",
+      "uint16",
+      "float32"
+    ],
+    "semantic": "intensity",
+    "description": "消除周期性暗角方格与网格接缝后的等尺寸同位深荧光大图。"
+  },
+  "result_contract": "named_arrays_v1",
+  "default_output": "image",
+  "outputs": {
+    "image": {
+      "axes": "YX",
+      "dtype": "same",
+      "dtypes": [
+        "uint8",
+        "uint16",
+        "float32"
+      ],
+      "semantic": "intensity",
+      "description": "消除周期性暗角方格与网格接缝后的等尺寸同位深荧光大图。"
+    },
+    "shading_field": {
+      "axes": "YX",
+      "dtype": "float32",
+      "dtypes": [
+        "float32"
+      ],
+      "semantic": "shading_field",
+      "present_when": {
+        "return_shading_field": true
+      },
+      "description": "估计的全画幅周期性归一化照明暗角场。"
+    }
+  },
+  "scalars": {
+    "detected_pitch_y": {
+      "type": "number",
+      "minimum": 1.0,
+      "maximum": 16384.0
+    },
+    "detected_pitch_x": {
+      "type": "number",
+      "minimum": 1.0,
+      "maximum": 16384.0
+    },
+    "seam_reduction_ratio": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 1.0
+    }
+  },
+  "parameters": {
+    "tile_height": {
+      "type": "integer",
+      "default": 0,
+      "label": "纵向图块节距",
+      "description": "手动指定纵向周期像素高度；填 0 时由差分梳状谱自动检测。",
+      "exposure": "basic",
+      "minimum": 0,
+      "maximum": 4096
+    },
+    "tile_width": {
+      "type": "integer",
+      "default": 0,
+      "label": "横向图块节距",
+      "description": "手动指定横向周期像素宽度；填 0 时由差分梳状谱自动检测。",
+      "exposure": "basic",
+      "minimum": 0,
+      "maximum": 4096
+    },
+    "offset_y": {
+      "type": "integer",
+      "default": -1,
+      "label": "纵向网格起点",
+      "description": "首条纵向周期网格相位偏移；填 -1 时自动估计。",
+      "exposure": "advanced",
+      "minimum": -1,
+      "maximum": 4096
+    },
+    "offset_x": {
+      "type": "integer",
+      "default": -1,
+      "label": "横向网格起点",
+      "description": "首条横向周期网格相位偏移；填 -1 时自动估计。",
+      "exposure": "advanced",
+      "minimum": -1,
+      "maximum": 4096
+    },
+    "shading_strength": {
+      "type": "number",
+      "default": 1.0,
+      "label": "暗角补偿强度",
+      "description": "对数域共享照明包络的逆补偿倍率，1.0 为完全物理平场。",
+      "exposure": "basic",
+      "minimum": 0.0,
+      "maximum": 1.5
+    },
+    "equalize_tiles": {
+      "type": "boolean",
+      "default": true,
+      "label": "虚拟分块光度均衡",
+      "description": "求解二维网格马尔可夫场以消除相邻图块的残余曝光跳变。",
+      "exposure": "basic"
+    },
+    "seam_healing": {
+      "type": "boolean",
+      "default": true,
+      "label": "接缝连续性修复",
+      "description": "启用跨缝切向阶跃消除与二维调和拉普拉斯插值，消除十字黑缝并保留细胞纹理。",
+      "exposure": "basic"
+    },
+    "seam_half_width": {
+      "type": "integer",
+      "default": 0,
+      "label": "接缝修复半宽",
+      "description": "跨接缝过渡半带宽像素数；填 0 时按周期与羽化宽度自适应设定。",
+      "exposure": "advanced",
+      "minimum": 0,
+      "maximum": 64
+    },
+    "baseline_mode": {
+      "type": "string",
+      "default": "preserve",
+      "label": "暗底基线模式",
+      "description": "preserve 保持原始暗背景基座，zero 输出零基座净荧光强度。",
+      "exposure": "basic",
+      "enum": [
+        "preserve",
+        "zero"
+      ]
+    },
+    "return_shading_field": {
+      "type": "boolean",
+      "default": false,
+      "label": "输出暗角场",
+      "description": "开启后在 outputs.shading_field 额外返回 float32 全画幅照明暗角场。",
+      "exposure": "advanced"
+    }
+  }
+}

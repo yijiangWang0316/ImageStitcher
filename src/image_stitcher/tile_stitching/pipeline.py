@@ -1,0 +1,435 @@
+"""2D/3D 全模态显微图像物理拼接主流程编排器。
+
+完整串联 6 个物理阶段（零神经网络权重、全透明诊断输出）：
+- 阶段 0：边缘伪影预裁切、成像模态自动判别、四向扫描拓扑自动判别（光栅/蛇形/逆顺螺旋）；
+- 阶段 1：多模态平场暗角（手动/自动多项式/对数极坐标）或加性背景碗面初估计；
+- 阶段 2：GPU/CPU 尺度不变 2D/3D DoG/梯度 FFT-NCC + 解析 Legendre 亚像素 RBNCC 配准；
+- 阶段 3：2D/3D 各向异性多尺度 Huber IRLS 弹簧网络全局位姿平差；
+- 阶段 3.5：基于精确亚像素重叠几何的样本无关暗角比值 / 加性偶基底碗面二次精修；
+- 阶段 4：模态感知全局乘性对数增益或三维 Z 平滑逐层加性基线均衡；
+- 阶段 5：升余弦羽化 / 多频段金字塔 / 幺正傅里叶能量守恒 C² 屏蔽泊松无缝融合与智能边角回填。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import Any
+
+import numpy as np
+
+from .flatfield_correction import (
+    apply_vignetting_correction,
+    detect_imaging_modality,
+    estimate_additive_bowl_from_overlaps,
+    estimate_vignetting,
+    estimate_vignetting_from_overlaps,
+)
+from .grid_layout import (
+    SUPPORTED_SCAN_ORDERS,
+    build_nominal_grid_positions,
+    cast_to_target_dtype,
+    infer_grid_shape,
+    largest_inscribed_valid_bbox,
+    unpack_tiles,
+)
+from .photometry_equalizer import apply_photometry, equalize_photometry
+from .pose_optimization import optimize_pose_graph
+from .registration_3d import register_overlapping_tiles, score_scan_topology
+from .seam_blending import assemble_tiles_stitch
+
+
+def run_tile_stitching(
+    tiles: Sequence[np.ndarray] | np.ndarray,
+    positions: np.ndarray | Sequence[Sequence[float]] | None = None,
+    *,
+    grid_shape: tuple[int, int] | None = None,
+    grid_cols: int = 0,
+    overlap: float | tuple[float, float] = 0.15,
+    step_hw: tuple[float, float] | None = None,
+    scan_order: str = "raster",
+    modality: str = "auto",
+    border_crop_px: int = 0,
+    vignetting_mode: str = "auto",
+    shading_normalization: str = "peak",
+    shading_bounds: tuple[float, float] = (0.35, 1.25),
+    estimate_dark: bool = True,
+    flat_field: np.ndarray | None = None,
+    dark_field: np.ndarray | None = None,
+    register: bool = True,
+    align_z: bool = True,
+    max_shift_px: float = 24.0,
+    max_shift_z: int = 4,
+    min_overlap_px: int = 10,
+    min_rbncc: float = 0.25,
+    min_psr: float = 6.0,
+    stage_prior_weight: float = 1e-3,
+    huber_clip_px: float = 2.5,
+    huber_clip_z: float = 1.0,
+    equalize_exposure: bool = True,
+    photometry_mode: str = "auto",
+    blend_mode: str = "feather",
+    feather_fraction: float = 0.20,
+    pyramid_levels: int = 5,
+    baseline_mode: str = "preserve",
+    fill_mode: str = "auto",
+    crop_to_valid: bool = False,
+    output_dtype: str | None = None,
+    device: str = "cpu",
+) -> dict[str, Any]:
+    """执行完整 2D/3D 全模态多视野显微图像物理拼接流程，返回拼接图、标量指标与详尽诊断信息。"""
+    if baseline_mode not in {"preserve", "zero"}:
+        raise ValueError(f"不支持的暗底基线模式 baseline_mode={baseline_mode!r}")
+    if fill_mode not in {"auto", "zero", "median"}:
+        raise ValueError(f"不支持的边角填充模式 fill_mode={fill_mode!r}")
+    if scan_order not in SUPPORTED_SCAN_ORDERS:
+        raise ValueError(f"不支持的扫描顺序 scan_order={scan_order!r}")
+
+    raw_tiles, orig_dtype = unpack_tiles(tiles)
+    n_tiles = len(raw_tiles)
+    is_3d = raw_tiles[0].ndim == 3
+    raw_h, raw_w = raw_tiles[0].shape[-2], raw_tiles[0].shape[-1]
+
+    # 阶段 0a：可选外缘裁边（用于剔除 3D PGT / ODT 断层重建边界卷绕伪影）
+    crop = int(border_crop_px)
+    if crop < 0 or 2 * crop >= min(raw_h, raw_w) - 16:
+        raise ValueError(f"裁边宽度 border_crop_px={crop} 超出单视野尺寸 ({raw_h}, {raw_w}) 合法范围")
+    if crop > 0:
+        if is_3d:
+            tile_list = [t[:, crop:-crop, crop:-crop] for t in raw_tiles]
+        else:
+            tile_list = [t[crop:-crop, crop:-crop] for t in raw_tiles]
+    else:
+        tile_list = raw_tiles
+    tile_hw = (tile_list[0].shape[-2], tile_list[0].shape[-1])
+
+    # 阶段 0b：自动识别成像模态（荧光 / 无标记定量相位折射率 / 透射明场）
+    resolved_modality, mod_stats = detect_imaging_modality(tile_list) if modality == "auto" else (modality, {})
+
+    # 阶段 0c：构建标称载物台坐标，并在 scan_order="auto" 时执行四向拓扑互相关竞争判别
+    topology_check: dict[str, Any] = {"requested_scan_order": scan_order}
+    resolved_scan_order = scan_order
+    if positions is None:
+        resolved_grid = grid_shape if grid_shape is not None else infer_grid_shape(n_tiles, grid_cols=grid_cols)
+        if resolved_grid[0] * resolved_grid[1] != n_tiles:
+            raise ValueError(f"网格尺寸 grid_shape={resolved_grid} 与输入视野数 {n_tiles} 不匹配")
+
+        # 若启用了边界预裁切且未显式传入步距，仍以原始视野物理尺寸换算载物台步进距离
+        eff_step_hw = step_hw
+        if eff_step_hw is None and crop > 0:
+            if isinstance(overlap, (tuple, list)):
+                ov_y, ov_x = float(overlap[0]), float(overlap[1])
+            else:
+                ov_y = ov_x = float(overlap)
+            eff_step_hw = (raw_h * (1.0 - ov_y), raw_w * (1.0 - ov_x))
+
+        if scan_order == "auto" and resolved_grid[0] >= 2 and resolved_grid[1] >= 2:
+            candidates = (
+                ("raster", "snake", "spiral_ccw", "spiral_cw")
+                if (resolved_grid[0] >= 3 or resolved_grid[1] >= 3)
+                else ("raster", "snake")
+            )
+            best_order = "raster"
+            best_score = -1.0
+            best_xy: np.ndarray | None = None
+            cand_scores: dict[str, float] = {}
+            for cand in candidates:
+                pos_c = build_nominal_grid_positions(
+                    resolved_grid, tile_hw, overlap=overlap, scan_order=cand, step_hw=eff_step_hw
+                )
+                sc_c = score_scan_topology(
+                    tile_list, pos_c, modality=resolved_modality, max_shift_px=max_shift_px, device=device
+                )
+                cand_scores[cand] = sc_c
+                if sc_c > best_score:
+                    best_score = sc_c
+                    best_order = cand
+                    best_xy = pos_c
+            resolved_scan_order = best_order
+            assert best_xy is not None
+            nominal_xy = best_xy
+            topology_check.update(
+                {
+                    "resolved_scan_order": resolved_scan_order,
+                    "raster_score": cand_scores.get("raster", 0.0),
+                    "snake_score": cand_scores.get("snake", 0.0),
+                    "candidate_scores": cand_scores,
+                }
+            )
+        else:
+            resolved_scan_order = "raster" if scan_order == "auto" else scan_order
+            nominal_xy = build_nominal_grid_positions(
+                resolved_grid, tile_hw, overlap=overlap, scan_order=resolved_scan_order, step_hw=eff_step_hw
+            )
+            topology_check["resolved_scan_order"] = resolved_scan_order
+        nominal_pos = (
+            np.column_stack([np.zeros(n_tiles, dtype=np.float64), nominal_xy]) if (is_3d and align_z) else nominal_xy
+        )
+    else:
+        pos_in = np.asarray(positions, dtype=np.float64)
+        if pos_in.ndim != 2 or pos_in.shape[0] != n_tiles or pos_in.shape[1] not in (2, 3):
+            raise ValueError(f"positions 形状必须为 ({n_tiles}, 2) 或 ({n_tiles}, 3)，当前为 {pos_in.shape}")
+        if is_3d and align_z and pos_in.shape[1] == 2:
+            nominal_pos = np.column_stack([np.zeros(n_tiles, dtype=np.float64), pos_in])
+        elif (not is_3d or not align_z) and pos_in.shape[1] == 3:
+            nominal_pos = pos_in[:, 1:3]
+        else:
+            nominal_pos = pos_in
+        topology_check["resolved_scan_order"] = "explicit_positions"
+
+    # 阶段 1：多模态平场暗角与加性背景碗面初校正
+    vig_profile = estimate_vignetting(
+        tile_list,
+        mode=vignetting_mode,
+        modality=resolved_modality,
+        normalization=shading_normalization,
+        bounds=shading_bounds,
+        estimate_dark=estimate_dark,
+        flat_field=flat_field,
+        dark_field=dark_field,
+    )
+    corrected_tiles = [apply_vignetting_correction(t, vig_profile) for t in tile_list]
+
+    # 阶段 2 与阶段 3：GPU/CPU 2D/3D 尺度不变 RBNCC 相邻配准 + 多尺度 Huber 弹簧网络位姿图平差
+    if register and n_tiles > 1:
+        links = register_overlapping_tiles(
+            corrected_tiles,
+            nominal_pos,
+            modality=resolved_modality,
+            align_z=(is_3d and align_z),
+            max_shift_px=max_shift_px,
+            max_shift_z=max_shift_z,
+            min_overlap_px=min_overlap_px,
+            min_rbncc=min_rbncc,
+            min_psr=min_psr,
+            device=device,
+        )
+        # 若用户显式指定的扫描拓扑得分极低，自动对比其他拓扑并写入诊断建议（不擅自覆盖用户选择）
+        if (
+            positions is None
+            and scan_order in {"raster", "snake", "spiral", "spiral_ccw", "spiral_cw"}
+            and resolved_grid[0] >= 2
+            and resolved_grid[1] >= 2
+        ):
+            mean_curr = float(np.mean([lk.rbncc for lk in links])) if links else 0.0
+            if mean_curr < 0.15:
+                alt_pool = (
+                    ("raster", "snake", "spiral_ccw", "spiral_cw")
+                    if (resolved_grid[0] >= 3 or resolved_grid[1] >= 3)
+                    else ("raster", "snake")
+                )
+                norm_req = "spiral_ccw" if scan_order == "spiral" else scan_order
+                best_alt_order = None
+                best_alt_score = 0.0
+                for alt_order in alt_pool:
+                    if alt_order == norm_req:
+                        continue
+                    alt_pos = build_nominal_grid_positions(
+                        resolved_grid, tile_hw, overlap=overlap, scan_order=alt_order, step_hw=eff_step_hw
+                    )
+                    alt_score = score_scan_topology(
+                        corrected_tiles, alt_pos, modality=resolved_modality, max_shift_px=max_shift_px, device=device
+                    )
+                    if alt_score > best_alt_score:
+                        best_alt_score = alt_score
+                        best_alt_order = alt_order
+                if best_alt_order is not None and best_alt_score > max(3.0 * mean_curr, 0.25):
+                    topology_check["warning"] = (
+                        f"指定的 scan_order={scan_order!r} 平均互相关仅 {mean_curr:.3f}，"
+                        f"而 {best_alt_order!r} 达到 {best_alt_score:.3f}，建议改用 {best_alt_order!r} 或 'auto'。"
+                    )
+                    topology_check["alternate_scan_order"] = best_alt_order
+                    topology_check["alternate_score"] = best_alt_score
+
+        pose = optimize_pose_graph(
+            nominal_pos,
+            links,
+            stage_prior_weight=stage_prior_weight,
+            huber_clip_px=huber_clip_px,
+            huber_clip_z=huber_clip_z,
+        )
+        opt_positions = pose.positions
+        loop_rms = pose.loop_residual_rms
+        loop_rms_xy = pose.loop_residual_rms_xy
+        loop_rms_z = pose.loop_residual_rms_z
+        clipped_links = pose.clipped_links
+        pose_diag = pose.diagnostics
+
+        # 阶段 3.5：利用刚求解出的亚像素重叠几何，对暗背景稀疏荧光与无标记定量相位做样本无关平场/碗面精修
+        if (
+            resolved_modality == "fluorescence"
+            and bool(vig_profile.diagnostics.get("sparse_dark_bg", False))
+            and flat_field is None
+            and vignetting_mode != "none"
+            and sum(1 for lk in links if lk.valid) >= 2
+        ):
+            vig_profile = estimate_vignetting_from_overlaps(
+                tile_list,
+                opt_positions,
+                dark_offset=vig_profile.dark_offset,
+                mode=vig_profile.mode,
+                modality=resolved_modality,
+                normalization=shading_normalization,
+                bounds=shading_bounds,
+            )
+            corrected_tiles = [apply_vignetting_correction(t, vig_profile) for t in tile_list]
+        elif (
+            resolved_modality == "quantitative_phase"
+            and vig_profile.correction_kind == "additive"
+            and flat_field is None
+            and vignetting_mode != "none"
+            and sum(1 for lk in links if lk.valid) >= 2
+        ):
+            vig_profile = estimate_additive_bowl_from_overlaps(
+                tile_list,
+                opt_positions,
+                modality=resolved_modality,
+                normalization=shading_normalization,
+            )
+            corrected_tiles = [apply_vignetting_correction(t, vig_profile) for t in tile_list]
+    else:
+        links = (
+            register_overlapping_tiles(
+                corrected_tiles,
+                nominal_pos,
+                modality=resolved_modality,
+                align_z=False,
+                max_shift_px=max_shift_px,
+                min_overlap_px=min_overlap_px,
+                min_rbncc=min_rbncc,
+                min_psr=min_psr,
+                device=device,
+            )
+            if (equalize_exposure and n_tiles > 1)
+            else []
+        )
+        opt_positions = nominal_pos.copy()
+        loop_rms = loop_rms_xy = loop_rms_z = 0.0
+        clipped_links = 0
+        pose_diag = {"num_links": len(links), "valid_links": sum(1 for lk in links if lk.valid)}
+
+    # 阶段 4：模态感知全局光度增益或加性逐层基线均衡
+    if equalize_exposure and n_tiles > 1:
+        phot = equalize_photometry(
+            corrected_tiles,
+            opt_positions,
+            links,
+            mode=photometry_mode,
+            modality=resolved_modality,
+        )
+        equalized_tiles = apply_photometry(corrected_tiles, phot)
+        gains = phot.gains
+        offsets = phot.offsets
+        phot_rms = phot.residual_rms
+        phot_mode_used = phot.mode
+    else:
+        equalized_tiles = corrected_tiles
+        gains = np.ones(n_tiles, dtype=np.float32)
+        offsets = np.zeros(n_tiles, dtype=np.float32)
+        phot_rms = 0.0
+        phot_mode_used = "none"
+
+    # 阶段 5：GPU/CPU 2D/3D 亚像素接缝融合
+    canvas_float, weight_map = assemble_tiles_stitch(
+        equalized_tiles,
+        opt_positions,
+        feather_fraction=feather_fraction,
+        mode=blend_mode,
+        pyramid_levels=pyramid_levels,
+        device=device,
+    )
+
+    covered = weight_map > 1e-6
+    # 荧光乘性模式下按需加回估计的相机暗底基座
+    if (
+        baseline_mode == "preserve"
+        and vig_profile.correction_kind == "multiplicative"
+        and float(np.max(np.abs(vig_profile.dark_offset))) > 0.0
+    ):
+        pedestal_scalar = float(np.mean(vig_profile.dark_offset))
+        if canvas_float.ndim == 3:
+            canvas_float = np.where(covered[None, :, :], canvas_float + pedestal_scalar, canvas_float)
+        else:
+            canvas_float = np.where(covered, canvas_float + pedestal_scalar, canvas_float)
+
+    # 无标记定量折射率（如 1.333）与明场未覆盖边角自动回填背景中位数，防止出现 0 值黑边悬崖
+    use_median_fill = (fill_mode == "median") or (
+        fill_mode == "auto" and resolved_modality in {"quantitative_phase", "brightfield"}
+    )
+    if use_median_fill and not bool(covered.all()):
+        sample_plane = canvas_float[canvas_float.shape[0] // 2] if canvas_float.ndim == 3 else canvas_float
+        bg_fill = float(np.median(sample_plane[covered])) if bool(covered.any()) else 0.0
+        if canvas_float.ndim == 3:
+            canvas_float = np.where(covered[None, :, :], canvas_float, bg_fill)
+        else:
+            canvas_float = np.where(covered, canvas_float, bg_fill)
+
+    valid_bbox = (0, canvas_float.shape[-2], 0, canvas_float.shape[-1])
+    if crop_to_valid:
+        y0, y1, x0, x1 = largest_inscribed_valid_bbox(covered)
+        valid_bbox = (y0, y1, x0, x1)
+        if canvas_float.ndim == 3:
+            canvas_float = canvas_float[:, y0:y1, x0:x1]
+        else:
+            canvas_float = canvas_float[y0:y1, x0:x1]
+
+    stitched = cast_to_target_dtype(canvas_float, orig_dtype, output_dtype)
+
+    valid_links = [lk for lk in links if lk.valid]
+    mean_rbncc = float(np.mean([lk.rbncc for lk in valid_links])) if valid_links else 0.0
+    mean_psr = float(np.mean([lk.psr for lk in valid_links])) if valid_links else 0.0
+
+    return {
+        "outputs": {
+            "image": stitched,
+        },
+        "scalars": {
+            "mean_rbncc": float(np.clip(mean_rbncc, 0.0, 1.0)),
+            "registered_pairs": int(len(valid_links)),
+            "vignetting_peak_to_corner": float(np.clip(vig_profile.peak_to_corner, 0.5, 10.0)),
+            "loop_residual_rms_xy": float(np.clip(loop_rms_xy, 0.0, 1000.0)),
+            "loop_residual_rms_z": float(np.clip(loop_rms_z, 0.0, 1000.0)),
+        },
+        "diagnostics": {
+            "version": "1.0.0",
+            "device": device,
+            "modality": resolved_modality,
+            "modality_stats": mod_stats,
+            "border_crop_px": crop,
+            "topology_check": topology_check,
+            "nominal_positions": nominal_pos.copy(),
+            "positions": opt_positions.copy(),
+            "gains": gains.copy(),
+            "offsets": offsets.copy(),
+            "photometry_mode": phot_mode_used,
+            "blend_mode": blend_mode,
+            "vignetting_mode": vig_profile.mode,
+            "vignetting_kind": vig_profile.correction_kind,
+            "shading": vig_profile.shading.copy(),
+            "dark_offset": vig_profile.dark_offset.copy(),
+            "additive_background": vig_profile.additive_background.copy(),
+            "loop_residual_rms": float(loop_rms),
+            "loop_residual_rms_xy": float(loop_rms_xy),
+            "loop_residual_rms_z": float(loop_rms_z),
+            "clipped_links": int(clipped_links),
+            "photometric_rms": float(phot_rms),
+            "mean_psr": float(mean_psr),
+            "num_candidate_links": int(len(links)),
+            "registered_pairs": int(len(valid_links)),
+            "valid_bbox": valid_bbox,
+            "vignetting": vig_profile.diagnostics,
+            "pose_graph": pose_diag,
+            "links": [
+                {
+                    "i": lk.i,
+                    "j": lk.j,
+                    "shift_dz": lk.shift_dz,
+                    "shift_dy": lk.shift_dy,
+                    "shift_dx": lk.shift_dx,
+                    "rbncc": lk.rbncc,
+                    "psr": lk.psr,
+                    "valid": lk.valid,
+                }
+                for lk in links
+            ],
+        },
+    }

@@ -1,0 +1,1128 @@
+"""阶段 1 与阶段 3.5：多模态平场/暗角校正与无标记加性背景碗面估计模块。
+
+支持自动模态识别及以下三类显微成像物理模型（兼容手动平场/暗场与全自动回顾估计）：
+- 荧光显微（`fluorescence`）：乘性照明暗角场 S(y, x) + 相机电子暗偏置 D(y, x)；
+  在共聚焦/STED 等零背景稀疏样本上自动切换至阶段 3.5 重叠区比值求解（与细胞占据率无关）；
+- 透射明场（`brightfield`）：形态学闭运算提取亮背景照明包络 + 乘性平场校正；
+- 无标记定量相位/折射率（`quantitative_phase`，如 3D PGT / ODT）：
+  零均值加性光学碗面 B(y, x)，并在阶段 3.5 通过重叠区差分偶函数基底精确求解，消除组织偏置与线性倾斜规范自由度。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+import cv2
+import numpy as np
+from scipy.ndimage import gaussian_filter, grey_closing, grey_opening, map_coordinates
+
+SUPPORTED_MODALITIES = ("auto", "fluorescence", "quantitative_phase", "brightfield")
+SUPPORTED_VIGNETTING_MODES = (
+    "auto",
+    "circular",
+    "ellipsoidal",
+    "polynomial",
+    "log_polar",
+    "additive_polynomial",
+    "none",
+)
+
+
+@dataclass(frozen=True)
+class VignettingProfile:
+    """估计得到的平场/暗角校正结果，包含乘性照明场 S(y,x)、暗偏置 D(y,x) 与加性碗面 B(y,x)。"""
+
+    shading: np.ndarray
+    dark_offset: np.ndarray
+    additive_background: np.ndarray
+    correction_kind: str
+    mode: str
+    modality: str
+    normalization: str
+    peak_to_corner: float
+    diagnostics: dict[str, Any]
+
+
+def _project_lateral(tile: np.ndarray) -> np.ndarray:
+    """将 2D `(Y, X)` 或 3D `(Z, Y, X)` 视野投影为横向二维平均平面用于光学场估计。"""
+    arr = np.asarray(tile, dtype=np.float32)
+    if arr.ndim == 3:
+        return arr.mean(axis=0, dtype=np.float32)
+    if arr.ndim == 2:
+        return arr
+    raise ValueError(f"输入视野维度必须为 2D (Y, X) 或 3D (Z, Y, X)，当前为 {arr.shape}")
+
+
+def detect_imaging_modality(tiles: list[np.ndarray] | np.ndarray) -> tuple[str, dict[str, float]]:
+    """根据多视野强度分布的偏度、符号与动态范围自动判别成像模态。"""
+    planes = [_project_lateral(t) for t in tiles]
+    # 确定性等距下采样，确保大尺寸视野（如 2048x2048）也能毫秒级完成统计
+    samples = []
+    for p in planes:
+        step_y = max(1, p.shape[0] // 128)
+        step_x = max(1, p.shape[1] // 128)
+        samples.append(p[::step_y, ::step_x].ravel())
+    vals = np.concatenate(samples).astype(np.float64)
+
+    v_min = float(np.min(vals))
+    v_max = float(np.max(vals))
+    p1, p10, p50, p90, p99 = [float(x) for x in np.percentile(vals, [1.0, 10.0, 50.0, 90.0, 99.0])]
+    std = float(np.std(vals))
+    rel_std = std / max(abs(p50), 1e-6)
+    upper_tail = max(p99 - p50, 0.0)
+    lower_tail = max(p50 - p1, 0.0)
+
+    first_dtype = np.asarray(tiles[0]).dtype
+    stats = {
+        "min": v_min,
+        "p1": p1,
+        "p10": p10,
+        "p50": p50,
+        "p90": p90,
+        "p99": p99,
+        "max": v_max,
+        "std": std,
+        "rel_std": rel_std,
+    }
+
+    # 1. 存在负值有符号相位，或浮点数组围绕非零介质基底（如水折射率 1.333）窄幅双极性波动 -> 定量相位/折射率
+    if v_min < -1e-4:
+        return "quantitative_phase", stats
+    if first_dtype.kind == "f" and abs(p50) > 0.1 and rel_std < 0.08:
+        return "quantitative_phase", stats
+
+    # 2. 透射明场：高亮度均匀背景叠加暗吸收细胞，分布呈明显负偏态（下尾远大于上尾）
+    if v_max > 0.0 and p50 > 0.35 * v_max and lower_tail > 1.6 * max(upper_tail, 1e-6):
+        return "brightfield", stats
+
+    # 3. 16 位整数偏移编码的定量相位/折射率（高直流偏置 + 窄对称波动）
+    if p50 > 1000.0 and rel_std < 0.04 and upper_tail < 1.8 * max(lower_tail, 1e-6):
+        return "quantitative_phase", stats
+
+    return "fluorescence", stats
+
+
+def _design_matrix(u: np.ndarray, v: np.ndarray, basis: str) -> tuple[np.ndarray, np.ndarray]:
+    """构造归一化极坐标下的多项式设计矩阵与对应 Tikhonov 正则对角阵。"""
+    r2 = u * u + v * v
+    r4 = r2 * r2
+    r6 = r4 * r2
+    if basis == "circular":
+        mat = np.column_stack([np.ones_like(u), u, v, r2, r4, r6])
+        reg = np.diag([0.0, 2e-3, 2e-3, 2e-3, 2e-2, 4e-2])
+        return mat, reg
+    if basis == "ellipsoidal":
+        mat = np.column_stack([np.ones_like(u), u, v, r2, u * u - v * v, 2.0 * u * v, r4])
+        reg = np.diag([0.0, 2e-3, 2e-3, 2e-3, 5e-3, 5e-3, 2e-2])
+        return mat, reg
+    if basis == "even_bowl":
+        # 仅保留偶对称项，避免视野数较少时样本分布不均引入伪线性锯齿斜坡
+        mat = np.column_stack([np.ones_like(u), r2, u * u - v * v, 2.0 * u * v, r4, r6])
+        reg = np.diag([0.0, 2e-3, 5e-3, 5e-3, 2e-2, 4e-2])
+        return mat, reg
+    # 默认 10 项各向异性 Zernike/径向多项式基底
+    mat = np.column_stack(
+        [
+            np.ones_like(u),
+            u,
+            v,
+            r2,
+            u * u - v * v,
+            2.0 * u * v,
+            u * r2,
+            v * r2,
+            r4,
+            r6,
+        ]
+    )
+    reg = np.diag([0.0, 1e-3, 1e-3, 2e-3, 5e-3, 5e-3, 1e-2, 1e-2, 2e-2, 4e-2])
+    return mat, reg
+
+
+def _estimate_pedestal_from_radial_floor(stack: np.ndarray, dark_quantile: float) -> float:
+    """利用中心环与外环的背景底噪及前景对比度衰减比，分离相机电子暗偏置 D 与受暗角调制的漫反射背景。"""
+    _, h, w = stack.shape
+    abs_min = float(np.percentile(stack, max(dark_quantile * 0.5, 0.3)))
+    if abs_min <= 0.0:
+        return 0.0
+
+    # 下采样至 <= 128 进行抗噪径向统计，兼顾精度与大图速度
+    ds_h = min(h, 128)
+    ds_w = min(w, 128)
+    if ds_h < h or ds_w < w:
+        small = np.stack([cv2.resize(t, (ds_w, ds_h), interpolation=cv2.INTER_AREA) for t in stack], axis=0)
+    else:
+        small = stack
+    sm_tiles = np.stack([gaussian_filter(t, sigma=1.5) for t in small], axis=0)
+
+    yy, xx = np.mgrid[0:ds_h, 0:ds_w].astype(np.float32)
+    yc, xc = 0.5 * (ds_h - 1.0), 0.5 * (ds_w - 1.0)
+    rad_norm = np.hypot(yy - yc, xx - xc) / max(float(np.hypot(yc, xc)), 1.0)
+
+    inner_mask = rad_norm <= 0.40
+    outer_mask = rad_norm >= 0.72
+
+    f_in_tiles = np.percentile(sm_tiles[:, inner_mask], max(dark_quantile, 3.0), axis=1)
+    f_out_tiles = np.percentile(sm_tiles[:, outer_mask], max(dark_quantile, 3.0), axis=1)
+
+    # 若中心与边缘底噪基本持平，则几乎无暗角调制背景，直接取外环极小值作为暗偏置
+    if float(np.median(f_in_tiles)) <= 1.035 * max(float(np.median(f_out_tiles)), 1e-6):
+        return float(np.clip(np.min(f_out_tiles), 0.0, abs_min))
+
+    # 由前后景动态范围比值 lam = C_out / C_in 近似外环暗角衰减，反解 D = (F_out - lam * F_in) / (1 - lam)
+    c_in_tiles = np.percentile(sm_tiles[:, inner_mask], 92.0, axis=1) - np.percentile(
+        sm_tiles[:, inner_mask], 8.0, axis=1
+    )
+    c_out_tiles = np.percentile(sm_tiles[:, outer_mask], 92.0, axis=1) - np.percentile(
+        sm_tiles[:, outer_mask], 8.0, axis=1
+    )
+    valid_c = c_in_tiles > np.maximum(0.45 * f_in_tiles, 1e-3)
+    if int(np.sum(valid_c)) >= 2:
+        ratios = c_out_tiles[valid_c] / c_in_tiles[valid_c]
+        lam = float(np.median(ratios))
+        if 0.35 <= lam <= 0.96:
+            d_candidates = (f_out_tiles[valid_c] - lam * f_in_tiles[valid_c]) / max(1.0 - lam, 0.05)
+            d_est = float(np.median(d_candidates))
+            return float(np.clip(d_est, 0.0, float(np.min(f_out_tiles)) * 0.80))
+
+    return float(np.clip(0.25 * float(np.min(f_out_tiles)), 0.0, float(np.min(f_out_tiles)) * 0.50))
+
+
+def _fit_multiplicative_polynomial(
+    envelope_ds: np.ndarray,
+    weight_ds: np.ndarray,
+    out_hw: tuple[int, int],
+    *,
+    basis: str,
+    asymmetric_sign: int = 1,
+) -> tuple[np.ndarray, np.ndarray]:
+    """在对数域使用非对称 Huber IRLS 拟合平滑乘性照明曲面，并三次插值还原至原始分辨率。"""
+    ds_h, ds_w = envelope_ds.shape
+    yy, xx = np.mgrid[0:ds_h, 0:ds_w].astype(np.float64)
+    yc = 0.5 * (ds_h - 1.0)
+    xc = 0.5 * (ds_w - 1.0)
+    radius = max(float(np.hypot(yc, xc)), 1.0)
+    u = ((yy - yc) / radius).ravel()
+    v = ((xx - xc) / radius).ravel()
+
+    valid = (weight_ds.ravel() > 1e-5) & (envelope_ds.ravel() > 1e-5)
+    design_ds, reg = _design_matrix(u, v, basis)
+    if int(valid.sum()) < 24:
+        return np.ones(out_hw, dtype=np.float32), np.zeros(design_ds.shape[1], dtype=np.float32)
+
+    x_mat = design_ds[valid]
+    y_vec = np.log(np.maximum(envelope_ds.ravel()[valid], 1e-5)).astype(np.float64)
+    base_w = weight_ds.ravel()[valid].astype(np.float64)
+    w_irls = base_w.copy()
+    coeffs = np.zeros(x_mat.shape[1], dtype=np.float64)
+
+    for _ in range(8):
+        wx = x_mat * w_irls[:, None]
+        coeffs = np.linalg.solve(x_mat.T @ wx + reg, x_mat.T @ (w_irls * y_vec))
+        residual = y_vec - x_mat @ coeffs
+        mad = float(np.median(np.abs(residual - np.median(residual)))) * 1.4826 + 1e-4
+        huber_k = 1.35 * mad
+        abs_r = np.abs(residual)
+        psi = np.where(abs_r <= huber_k, 1.0, huber_k / np.maximum(abs_r, 1e-8))
+        # 荧光下压低正向残差（残留亮细胞），明场下压低负向残差（残留暗吸收物）
+        if asymmetric_sign > 0:
+            psi = np.where(residual > huber_k, 0.35 * psi, psi)
+        elif asymmetric_sign < 0:
+            psi = np.where(residual < -huber_k, 0.35 * psi, psi)
+        w_irls = base_w * psi
+
+    fit_ds = np.exp(np.clip(design_ds @ coeffs, -2.0, 1.0)).reshape(ds_h, ds_w).astype(np.float32)
+    h, w = out_hw
+    fitted = cv2.resize(fit_ds, (w, h), interpolation=cv2.INTER_CUBIC) if (ds_h != h or ds_w != w) else fit_ds
+    return fitted.astype(np.float32), coeffs.astype(np.float32)
+
+
+def _fit_additive_bowl(
+    stack: np.ndarray,
+    out_hw: tuple[int, int],
+) -> tuple[np.ndarray, np.ndarray]:
+    """阶段 1 加性背景碗面初估计：对去中值后的多视野中位数平面拟合零均值平滑碗面。"""
+    n_tiles, h, w = stack.shape
+    ds_h = min(h, 96)
+    ds_w = min(w, 96)
+    ds_tiles = np.stack([cv2.resize(t, (ds_w, ds_h), interpolation=cv2.INTER_AREA) for t in stack], axis=0)
+    # 先扣除各视野各自常数中位数，消除图块间基线漂移对共享碗面的干扰
+    tile_meds = np.median(ds_tiles.reshape(n_tiles, -1), axis=1)
+    centered = ds_tiles - tile_meds[:, None, None]
+    med_map = np.median(centered, axis=0).astype(np.float64)
+
+    yy, xx = np.mgrid[0:ds_h, 0:ds_w].astype(np.float64)
+    yc = 0.5 * (ds_h - 1.0)
+    xc = 0.5 * (ds_w - 1.0)
+    radius = max(float(np.hypot(yc, xc)), 1.0)
+    u = ((yy - yc) / radius).ravel()
+    v = ((xx - xc) / radius).ravel()
+
+    # 视野数 <= 6 时强制使用偶对称基底，防止组织偏置在视野一侧引发伪线性斜坡
+    basis = "even_bowl" if n_tiles <= 6 else "ellipsoidal"
+    design_ds, reg = _design_matrix(u, v, basis)
+    y_vec = med_map.ravel()
+    w_irls = np.ones_like(y_vec)
+    coeffs = np.zeros(design_ds.shape[1], dtype=np.float64)
+
+    for _ in range(8):
+        wx = design_ds * w_irls[:, None]
+        coeffs = np.linalg.solve(design_ds.T @ wx + reg, design_ds.T @ (w_irls * y_vec))
+        residual = y_vec - design_ds @ coeffs
+        mad = float(np.median(np.abs(residual - np.median(residual)))) * 1.4826 + 1e-8
+        huber_k = 1.35 * mad
+        abs_r = np.abs(residual)
+        w_irls = np.where(abs_r <= huber_k, 1.0, huber_k / np.maximum(abs_r, 1e-10))
+
+    bowl_ds = (design_ds @ coeffs).reshape(ds_h, ds_w).astype(np.float32)
+    bowl_ds -= float(np.mean(bowl_ds))
+    bowl_full = cv2.resize(bowl_ds, (w, h), interpolation=cv2.INTER_CUBIC) if (ds_h != h or ds_w != w) else bowl_ds
+    bowl_full -= float(np.mean(bowl_full))
+    return bowl_full.astype(np.float32), coeffs.astype(np.float32)
+
+
+def _fit_log_polar_surface(envelope_ds: np.ndarray, weight_ds: np.ndarray, out_hw: tuple[int, int]) -> np.ndarray:
+    """对数极坐标重采样与低阶角向谐波滤波拟合暗角曲面（对标 Huygens Log-Polar 模型）。"""
+    dh, dw = envelope_ds.shape
+    yc = 0.5 * (dh - 1.0)
+    xc = 0.5 * (dw - 1.0)
+    max_r = float(np.hypot(yc, xc)) + 1.0
+    n_theta = 72
+    n_rho = 64
+
+    thetas = np.linspace(0.0, 2.0 * np.pi, n_theta, endpoint=False, dtype=np.float32)
+    rhos = np.linspace(0.0, np.log1p(max_r), n_rho, dtype=np.float32)
+    radii = np.expm1(rhos)
+    map_y = yc + np.sin(thetas)[:, None] * radii[None, :]
+    map_x = xc + np.cos(thetas)[:, None] * radii[None, :]
+
+    lp_val = cv2.remap(
+        envelope_ds.astype(np.float32),
+        map_x,
+        map_y,
+        interpolation=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_REFLECT_101,
+    )
+    lp_w = cv2.remap(
+        weight_ds.astype(np.float32),
+        map_x,
+        map_y,
+        interpolation=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=0.0,
+    )
+    log_lp = np.log(np.maximum(lp_val, 1e-5))
+
+    # 角度方向周期延拓后进行加权高斯平滑，并仅保留前 2 阶角向傅里叶谐波
+    pad_t = 12
+    padded_num = np.pad(log_lp * lp_w, ((pad_t, pad_t), (0, 0)), mode="wrap")
+    padded_den = np.pad(lp_w, ((pad_t, pad_t), (0, 0)), mode="wrap")
+    smooth_num = gaussian_filter(padded_num, sigma=(4.5, 5.5), mode="nearest")[pad_t:-pad_t]
+    smooth_den = gaussian_filter(padded_den, sigma=(4.5, 5.5), mode="nearest")[pad_t:-pad_t]
+    smooth_log = smooth_num / np.maximum(smooth_den, 1e-5)
+
+    fft_theta = np.fft.rfft(smooth_log, axis=0)
+    fft_theta[3:, :] = 0.0
+    smooth_log = np.fft.irfft(fft_theta, n=n_theta, axis=0).astype(np.float32)
+
+    # 逆映射回笛卡尔坐标系
+    yy, xx = np.mgrid[0:dh, 0:dw].astype(np.float32)
+    dy = yy - yc
+    dx = xx - xc
+    ang = np.mod(np.arctan2(dy, dx), 2.0 * np.pi)
+    rho_px = np.log1p(np.hypot(dy, dx))
+    idx_x = (rho_px / np.log1p(max_r)) * (n_rho - 1.0)
+    idx_y = (ang / (2.0 * np.pi)) * n_theta
+    wrapped = np.vstack([smooth_log, smooth_log[:1, :]])
+    cart_log = cv2.remap(
+        wrapped,
+        idx_x.astype(np.float32),
+        idx_y.astype(np.float32),
+        interpolation=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
+    surf_ds = np.exp(np.clip(cart_log, -2.0, 1.0)).astype(np.float32)
+    h, w = out_hw
+    return cv2.resize(surf_ds, (w, h), interpolation=cv2.INTER_CUBIC) if (dh != h or dw != w) else surf_ds
+
+
+def _peak_to_corner(shading: np.ndarray) -> float:
+    """计算照明暗角场的中心峰值与四角均值之比，衡量光学暗角严重程度。"""
+    h, w = shading.shape
+    ch, cw = max(1, h // 10), max(1, w // 10)
+    corners = float(
+        np.mean(
+            [
+                shading[:ch, :cw].mean(),
+                shading[:ch, -cw:].mean(),
+                shading[-ch:, :cw].mean(),
+                shading[-ch:, -cw:].mean(),
+            ]
+        )
+    )
+    return float(np.max(shading) / max(corners, 1e-6))
+
+
+def _estimate_sparse_fg_shading(
+    active_net: np.ndarray,
+    out_hw: tuple[int, int],
+    *,
+    basis: str,
+    normalization: str,
+    bounds: tuple[float, float],
+) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+    """暗背景稀疏荧光（如共聚焦/STED）阶段 1 的占据率无偏暗角先验估计（带经验贝叶斯收缩）。"""
+    n_act, h, w = active_net.shape
+    sy = max(1, h // 256)
+    sx = max(1, w // 256)
+    grid_n = 16
+    bin_vals: list[list[list[float]]] = [[[] for _ in range(grid_n)] for _ in range(grid_n)]
+    n_fg_tiles = 0
+
+    for k in range(n_act):
+        sub = active_net[k][::sy, ::sx].astype(np.float32)
+        sub = gaussian_filter(sub, sigma=1.0 if (sy == 1 and sx == 1) else 0.7, mode="reflect")
+        sh, sw = sub.shape
+        p99 = float(np.percentile(sub, 99.0))
+        low = sub[sub <= float(np.percentile(sub, 60.0))]
+        bg_med = float(np.median(low)) if low.size else 0.0
+        bg_mad = float(np.median(np.abs(low - bg_med))) * 1.4826 if low.size else 0.0
+        thr = max(bg_med + 4.5 * bg_mad, bg_med + 0.05 * max(p99 - bg_med, 0.0), 1e-5)
+        fg = sub > thr
+        if int(fg.sum()) < max(40, int(0.005 * sh * sw)):
+            continue
+        n_fg_tiles += 1
+        fg_scale = max(float(np.percentile(sub[fg], 75.0)), 1e-6)
+        ys = np.linspace(0, sh, grid_n + 1, dtype=int)
+        xs = np.linspace(0, sw, grid_n + 1, dtype=int)
+        min_cell_px = max(6, int(0.04 * (sh / grid_n) * (sw / grid_n)))
+        for gy in range(grid_n):
+            y0, y1 = int(ys[gy]), int(ys[gy + 1])
+            for gx in range(grid_n):
+                x0, x1 = int(xs[gx]), int(xs[gx + 1])
+                m = fg[y0:y1, x0:x1]
+                if int(m.sum()) >= min_cell_px:
+                    cell = sub[y0:y1, x0:x1]
+                    bin_vals[gy][gx].append(float(np.percentile(cell[m], 85.0)) / fg_scale)
+
+    ones = np.ones(out_hw, dtype=np.float32)
+    if n_fg_tiles < 2:
+        return ones, np.zeros(1, dtype=np.float32), {"sparse_fg_tiles": n_fg_tiles, "sparse_shrink": 0.0}
+
+    env = np.ones((grid_n, grid_n), dtype=np.float64)
+    w_grid = np.zeros((grid_n, grid_n), dtype=np.float64)
+    min_t = 2 if n_fg_tiles >= 5 else 1
+    for gy in range(grid_n):
+        for gx in range(grid_n):
+            vs = bin_vals[gy][gx]
+            if len(vs) >= min_t:
+                env[gy, gx] = float(np.median(vs))
+                w_grid[gy, gx] = float(len(vs))
+
+    valid = w_grid > 0
+    if int(valid.sum()) < 16:
+        return ones, np.zeros(1, dtype=np.float32), {"sparse_fg_tiles": n_fg_tiles, "sparse_shrink": 0.0}
+
+    yy, xx = np.mgrid[0:grid_n, 0:grid_n].astype(np.float64)
+    yc, xc = 0.5 * (grid_n - 1.0), 0.5 * (grid_n - 1.0)
+    rad = max(float(np.hypot(yc, xc)), 1.0)
+    u = ((yy - yc) / rad).ravel()
+    v = ((xx - xc) / rad).ravel()
+
+    eff_basis = "ellipsoidal" if (basis in {"polynomial", "log_polar"} and n_fg_tiles <= 16) else basis
+    design, reg = _design_matrix(u, v, eff_basis)
+    w_tot = float(np.sum(w_grid[valid]))
+    reg_s = reg * max(1.0, 0.08 * w_tot)
+    reg_s[0, 0] = 0.0
+
+    x_mat = design[valid.ravel()]
+    y_vec = np.log(np.maximum(env.ravel()[valid.ravel()], 1e-3))
+    bw = w_grid.ravel()[valid.ravel()]
+    w_irls = bw.copy()
+    coeffs = np.zeros(x_mat.shape[1], dtype=np.float64)
+    for _ in range(8):
+        wx = x_mat * w_irls[:, None]
+        coeffs = np.linalg.solve(x_mat.T @ wx + reg_s, x_mat.T @ (w_irls * y_vec))
+        res = y_vec - x_mat @ coeffs
+        mad = float(np.median(np.abs(res - np.median(res)))) * 1.4826 + 1e-4
+        hk = 1.35 * mad
+        ar = np.abs(res)
+        w_irls = bw * np.where(ar <= hk, 1.0, hk / np.maximum(ar, 1e-8))
+
+    # 经验贝叶斯信噪比收缩：当拟合方差相对残差不显著时自动向平坦场 1.0 收缩，避免凭空伪造暗角
+    pred = x_mat @ coeffs
+    pred_centered = pred - float(np.average(pred, weights=bw))
+    res_final = y_vec - pred
+    var_fit = float(np.average(pred_centered**2, weights=bw))
+    var_res = float(np.average(res_final**2, weights=bw))
+    snr = var_fit / max(var_res, 1e-6)
+    shrink = float(np.clip(snr / (snr + 0.15), 0.0, 1.0))
+    coeffs_shrunk = coeffs.copy()
+    coeffs_shrunk[1:] *= shrink
+
+    fy, fx = np.mgrid[0:64, 0:64].astype(np.float64)
+    fu = ((fy - 31.5) / float(np.hypot(31.5, 31.5))).ravel()
+    fv = ((fx - 31.5) / float(np.hypot(31.5, 31.5))).ravel()
+    fdesign, _ = _design_matrix(fu, fv, eff_basis)
+    fit_64 = np.exp(np.clip(fdesign @ coeffs_shrunk, -1.5, 0.5)).reshape(64, 64).astype(np.float32)
+    fit_full = cv2.resize(fit_64, (out_hw[1], out_hw[0]), interpolation=cv2.INTER_CUBIC)
+    ref = max(float(np.max(fit_full) if normalization == "peak" else np.mean(fit_full)), 1e-6)
+    shading = np.clip(fit_full / ref, bounds[0], bounds[1]).astype(np.float32)
+    return (
+        shading,
+        coeffs_shrunk.astype(np.float32),
+        {
+            "sparse_fg_tiles": int(n_fg_tiles),
+            "sparse_valid_bins": int(valid.sum()),
+            "sparse_snr": float(snr),
+            "sparse_shrink": float(shrink),
+        },
+    )
+
+
+def estimate_vignetting_from_overlaps(
+    tiles: list[np.ndarray] | np.ndarray,
+    positions_yx: np.ndarray,
+    *,
+    dark_offset: np.ndarray | None = None,
+    mode: str = "ellipsoidal",
+    modality: str = "fluorescence",
+    normalization: str = "peak",
+    bounds: tuple[float, float] = (0.35, 1.25),
+) -> VignettingProfile:
+    """阶段 3.5 重叠区对数比值暗角精确求解器（完全消除细胞分布占据率偏差）。
+
+    在已配准的任意相邻重叠区中，同一物理点 p 处的未知样本荧光 F(p) 在两视野比值中严格相消：
+        log I_i(p) - log I_j(p) = d_ij + [Phi(u_i, v_i) - Phi(u_j, v_j)] @ c
+    通过加权 Schur 中心化消去每对视野的曝光差 d_ij 后，使用偶函数基底与 Huber IRLS 即可将
+    零背景稀疏样本上的 2.2x 暗角恢复至 <1% RMS，且在无暗角平坦共聚焦数据上保持 ~1.00。
+    """
+    planes = [_project_lateral(t) for t in tiles]
+    n_tiles = len(planes)
+    h, w = planes[0].shape
+    lo_bound, hi_bound = float(bounds[0]), float(bounds[1])
+    pos = np.asarray(positions_yx, dtype=np.float64)
+    if pos.shape[1] == 3:
+        pos = pos[:, 1:3]
+
+    df = np.zeros((h, w), dtype=np.float32) if dark_offset is None else np.asarray(dark_offset, dtype=np.float32)
+    net_planes = [np.maximum(p - df, 0.0).astype(np.float32) for p in planes]
+
+    yc, xc = 0.5 * (h - 1.0), 0.5 * (w - 1.0)
+    rad = max(float(np.hypot(yc, xc)), 1.0)
+    is_circular = mode == "circular"
+
+    def _feat(y: np.ndarray, x: np.ndarray, use_r4: bool) -> np.ndarray:
+        u = (y - yc) / rad
+        v = (x - xc) / rad
+        r2 = u * u + v * v
+        if is_circular:
+            return np.column_stack([r2, r2 * r2]) if use_r4 else r2[:, None]
+        if use_r4:
+            return np.column_stack([r2, u * u - v * v, 2.0 * u * v, r2 * r2])
+        return np.column_stack([r2, u * u - v * v, 2.0 * u * v])
+
+    rows_coords: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+    rows_y: list[np.ndarray] = []
+    rows_pair: list[np.ndarray] = []
+    pair_idx = 0
+
+    for i in range(n_tiles):
+        ti = net_planes[i]
+        thr_i = max(float(np.percentile(ti, 80.0)) * 0.35, 3.0 if float(ti.max()) > 20.0 else 1e-4)
+        for j in range(i + 1, n_tiles):
+            dy = float(pos[j, 0] - pos[i, 0])
+            dx = float(pos[j, 1] - pos[i, 1])
+            oy0, oy1 = max(0, int(np.ceil(dy))), min(h, int(np.floor(h + dy)))
+            ox0, ox1 = max(0, int(np.ceil(dx))), min(w, int(np.floor(w + dx)))
+            if (oy1 - oy0) < 12 or (ox1 - ox0) < 12 or (oy1 - oy0) * (ox1 - ox0) < int(0.03 * h * w):
+                continue
+            tj = net_planes[j]
+            thr_j = max(float(np.percentile(tj, 80.0)) * 0.35, 3.0 if float(tj.max()) > 20.0 else 1e-4)
+            sy = max(1, (oy1 - oy0) // 64)
+            sx = max(1, (ox1 - ox0) // 64)
+            yi = np.arange(oy0, oy1, sy, dtype=np.float64)
+            xi = np.arange(ox0, ox1, sx, dtype=np.float64)
+            gi, gj = np.meshgrid(yi, xi, indexing="ij")
+            yj, xj = gi - dy, gj - dx
+            vi = map_coordinates(ti, [gi, gj], order=1, mode="nearest")
+            vj = map_coordinates(tj, [yj, xj], order=1, mode="nearest")
+            fg = (vi > thr_i) & (vj > thr_j)
+            if int(fg.sum()) < 30:
+                continue
+            rows_coords.append((gi[fg], gj[fg], yj[fg], xj[fg]))
+            rows_y.append(np.log(vi[fg] / vj[fg]))
+            rows_pair.append(np.full(int(fg.sum()), pair_idx, dtype=np.int32))
+            pair_idx += 1
+
+    ones = np.ones((h, w), dtype=np.float32)
+    zeros = np.zeros((h, w), dtype=np.float32)
+    if pair_idx == 0:
+        return VignettingProfile(
+            shading=ones,
+            dark_offset=df,
+            additive_background=zeros,
+            correction_kind="multiplicative",
+            mode=f"{mode}_overlap",
+            modality=modality,
+            normalization=normalization,
+            peak_to_corner=1.0,
+            diagnostics={"source": "overlap_ratios", "overlap_pairs": 0, "sparse_dark_bg": True},
+        )
+
+    y_all = np.concatenate(rows_y)
+    p_all = np.concatenate(rows_pair)
+    use_r4 = bool(y_all.size >= 2000 and pair_idx >= 4)
+    phi_all = np.vstack([_feat(gi, gj, use_r4) - _feat(yj, xj, use_r4) for gi, gj, yj, xj in rows_coords])
+
+    # SVD 条件数检查：窄重叠带上 r^2 与 r^4 若高度共线，自动退化回二次偶基底以防数值振荡
+    if use_r4:
+        svals = np.linalg.svd(phi_all - phi_all.mean(axis=0), compute_uv=False)
+        if svals[-1] < 1e-6 or (svals[0] / svals[-1]) > 25.0:
+            use_r4 = False
+            phi_all = np.vstack([_feat(gi, gj, False) - _feat(yj, xj, False) for gi, gj, yj, xj in rows_coords])
+
+    n_feat = phi_all.shape[1]
+    if is_circular:
+        reg = np.diag([5e-3, 6e-2] if use_r4 else [5e-3])
+    else:
+        reg = np.diag([5e-3, 1.5e-2, 1.5e-2, 6e-2] if use_r4 else [5e-3, 1.5e-2, 1.5e-2])
+    reg_scaled = reg * max(1.0, y_all.size * 5e-4)
+
+    w_irls = np.ones(y_all.size, dtype=np.float64)
+    coeffs = np.zeros(n_feat, dtype=np.float64)
+    for _ in range(10):
+        # 逐对进行加权 Schur 中心化，精确消去每对视野的相对曝光常数 d_ij
+        phi_c = phi_all.copy()
+        y_c = y_all.copy()
+        for p in range(pair_idx):
+            m = p_all == p
+            wp = w_irls[m]
+            sw = float(wp.sum())
+            if sw > 1e-9:
+                phi_c[m] -= (wp[:, None] * phi_all[m]).sum(axis=0) / sw
+                y_c[m] -= float((wp * y_all[m]).sum()) / sw
+        wx = phi_c * w_irls[:, None]
+        coeffs = np.linalg.solve(phi_c.T @ wx + reg_scaled, phi_c.T @ (w_irls * y_c))
+        res = np.empty_like(y_all)
+        for p in range(pair_idx):
+            m = p_all == p
+            wp = w_irls[m]
+            sw = float(wp.sum())
+            diff = y_all[m] - phi_all[m] @ coeffs
+            dp = float((wp * diff).sum()) / max(sw, 1e-9)
+            res[m] = diff - dp
+        mad = float(np.median(np.abs(res - np.median(res)))) * 1.4826 + 1e-4
+        hk = 1.35 * mad
+        ar = np.abs(res)
+        w_irls = np.where(ar <= hk, 1.0, hk / np.maximum(ar, 1e-8))
+
+    # 光学正半定 Hessian 约束：限制各向异性项幅值，防止孤立细胞核重叠点诱发 45 度马鞍伪影
+    if not is_circular and n_feat >= 3:
+        c_r2 = float(coeffs[0])
+        aniso = float(np.hypot(coeffs[1], coeffs[2]))
+        max_aniso = max(0.75 * abs(c_r2), 0.03)
+        if aniso > max_aniso and aniso > 1e-8:
+            scale_a = max_aniso / aniso
+            coeffs[1] *= scale_a
+            coeffs[2] *= scale_a
+
+    fy, fx = np.mgrid[0:64, 0:64].astype(np.float64)
+    fy_full = fy * (h - 1.0) / 63.0
+    fx_full = fx * (w - 1.0) / 63.0
+    log_s64 = (_feat(fy_full.ravel(), fx_full.ravel(), use_r4) @ coeffs).reshape(64, 64)
+    s64 = np.exp(np.clip(log_s64 - float(log_s64.max()), -2.0, 0.5)).astype(np.float32)
+    raw_shading = cv2.resize(s64, (w, h), interpolation=cv2.INTER_CUBIC)
+    ref = max(float(np.max(raw_shading) if normalization == "peak" else np.mean(raw_shading)), 1e-6)
+    shading = np.clip(raw_shading / ref, lo_bound, hi_bound).astype(np.float32)
+    if normalization == "mean":
+        shading = np.clip(shading / max(float(np.mean(shading)), 1e-6), lo_bound, hi_bound).astype(np.float32)
+
+    return VignettingProfile(
+        shading=shading,
+        dark_offset=df,
+        additive_background=zeros,
+        correction_kind="multiplicative",
+        mode=f"{mode}_overlap",
+        modality=modality,
+        normalization=normalization,
+        peak_to_corner=_peak_to_corner(shading),
+        diagnostics={
+            "source": "overlap_ratios",
+            "sparse_dark_bg": True,
+            "overlap_pairs": int(pair_idx),
+            "overlap_fg_pixels": int(y_all.size),
+            "used_quartic": bool(use_r4),
+            "dark_scalar": float(np.mean(df)),
+            "poly_coeffs": [float(c) for c in coeffs],
+        },
+    )
+
+
+def estimate_additive_bowl_from_overlaps(
+    tiles: list[np.ndarray] | np.ndarray,
+    positions_yx: np.ndarray,
+    *,
+    modality: str = "quantitative_phase",
+    normalization: str = "mean",
+) -> VignettingProfile:
+    """阶段 3.5 无标记定量相位/折射率重叠区差分偶基底加性碗面求解器。
+
+    利用相邻已配准视野的重叠区差分方程：
+        I_i(p) - I_j(p) = d_ij + [Phi_even(u_i, v_i) - Phi_even(u_j, v_j)] @ c
+    同一物理位置的真实生物折射率 n(p) 精确相消，仅保留偶对称项 [r^2, u^2 - v^2, 2uv, r^4]
+    （严格避免线性倾斜项 u, v 与常数偏置 d_ij 的规范简并），即使致密生物组织仅占据部分视野
+    也能无偏恢复真实光学缺锥碗面。
+    """
+    planes = [_project_lateral(t) for t in tiles]
+    n_tiles = len(planes)
+    h, w = planes[0].shape
+    pos = np.asarray(positions_yx, dtype=np.float64)
+    if pos.shape[1] == 3:
+        pos = pos[:, 1:3]
+
+    yc, xc = 0.5 * (h - 1.0), 0.5 * (w - 1.0)
+    rad = max(float(np.hypot(yc, xc)), 1.0)
+
+    def _feat(y: np.ndarray, x: np.ndarray, use_r4: bool) -> np.ndarray:
+        u = (y - yc) / rad
+        v = (x - xc) / rad
+        r2 = u * u + v * v
+        if use_r4:
+            return np.column_stack([r2, u * u - v * v, 2.0 * u * v, r2 * r2])
+        return np.column_stack([r2, u * u - v * v, 2.0 * u * v])
+
+    rows_coords: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+    rows_y: list[np.ndarray] = []
+    rows_pair: list[np.ndarray] = []
+    pair_idx = 0
+
+    for i in range(n_tiles):
+        ti = planes[i]
+        for j in range(i + 1, n_tiles):
+            dy = float(pos[j, 0] - pos[i, 0])
+            dx = float(pos[j, 1] - pos[i, 1])
+            oy0, oy1 = max(0, int(np.ceil(dy))), min(h, int(np.floor(h + dy)))
+            ox0, ox1 = max(0, int(np.ceil(dx))), min(w, int(np.floor(w + dx)))
+            if (oy1 - oy0) < 16 or (ox1 - ox0) < 16 or (oy1 - oy0) * (ox1 - ox0) < int(0.03 * h * w):
+                continue
+            tj = planes[j]
+            sy = max(1, (oy1 - oy0) // 48)
+            sx = max(1, (ox1 - ox0) // 48)
+            yi = np.arange(oy0, oy1, sy, dtype=np.float64)
+            xi = np.arange(ox0, ox1, sx, dtype=np.float64)
+            gi, gj = np.meshgrid(yi, xi, indexing="ij")
+            yj, xj = gi - dy, gj - dx
+            vi = map_coordinates(ti, [gi, gj], order=1, mode="nearest")
+            vj = map_coordinates(tj, [yj, xj], order=1, mode="nearest")
+            diff = (vi - vj).ravel()
+            if diff.size < 32:
+                continue
+            rows_coords.append((gi.ravel(), gj.ravel(), yj.ravel(), xj.ravel()))
+            rows_y.append(diff)
+            rows_pair.append(np.full(diff.size, pair_idx, dtype=np.int32))
+            pair_idx += 1
+
+    ones = np.ones((h, w), dtype=np.float32)
+    zeros = np.zeros((h, w), dtype=np.float32)
+    if pair_idx == 0:
+        return VignettingProfile(
+            shading=ones,
+            dark_offset=zeros,
+            additive_background=zeros,
+            correction_kind="additive",
+            mode="additive_polynomial_overlap",
+            modality=modality,
+            normalization=normalization,
+            peak_to_corner=1.0,
+            diagnostics={"source": "overlap_differences", "overlap_pairs": 0},
+        )
+
+    y_all = np.concatenate(rows_y)
+    p_all = np.concatenate(rows_pair)
+    use_r4 = bool(y_all.size >= 1500 and pair_idx >= 3)
+    phi_all = np.vstack([_feat(gi, gj, use_r4) - _feat(yj, xj, use_r4) for gi, gj, yj, xj in rows_coords])
+    if use_r4:
+        svals = np.linalg.svd(phi_all - phi_all.mean(axis=0), compute_uv=False)
+        if svals[-1] < 1e-6 or (svals[0] / svals[-1]) > 35.0:
+            use_r4 = False
+            phi_all = np.vstack([_feat(gi, gj, False) - _feat(yj, xj, False) for gi, gj, yj, xj in rows_coords])
+
+    n_feat = phi_all.shape[1]
+    reg = np.diag([1e-3, 3e-3, 3e-3, 1e-2] if use_r4 else [1e-3, 3e-3, 3e-3]) * max(1.0, y_all.size * 1e-4)
+    w_irls = np.ones(y_all.size, dtype=np.float64)
+    coeffs = np.zeros(n_feat, dtype=np.float64)
+    for _ in range(8):
+        phi_c = phi_all.copy()
+        y_c = y_all.copy()
+        for p in range(pair_idx):
+            m = p_all == p
+            wp = w_irls[m]
+            sw = float(wp.sum())
+            if sw > 1e-9:
+                phi_c[m] -= (wp[:, None] * phi_all[m]).sum(axis=0) / sw
+                y_c[m] -= float((wp * y_all[m]).sum()) / sw
+        coeffs = np.linalg.solve(phi_c.T @ (phi_c * w_irls[:, None]) + reg, phi_c.T @ (w_irls * y_c))
+        res = np.empty_like(y_all)
+        for p in range(pair_idx):
+            m = p_all == p
+            wp = w_irls[m]
+            sw = float(wp.sum())
+            diff = y_all[m] - phi_all[m] @ coeffs
+            res[m] = diff - float((wp * diff).sum()) / max(sw, 1e-9)
+        mad = float(np.median(np.abs(res - np.median(res)))) * 1.4826 + 1e-7
+        hk = 1.35 * mad
+        ar = np.abs(res)
+        w_irls = np.where(ar <= hk, 1.0, hk / np.maximum(ar, 1e-9))
+
+    fy, fx = np.mgrid[0:64, 0:64].astype(np.float64)
+    b64 = (_feat((fy * (h - 1.0) / 63.0).ravel(), (fx * (w - 1.0) / 63.0).ravel(), use_r4) @ coeffs).reshape(
+        64, 64
+    ).astype(np.float32)
+    b64 -= float(np.mean(b64))
+    bowl_full = cv2.resize(b64, (w, h), interpolation=cv2.INTER_CUBIC)
+    bowl_full -= float(np.mean(bowl_full))
+
+    return VignettingProfile(
+        shading=ones,
+        dark_offset=zeros,
+        additive_background=bowl_full.astype(np.float32),
+        correction_kind="additive",
+        mode="additive_polynomial_overlap",
+        modality=modality,
+        normalization=normalization,
+        peak_to_corner=1.0,
+        diagnostics={
+            "source": "overlap_differences",
+            "overlap_pairs": int(pair_idx),
+            "overlap_pixels": int(y_all.size),
+            "used_quartic": bool(use_r4),
+            "bowl_ptp": float(np.ptp(bowl_full)),
+            "bowl_std": float(np.std(bowl_full)),
+            "poly_coeffs": [float(c) for c in coeffs],
+        },
+    )
+
+
+def estimate_vignetting(
+    tiles: list[np.ndarray] | np.ndarray,
+    *,
+    mode: str = "auto",
+    modality: str = "auto",
+    normalization: str = "peak",
+    bounds: tuple[float, float] = (0.35, 1.25),
+    estimate_dark: bool = True,
+    dark_quantile: float = 1.5,
+    flat_field: np.ndarray | None = None,
+    dark_field: np.ndarray | None = None,
+) -> VignettingProfile:
+    """阶段 1 主入口：按成像模态与用户输入估计（或加载手动）平场暗角与加性背景碗面。"""
+    if mode not in SUPPORTED_VIGNETTING_MODES:
+        raise ValueError(f"不支持的平场/暗角模式 vignetting_mode={mode!r}")
+    if modality not in SUPPORTED_MODALITIES:
+        raise ValueError(f"不支持的成像模态 modality={modality!r}")
+    if normalization not in {"peak", "mean"}:
+        raise ValueError(f"不支持的归一化方式 normalization={normalization!r}")
+    lo_bound, hi_bound = float(bounds[0]), float(bounds[1])
+    if not (0.05 <= lo_bound < hi_bound <= 2.5):
+        raise ValueError(f"非法的暗角裁剪边界 bounds={bounds}")
+
+    planes = [_project_lateral(t) for t in tiles]
+    if not planes:
+        raise ValueError("输入图块列表不能为空")
+    h, w = planes[0].shape
+    if any(p.shape != (h, w) for p in planes):
+        raise ValueError("所有输入视野必须具有相同的横向尺寸 (Y, X)")
+
+    detected_modality, mod_stats = detect_imaging_modality(planes) if modality == "auto" else (modality, {})
+    resolved_mode = mode
+    if mode == "auto":
+        if detected_modality == "quantitative_phase":
+            resolved_mode = "additive_polynomial"
+        elif detected_modality == "brightfield":
+            resolved_mode = "ellipsoidal"
+        else:
+            resolved_mode = "polynomial"
+
+    ones = np.ones((h, w), dtype=np.float32)
+    zeros = np.zeros((h, w), dtype=np.float32)
+
+    # 手动模式：用户直接提供仪器采集的空场参考帧（flat_field / dark_field）
+    if flat_field is not None:
+        ff = _project_lateral(flat_field)
+        if ff.shape != (h, w):
+            ff = cv2.resize(ff, (w, h), interpolation=cv2.INTER_LINEAR)
+        df = _project_lateral(dark_field) if dark_field is not None else zeros.copy()
+        if df.shape != (h, w):
+            df = cv2.resize(df, (w, h), interpolation=cv2.INTER_LINEAR)
+
+        if detected_modality == "quantitative_phase" or resolved_mode == "additive_polynomial":
+            bowl = (ff - float(np.mean(ff))).astype(np.float32)
+            return VignettingProfile(
+                shading=ones,
+                dark_offset=zeros,
+                additive_background=bowl,
+                correction_kind="additive",
+                mode="manual_additive",
+                modality=detected_modality,
+                normalization=normalization,
+                peak_to_corner=1.0,
+                diagnostics={
+                    "source": "manual_flat_field",
+                    "bowl_ptp": float(bowl.max() - bowl.min()),
+                    "modality_stats": mod_stats,
+                },
+            )
+        net_ff = np.maximum(ff - df, 1e-5)
+        ref = max(float(np.max(net_ff) if normalization == "peak" else np.mean(net_ff)), 1e-6)
+        shading = np.clip(net_ff / ref, lo_bound, hi_bound).astype(np.float32)
+        return VignettingProfile(
+            shading=shading,
+            dark_offset=df.astype(np.float32),
+            additive_background=zeros,
+            correction_kind="multiplicative",
+            mode="manual_multiplicative",
+            modality=detected_modality,
+            normalization=normalization,
+            peak_to_corner=_peak_to_corner(shading),
+            diagnostics={
+                "source": "manual_flat_field",
+                "dark_scalar": float(np.mean(df)),
+                "modality_stats": mod_stats,
+            },
+        )
+
+    if resolved_mode == "none":
+        return VignettingProfile(
+            shading=ones,
+            dark_offset=zeros,
+            additive_background=zeros,
+            correction_kind="none",
+            mode="none",
+            modality=detected_modality,
+            normalization=normalization,
+            peak_to_corner=1.0,
+            diagnostics={"active_tiles": len(planes), "dark_scalar": 0.0, "modality_stats": mod_stats},
+        )
+
+    stack = np.stack(planes, axis=0)
+    n_tiles = stack.shape[0]
+
+    # 无标记定量相位/折射率分支：拟合零均值加性背景碗面
+    if resolved_mode == "additive_polynomial":
+        bowl, coeffs = _fit_additive_bowl(stack, (h, w))
+        return VignettingProfile(
+            shading=ones,
+            dark_offset=zeros,
+            additive_background=bowl,
+            correction_kind="additive",
+            mode="additive_polynomial",
+            modality=detected_modality,
+            normalization=normalization,
+            peak_to_corner=1.0,
+            diagnostics={
+                "active_tiles": int(n_tiles),
+                "total_tiles": int(n_tiles),
+                "dark_scalar": 0.0,
+                "bowl_min": float(bowl.min()),
+                "bowl_max": float(bowl.max()),
+                "bowl_ptp": float(bowl.max() - bowl.min()),
+                "bowl_std": float(bowl.std()),
+                "poly_coeffs": [float(c) for c in coeffs],
+                "modality_stats": mod_stats,
+            },
+        )
+
+    # 荧光与透射明场乘性照明暗角分支
+    is_brightfield = detected_modality == "brightfield"
+    if dark_field is not None:
+        df = _project_lateral(dark_field)
+        dark_offset = cv2.resize(df, (w, h), interpolation=cv2.INTER_LINEAR) if df.shape != (h, w) else df
+        pedestal = float(np.mean(dark_offset))
+    elif estimate_dark and not is_brightfield:
+        pedestal = _estimate_pedestal_from_radial_floor(stack, dark_quantile=dark_quantile)
+        dark_offset = np.full((h, w), pedestal, dtype=np.float32)
+    else:
+        pedestal = 0.0
+        dark_offset = zeros.copy()
+
+    net = np.maximum(stack - dark_offset[None, :, :], 0.0) if not is_brightfield else np.maximum(stack, 1e-5)
+
+    # 过滤纯暗无信号视野，防止空白背景格污染平场估计
+    cy0, cy1 = int(0.25 * h), max(int(0.75 * h), int(0.25 * h) + 1)
+    cx0, cx1 = int(0.25 * w), max(int(0.75 * w), int(0.25 * w) + 1)
+    center_crops = net[:, cy0:cy1, cx0:cx1].reshape(n_tiles, -1)
+    center_med = np.median(center_crops, axis=1)
+    center_p75 = np.percentile(center_crops, 75.0, axis=1)
+    scales = np.where(center_med > 1e-5, center_med, center_p75)
+
+    noise_floor = max(float(np.percentile(scales, 90.0)) * 0.04, 1e-6)
+    active_idx = np.where(scales > noise_floor)[0]
+    if active_idx.size == 0:
+        return VignettingProfile(
+            shading=ones,
+            dark_offset=dark_offset,
+            additive_background=zeros,
+            correction_kind="multiplicative",
+            mode=resolved_mode,
+            modality=detected_modality,
+            normalization=normalization,
+            peak_to_corner=1.0,
+            diagnostics={"active_tiles": 0, "dark_scalar": float(pedestal), "modality_stats": mod_stats},
+        )
+
+    active_net = net[active_idx]
+
+    ds_h = min(h, 72)
+    ds_w = min(w, 72)
+    bg_stack = np.empty((active_idx.size, ds_h, ds_w), dtype=np.float32)
+    sheet_ratios = np.zeros(active_idx.size, dtype=np.float32)
+    floor_ratios = np.zeros(active_idx.size, dtype=np.float32)
+    open_win = max(7, int(round(min(ds_h, ds_w) * 0.16)) | 1)
+
+    for k, tile_2d in enumerate(active_net):
+        resized = cv2.resize(tile_2d, (ds_w, ds_h), interpolation=cv2.INTER_AREA)
+        smoothed = gaussian_filter(resized, sigma=1.1, mode="reflect")
+        if is_brightfield:
+            # 透射明场中暗吸收细胞位于亮照明穹顶之下 -> 灰度闭运算提取亮背景包络
+            local_bg = grey_closing(smoothed, size=(open_win, open_win), mode="reflect")
+        else:
+            # 宽场荧光中亮荧光细胞位于漫反射背景之上 -> 灰度开运算剥离前景突起
+            local_bg = grey_opening(smoothed, size=(open_win, open_win), mode="reflect")
+        local_bg = gaussian_filter(local_bg, sigma=open_win / 3.5, mode="reflect")
+        c_bg = float(np.median(local_bg[ds_h // 4 : 3 * ds_h // 4, ds_w // 4 : 3 * ds_w // 4]))
+        p95_sm = max(float(np.percentile(smoothed, 95.0)), 1e-6)
+        p10_raw = float(np.percentile(tile_2d, 10.0))
+        p95_raw = max(float(np.percentile(tile_2d, 95.0)), 1e-6)
+        sheet_ratios[k] = float(c_bg / p95_sm)
+        floor_ratios[k] = float(p10_raw / p95_raw)
+        bg_stack[k] = local_bg / max(c_bg, 1e-6)
+
+    sparse_dark_bg = False
+    sparse_info: dict[str, Any] = {}
+    if is_brightfield:
+        bg_env = (
+            np.percentile(bg_stack, 70.0, axis=0).astype(np.float32)
+            if active_idx.size >= 5
+            else np.median(bg_stack, axis=0).astype(np.float32)
+        )
+        envelope_ds = bg_env
+        weight_ds = np.ones((ds_h, ds_w), dtype=np.float32)
+        asym_sign = -1
+        sheet_level = float(np.median(bg_env))
+    else:
+        bg_med = (
+            np.percentile(bg_stack, 30.0, axis=0).astype(np.float32)
+            if active_idx.size >= 5
+            else np.median(bg_stack, axis=0).astype(np.float32)
+        )
+        c_slice = (
+            slice(ds_h // 4, max(3 * ds_h // 4, ds_h // 4 + 1)),
+            slice(ds_w // 4, max(3 * ds_w // 4, ds_w // 4 + 1)),
+        )
+        raw_sheet_ratio = float(np.median(sheet_ratios))
+        raw_floor_ratio = float(np.median(floor_ratios))
+        sheet_level = min(raw_sheet_ratio, raw_floor_ratio)
+        # 具备连续漫反射背景（宽场荧光）时直接拟合背景包络；否则判定为暗背景稀疏荧光（共聚焦/STED）
+        if raw_sheet_ratio >= 0.08 and raw_floor_ratio >= 0.06 and float(np.median(bg_med[c_slice])) > 0.20:
+            envelope_ds = bg_med
+            weight_ds = np.ones((ds_h, ds_w), dtype=np.float32)
+            asym_sign = 1
+        else:
+            sparse_dark_bg = True
+            shading, coeffs, sparse_info = _estimate_sparse_fg_shading(
+                active_net,
+                (h, w),
+                basis=resolved_mode,
+                normalization=normalization,
+                bounds=(lo_bound, hi_bound),
+            )
+            return VignettingProfile(
+                shading=shading,
+                dark_offset=dark_offset.astype(np.float32),
+                additive_background=zeros,
+                correction_kind="multiplicative",
+                mode=resolved_mode,
+                modality=detected_modality,
+                normalization=normalization,
+                peak_to_corner=_peak_to_corner(shading),
+                diagnostics={
+                    "active_tiles": int(active_idx.size),
+                    "total_tiles": int(n_tiles),
+                    "dark_scalar": float(pedestal),
+                    "sheet_level": float(sheet_level),
+                    "sparse_dark_bg": True,
+                    "poly_coeffs": [float(c) for c in coeffs],
+                    "modality_stats": mod_stats,
+                    **sparse_info,
+                },
+            )
+
+    if resolved_mode in {"circular", "ellipsoidal", "polynomial"}:
+        raw_shading, coeffs = _fit_multiplicative_polynomial(
+            envelope_ds, weight_ds, (h, w), basis=resolved_mode, asymmetric_sign=asym_sign
+        )
+    else:
+        poly_shading, coeffs = _fit_multiplicative_polynomial(
+            envelope_ds, weight_ds, (h, w), basis="polynomial", asymmetric_sign=asym_sign
+        )
+        lp_shading = _fit_log_polar_surface(envelope_ds, weight_ds, (h, w))
+        raw_shading = 0.5 * lp_shading + 0.5 * poly_shading
+
+    ref = max(float(np.max(raw_shading) if normalization == "peak" else np.mean(raw_shading)), 1e-6)
+    shading = np.clip(raw_shading / ref, lo_bound, hi_bound).astype(np.float32)
+    if normalization == "mean":
+        shading = np.clip(shading / max(float(np.mean(shading)), 1e-6), lo_bound, hi_bound).astype(np.float32)
+
+    return VignettingProfile(
+        shading=shading,
+        dark_offset=dark_offset.astype(np.float32),
+        additive_background=zeros,
+        correction_kind="multiplicative",
+        mode=resolved_mode,
+        modality=detected_modality,
+        normalization=normalization,
+        peak_to_corner=_peak_to_corner(shading),
+        diagnostics={
+            "active_tiles": int(active_idx.size),
+            "total_tiles": int(n_tiles),
+            "dark_scalar": float(pedestal),
+            "sheet_level": float(sheet_level),
+            "sparse_dark_bg": bool(sparse_dark_bg),
+            "poly_coeffs": [float(c) for c in coeffs],
+            "modality_stats": mod_stats,
+        },
+    )
+
+
+def compute_vignetting_factor(profile: VignettingProfile, eps: float = 1e-4) -> np.ndarray:
+    """计算乘性照明场的倒数补偿因子 1 / S(y, x)。"""
+    return (1.0 / np.maximum(profile.shading, eps)).astype(np.float32)
+
+
+def apply_vignetting_correction(tile: np.ndarray, profile: VignettingProfile) -> np.ndarray:
+    """将估计得到的乘性平场或加性背景碗面校正应用到 2D `(Y, X)` 或 3D `(Z, Y, X)` 视野。"""
+    arr = np.asarray(tile, dtype=np.float32)
+    if profile.correction_kind == "none":
+        return arr.copy()
+    if profile.correction_kind == "additive":
+        if arr.ndim == 2:
+            return (arr - profile.additive_background).astype(np.float32)
+        if arr.ndim == 3:
+            return (arr - profile.additive_background[None, :, :]).astype(np.float32)
+        raise ValueError(f"输入视野维度必须为 2D 或 3D，当前为 {arr.shape}")
+
+    inv_s = compute_vignetting_factor(profile)
+    if profile.modality == "brightfield" and float(np.max(np.abs(profile.dark_offset))) < 1e-6:
+        if arr.ndim == 2:
+            return (arr * inv_s).astype(np.float32)
+        if arr.ndim == 3:
+            return (arr * inv_s[None, :, :]).astype(np.float32)
+        raise ValueError(f"输入视野维度必须为 2D 或 3D，当前为 {arr.shape}")
+
+    if arr.ndim == 2:
+        return (np.maximum(arr - profile.dark_offset, 0.0) * inv_s).astype(np.float32)
+    if arr.ndim == 3:
+        return (np.maximum(arr - profile.dark_offset[None, :, :], 0.0) * inv_s[None, :, :]).astype(np.float32)
+    raise ValueError(f"输入视野维度必须为 2D 或 3D，当前为 {arr.shape}")

@@ -1,0 +1,258 @@
+{
+  "id": "tile_stitching",
+  "name": "全模态 2D/3D 显微多视野物理拼接与无缝融合",
+  "version": "1.0.0",
+  "category": "postprocessing",
+  "modality": "general",
+  "language": "python",
+  "contract_version": "0.1.0",
+  "model_required": false,
+  "lifecycle": "request",
+  "supported_devices": [
+    "cpu",
+    "cuda"
+  ],
+  "method": "classical",
+  "vision_visible": false,
+  "description": "面向荧光显微（宽场/共聚焦/STED）、无标记定量相位/折射率（3D PGT/ODT）与透射明场的全模态 2D/3D 物理拼接管线：支持自动拓扑判别（光栅/蛇形/中心外扩逆顺螺旋）、手动与重叠区样本无关平场/加性碗面校正、GPU/CPU 三维尺度不变 DoG-RBNCC 亚像素配准、三维多尺度 Huber 位姿图平差、乘/加性全局光度均衡及羽化/多频段金字塔/幺正傅里叶能量守恒 C2 屏蔽泊松无缝融合。",
+  "input": {
+    "axes": "ZYX",
+    "dtypes": [
+      "uint8",
+      "uint16",
+      "float32"
+    ],
+    "min_shape": [
+      2,
+      32,
+      32
+    ],
+    "description": "按扫描顺序排列的多视野图像块栈 (N, Y, X)（Python 函数接口额外支持三维体图块列表或四维栈 (N, Z, Y, X)）。"
+  },
+  "output": {
+    "axes": "YX",
+    "dtype": "same",
+    "dtypes": [
+      "uint8",
+      "uint16",
+      "float32"
+    ],
+    "semantic": "intensity",
+    "description": "完成平场/背景碗面校正、亚像素全局配准、光度/基线均衡与无缝融合的全视野拼接图像。"
+  },
+  "result_contract": "named_arrays_v1",
+  "default_output": "image",
+  "outputs": {
+    "image": {
+      "axes": "YX",
+      "dtype": "same",
+      "dtypes": [
+        "uint8",
+        "uint16",
+        "float32"
+      ],
+      "semantic": "intensity",
+      "description": "完成平场/背景碗面校正、亚像素全局配准、光度/基线均衡与无缝融合的全视野拼接图像。"
+    }
+  },
+  "scalars": {
+    "mean_rbncc": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 1.0
+    },
+    "registered_pairs": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 65535
+    },
+    "vignetting_peak_to_corner": {
+      "type": "number",
+      "minimum": 0.5,
+      "maximum": 10.0
+    },
+    "loop_residual_rms_xy": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 1000.0
+    },
+    "loop_residual_rms_z": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 1000.0
+    }
+  },
+  "parameters": {
+    "grid_cols": {
+      "type": "integer",
+      "default": 0,
+      "label": "网格列数",
+      "description": "扫描网格列数；填 0 时按视野总数自动分解近方网格。",
+      "exposure": "basic",
+      "minimum": 0,
+      "maximum": 256
+    },
+    "overlap": {
+      "type": "number",
+      "default": 0.15,
+      "label": "标称重叠率",
+      "description": "相邻视野的载物台标称重叠比例。",
+      "exposure": "basic",
+      "minimum": 0.0,
+      "maximum": 0.75
+    },
+    "scan_order": {
+      "type": "string",
+      "default": "auto",
+      "label": "扫描顺序",
+      "description": "auto 自动依据相邻重叠互相关判别光栅/蛇形/中心外扩螺旋拓扑，raster 为逐行同向扫描，snake 为蛇形往返扫描，spiral/spiral_ccw/spiral_cw 为中心外扩逆/顺时针螺旋扫描。",
+      "exposure": "basic",
+      "enum": [
+        "auto",
+        "raster",
+        "snake",
+        "spiral",
+        "spiral_ccw",
+        "spiral_cw"
+      ]
+    },
+    "modality": {
+      "type": "string",
+      "default": "auto",
+      "label": "成像模态",
+      "description": "auto 自动识别荧光、无标记定量相位/折射率（RI/PGT/ODT）或透射明场，分别启用对应物理模型。",
+      "exposure": "basic",
+      "enum": [
+        "auto",
+        "fluorescence",
+        "quantitative_phase",
+        "brightfield"
+      ]
+    },
+    "border_crop_px": {
+      "type": "integer",
+      "default": 0,
+      "label": "边缘伪影裁边像素",
+      "description": "单视野四边预裁剪像素宽度，用于剔除 ODT/3D PGT 断层重建边缘卷绕伪影。",
+      "exposure": "advanced",
+      "minimum": 0,
+      "maximum": 512
+    },
+    "vignetting_mode": {
+      "type": "string",
+      "default": "auto",
+      "label": "平场/暗角校正模型",
+      "description": "auto 按模态自动选型；circular/ellipsoidal/polynomial/log_polar 对应乘性暗角模型；additive_polynomial 为无标记加性碗面校正；none 跳过。",
+      "exposure": "basic",
+      "enum": [
+        "auto",
+        "circular",
+        "ellipsoidal",
+        "polynomial",
+        "log_polar",
+        "additive_polynomial",
+        "none"
+      ]
+    },
+    "register": {
+      "type": "boolean",
+      "default": true,
+      "label": "亚像素配准",
+      "description": "启用尺度不变 DoG-FFT 互相关与多尺度 Huber 位姿图全局平差。",
+      "exposure": "basic"
+    },
+    "max_shift_px": {
+      "type": "number",
+      "default": 24.0,
+      "label": "最大纠偏像素",
+      "description": "单对相邻视野允许偏离标称步距的最大平面像素搜索半径。",
+      "exposure": "advanced",
+      "minimum": 1.0,
+      "maximum": 256.0
+    },
+    "min_rbncc": {
+      "type": "number",
+      "default": 0.25,
+      "label": "最低互相关阈值",
+      "description": "RBNCC 与 PSR 双门控的互相关基准门限。",
+      "exposure": "advanced",
+      "minimum": 0.05,
+      "maximum": 0.95
+    },
+    "equalize_exposure": {
+      "type": "boolean",
+      "default": true,
+      "label": "全局光度/基线均衡",
+      "description": "荧光与明场求解乘性对数增益，无标记定量折射率求解零均值加性基线偏置。",
+      "exposure": "basic"
+    },
+    "photometry_mode": {
+      "type": "string",
+      "default": "auto",
+      "label": "光度均衡模型",
+      "description": "auto 按模态自动选用乘性增益或加性基线；也可强制 multiplicative/additive/additive_per_slice/none。",
+      "exposure": "advanced",
+      "enum": [
+        "auto",
+        "multiplicative",
+        "additive",
+        "additive_per_slice",
+        "none"
+      ]
+    },
+    "blend_mode": {
+      "type": "string",
+      "default": "feather",
+      "label": "接缝融合模式",
+      "description": "feather 为升余弦羽化，overlap_cosine 为重叠带自适应交叉淡入淡出，multiband 为多频段拉普拉斯金字塔融合，poisson 为幺正傅里叶亚像素移位 + 能量守恒 C2 梯度域屏蔽泊松无缝融合（消除无标记 3D PGT/定量相位缺锥晕轮马赫带、1-px 切缝线与噪声方差跳变），linear 为线性斜坡，overwrite 为硬覆盖。",
+      "exposure": "basic",
+      "enum": [
+        "feather",
+        "overlap_cosine",
+        "linear",
+        "multiband",
+        "poisson",
+        "overwrite"
+      ]
+    },
+    "feather_fraction": {
+      "type": "number",
+      "default": 0.2,
+      "label": "羽化带宽比例",
+      "description": "距图块边界升余弦过渡宽度占图块尺寸的比例。",
+      "exposure": "advanced",
+      "minimum": 0.02,
+      "maximum": 0.5
+    },
+    "baseline_mode": {
+      "type": "string",
+      "default": "preserve",
+      "label": "荧光暗底保留模式",
+      "description": "preserve 加回估计的相机标量暗偏置，zero 输出扣除暗偏置后的净荧光强度。",
+      "exposure": "advanced",
+      "enum": [
+        "preserve",
+        "zero"
+      ]
+    },
+    "fill_mode": {
+      "type": "string",
+      "default": "auto",
+      "label": "未覆盖边角填充模式",
+      "description": "auto 在荧光下填 0、在无标记 RI/明场下填背景中位数以避免黑边悬崖。",
+      "exposure": "advanced",
+      "enum": [
+        "auto",
+        "zero",
+        "median"
+      ]
+    },
+    "crop_to_valid": {
+      "type": "boolean",
+      "default": false,
+      "label": "裁切至全覆盖内接矩形",
+      "description": "开启后自动裁切掉因平台倾角或纠偏产生的未覆盖边缘三角区。",
+      "exposure": "advanced"
+    }
+  }
+}
