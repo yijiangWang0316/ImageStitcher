@@ -592,8 +592,20 @@ def estimate_vignetting_from_overlaps(
             coeffs[1] *= scale_a
             coeffs[2] *= scale_a
 
-    # 可选经验贝叶斯光源偏心斜坡估计：在去除偶对称暗角后的每对重叠边中位数残差上独立估计 (c_u, c_v)
+    fy, fx = np.mgrid[0:64, 0:64].astype(np.float64)
+    fy_full = fy * (h - 1.0) / 63.0
+    fx_full = fx * (w - 1.0) / 63.0
+    fu = (fy_full - yc) / rad
+    fv = (fx_full - xc) / rad
+    log_even64 = (_feat(fy_full.ravel(), fx_full.ravel(), use_r4) @ coeffs).reshape(64, 64)
+
+    # 双不变量交叉验证的光源偏心线性斜坡估计（同时抵御样本宏观亮度梯度与逐视野曝光系统漂移）：
+    # 1. 重叠对中位数 c_ov：样本在重叠像素严格相消（免疫脑片等宏观梯度），但可能混入单调曝光漂移；
+    # 2. 块内对数中位数 c_in：每块先扣自身中位数使任意曝光系数 E_k 严格相消（免疫曝光漂移），但受宏观梯度影响；
+    # 仅当两者符号一致时取幅值较小的保守交集，既拦截平坦光场+曝光漂移造假，又准确恢复真实斜光照明。
     c_u, c_v = 0.0, 0.0
+    c_u_ov, c_v_ov = 0.0, 0.0
+    c_u_in, c_v_in = 0.0, 0.0
     if include_linear_tilt and not is_circular:
         cu_samples: list[float] = []
         cv_samples: list[float] = []
@@ -613,21 +625,54 @@ def estimate_vignetting_from_overlaps(
             mad_u = float(np.median(np.abs(arr_u - mu))) * 1.4826
             se_u = max(mad_u / np.sqrt(len(arr_u)), 0.005)
             shrink_u = (mu * mu) / (mu * mu + (2.0 * se_u) ** 2)
-            c_u = float(np.clip(shrink_u * mu, -0.35, 0.35))
+            c_u_ov = float(np.clip(shrink_u * mu, -0.35, 0.35))
         if len(cv_samples) >= 4:
             arr_v = np.asarray(cv_samples, dtype=np.float64)
             mv = float(np.median(arr_v))
             mad_v = float(np.median(np.abs(arr_v - mv))) * 1.4826
             se_v = max(mad_v / np.sqrt(len(arr_v)), 0.005)
             shrink_v = (mv * mv) / (mv * mv + (2.0 * se_v) ** 2)
-            c_v = float(np.clip(shrink_v * mv, -0.35, 0.35))
+            c_v_ov = float(np.clip(shrink_v * mv, -0.35, 0.35))
 
-    fy, fx = np.mgrid[0:64, 0:64].astype(np.float64)
-    fy_full = fy * (h - 1.0) / 63.0
-    fx_full = fx * (w - 1.0) / 63.0
-    fu = (fy_full - yc) / rad
-    fv = (fx_full - xc) / rad
-    log_s64 = (_feat(fy_full.ravel(), fx_full.ravel(), use_r4) @ coeffs).reshape(64, 64) + c_u * fu + c_v * fv
+        # 计算曝光无关的块内去偶对称中位数场，并用 Huber IRLS 拟合块内线性斜率 (c_u_in, c_v_in)
+        tile_meds = np.array([float(np.median(np.maximum(pl - df, 0.0))) for pl in planes], dtype=np.float64)
+        fg_floor = max(float(np.percentile(tile_meds, 80.0)) * 0.05, 1e-4)
+        active_floor = max(float(np.median(tile_meds)) * 0.25, fg_floor)
+        norm_log_tiles: list[np.ndarray] = []
+        for idx_t, pl in enumerate(planes):
+            if tile_meds[idx_t] < active_floor:
+                continue
+            sub_ds = cv2.resize(np.maximum(pl - df, 0.0).astype(np.float32), (64, 64), interpolation=cv2.INTER_AREA)
+            t_floor = max(float(np.percentile(sub_ds, 10.0)) * 0.2, fg_floor, 1e-5)
+            log_t = np.log(np.maximum(sub_ds.astype(np.float64), t_floor)) - log_even64
+            log_t -= float(np.median(log_t))
+            norm_log_tiles.append(log_t)
+
+        if len(norm_log_tiles) >= 4:
+            med_log_64 = np.median(np.stack(norm_log_tiles, axis=0), axis=0)
+            # 避开最外 2 像素插值边界，用稳健 Huber 回归求解块内平面斜率
+            inner = slice(2, 62)
+            a_mat = np.column_stack(
+                [fu[inner, inner].ravel(), fv[inner, inner].ravel(), np.ones(60 * 60, dtype=np.float64)]
+            )
+            b_vec = med_log_64[inner, inner].ravel()
+            w_in = np.ones_like(b_vec)
+            beta_in = np.zeros(3, dtype=np.float64)
+            for _ in range(6):
+                beta_in = np.linalg.lstsq(a_mat * np.sqrt(w_in)[:, None], b_vec * np.sqrt(w_in), rcond=None)[0]
+                r_in = b_vec - a_mat @ beta_in
+                mad_in = float(np.median(np.abs(r_in - np.median(r_in)))) * 1.4826 + 1e-4
+                hk_in = 1.35 * mad_in
+                w_in = np.where(np.abs(r_in) <= hk_in, 1.0, hk_in / np.maximum(np.abs(r_in), 1e-8))
+            c_u_in = float(np.clip(beta_in[0], -0.35, 0.35))
+            c_v_in = float(np.clip(beta_in[1], -0.35, 0.35))
+
+        if c_u_ov * c_u_in > 0.0:
+            c_u = float(np.sign(c_u_ov) * min(abs(c_u_ov), abs(c_u_in)))
+        if c_v_ov * c_v_in > 0.0:
+            c_v = float(np.sign(c_v_ov) * min(abs(c_v_ov), abs(c_v_in)))
+
+    log_s64 = log_even64 + c_u * fu + c_v * fv
     s64 = np.exp(np.clip(log_s64 - float(log_s64.max()), -2.0, 0.5)).astype(np.float32)
     raw_shading = cv2.resize(s64, (w, h), interpolation=cv2.INTER_CUBIC)
     ref = max(float(np.max(raw_shading) if normalization == "peak" else np.mean(raw_shading)), 1e-6)
@@ -652,6 +697,8 @@ def estimate_vignetting_from_overlaps(
             "used_quartic": bool(use_r4),
             "dark_scalar": float(np.mean(df)),
             "linear_tilt_uv": [float(c_u), float(c_v)],
+            "linear_tilt_overlap_uv": [float(c_u_ov), float(c_v_ov)],
+            "linear_tilt_intratile_uv": [float(c_u_in), float(c_v_in)],
             "poly_coeffs": [float(c) for c in coeffs],
         },
     )
@@ -664,65 +711,23 @@ def estimate_additive_bowl_from_overlaps(
     modality: str = "quantitative_phase",
     normalization: str = "mean",
 ) -> VignettingProfile:
-    """阶段 3.5 无标记定量相位/折射率加性光学碗面精修求解器。
+    """阶段 3.5 无标记定量相位/折射率加性光学碗面精修求解器（严格以重叠差分作样本无关验证）。
 
-    按拼图规模自适应选择物理最优的无偏估计器：
-    - 大网格多视野（`n_tiles >= 12`，如 4×4 ~ 8×6 全脑/整片 ODT 扫描）：采用中心反演偶对称
-      非参数二维中位数碗面 `0.5 * (M(u, v) + M(-u, -v))`。多视野中位数自动平均掉局部细胞，
-      中心反演严格消去样本宏观线性梯度，同时完整保留平底 + 高阶 `r^4/r^6`/矩形边卷曲特征，
-      避免窄重叠带纯二次抛物线向视野中心过度外推产生虚假亮斑。
-    - 中小网格（`n_tiles < 12`，如 2×2 / 3×3 类器官）：采用相邻重叠区差分偶基底求解器
-      `I_i(p) - I_j(p) = d_ij + [Phi_even(u_i, v_i) - Phi_even(u_j, v_j)] @ c`，
-      彻底避免大块生物组织偏向少数视野的中位数。
+    核心原则：任何待减除的背景碗面都必须经得起相邻重叠区差分 `I_i(p) - I_j(p)` 的样本无关验证
+    （因为在重叠像素上真实样本信号严格相消）：
+    - 始终先收集全部相邻重叠区差分，并求解稳健偶基底多项式碗面 `bowl_poly`；
+    - 当 `n_tiles >= 12`（如 4×4 ~ 8×6 全脑 ODT 扫描）时，额外构造中心反演偶对称非参数二维中位数
+      候选形态 `bowl_med_raw = 0.5 * (M(u, v) + M(-u, -v))`（能同时刻画平底与高阶 `r^4/r^6` 边缘卷曲），
+      再在**重叠区差分**上以 Huber IRLS 标定其唯一有效幅值 `alpha* in [0, 1.5]` 并与 `bowl_poly` / 零碗面
+      做闭环残差竞争：
+      - 若样本本身无光学碗面（哪怕存在周期性纹理），重叠区 `I_i - I_j ≈ 0`，`alpha* -> 0`，绝不扣伤真实样本；
+      - 若存在真实平底+高阶边缘卷曲的 ODT 碗面，`alpha* * bowl_med_raw` 显著压低重叠失配并避免抛物线中心过冲。
     """
     planes = [_project_lateral(t) for t in tiles]
     n_tiles = len(planes)
     h, w = planes[0].shape
     ones = np.ones((h, w), dtype=np.float32)
     zeros = np.zeros((h, w), dtype=np.float32)
-
-    # 大网格（>= 12 视野）：中心反演偶对称非参数平滑中位数碗面（精准刻画平底+高阶边卷曲）
-    if n_tiles >= 12:
-        ds_h = min(h, 128)
-        ds_w = min(w, 128)
-        ds_stack = np.stack(
-            [
-                cv2.resize(
-                    (p - float(np.median(p))).astype(np.float32),
-                    (ds_w, ds_h),
-                    interpolation=cv2.INTER_AREA,
-                )
-                for p in planes
-            ],
-            axis=0,
-        )
-        emp_ds = np.median(ds_stack, axis=0).astype(np.float32)
-        even_ds = 0.5 * (emp_ds + emp_ds[::-1, ::-1])
-        sigma_ds = max(1.5, float(min(ds_h, ds_w)) / 42.0)
-        smooth_ds = gaussian_filter(even_ds, sigma=sigma_ds, mode="nearest").astype(np.float32)
-        smooth_ds -= float(np.mean(smooth_ds))
-        bowl_full = (
-            cv2.resize(smooth_ds, (w, h), interpolation=cv2.INTER_CUBIC)
-            if (ds_h != h or ds_w != w)
-            else smooth_ds
-        )
-        bowl_full = (bowl_full - float(np.mean(bowl_full))).astype(np.float32)
-        return VignettingProfile(
-            shading=ones,
-            dark_offset=zeros,
-            additive_background=bowl_full,
-            correction_kind="additive",
-            mode="additive_centrosymmetric_median",
-            modality=modality,
-            normalization=normalization,
-            peak_to_corner=1.0,
-            diagnostics={
-                "source": "centrosymmetric_median",
-                "n_tiles": int(n_tiles),
-                "bowl_ptp": float(np.ptp(bowl_full)),
-                "bowl_std": float(np.std(bowl_full)),
-            },
-        )
 
     pos = np.asarray(positions_yx, dtype=np.float64)
     if pos.shape[1] == 3:
@@ -785,6 +790,29 @@ def estimate_additive_bowl_from_overlaps(
 
     y_all = np.concatenate(rows_y)
     p_all = np.concatenate(rows_pair)
+    pair_masks = [p_all == p for p in range(pair_idx)]
+
+    def _center_by_pair(vec: np.ndarray, weights: np.ndarray | None = None) -> np.ndarray:
+        out = vec.copy()
+        for m in pair_masks:
+            if weights is None:
+                out[m] -= float(np.mean(vec[m]))
+            else:
+                wp = weights[m]
+                out[m] -= float((wp * vec[m]).sum()) / max(float(wp.sum()), 1e-9)
+        return out
+
+    # 计算基线零碗面的每对去均值重叠残差及统一 Huber 评测尺度
+    y_zero_c = _center_by_pair(y_all)
+    eval_scale = float(np.median(np.abs(y_zero_c - np.median(y_zero_c)))) * 1.4826 + 1e-7
+    huber_delta = 1.5 * eval_scale
+
+    def _huber_overlap_loss(res_centered: np.ndarray) -> float:
+        a = np.abs(res_centered)
+        return float(np.mean(np.where(a <= huber_delta, 0.5 * a * a, huber_delta * (a - 0.5 * huber_delta))))
+
+    loss_zero = _huber_overlap_loss(y_zero_c)
+
     use_r4 = bool(y_all.size >= 1500 and pair_idx >= 3)
     phi_all = np.vstack([_feat(gi, gj, use_r4) - _feat(yj, xj, use_r4) for gi, gj, yj, xj in rows_coords])
     if use_r4:
@@ -800,33 +828,115 @@ def estimate_additive_bowl_from_overlaps(
     for _ in range(8):
         phi_c = phi_all.copy()
         y_c = y_all.copy()
-        for p in range(pair_idx):
-            m = p_all == p
+        for m in pair_masks:
             wp = w_irls[m]
             sw = float(wp.sum())
             if sw > 1e-9:
                 phi_c[m] -= (wp[:, None] * phi_all[m]).sum(axis=0) / sw
                 y_c[m] -= float((wp * y_all[m]).sum()) / sw
         coeffs = np.linalg.solve(phi_c.T @ (phi_c * w_irls[:, None]) + reg, phi_c.T @ (w_irls * y_c))
-        res = np.empty_like(y_all)
-        for p in range(pair_idx):
-            m = p_all == p
-            wp = w_irls[m]
-            sw = float(wp.sum())
-            diff = y_all[m] - phi_all[m] @ coeffs
-            res[m] = diff - float((wp * diff).sum()) / max(sw, 1e-9)
+        res = _center_by_pair(y_all - phi_all @ coeffs, w_irls)
         mad = float(np.median(np.abs(res - np.median(res)))) * 1.4826 + 1e-7
         hk = 1.35 * mad
         ar = np.abs(res)
         w_irls = np.where(ar <= hk, 1.0, hk / np.maximum(ar, 1e-9))
+
+    res_poly = _center_by_pair(y_all - phi_all @ coeffs)
+    loss_poly = _huber_overlap_loss(res_poly)
 
     fy, fx = np.mgrid[0:64, 0:64].astype(np.float64)
     b64 = (_feat((fy * (h - 1.0) / 63.0).ravel(), (fx * (w - 1.0) / 63.0).ravel(), use_r4) @ coeffs).reshape(
         64, 64
     ).astype(np.float32)
     b64 -= float(np.mean(b64))
-    bowl_full = cv2.resize(b64, (w, h), interpolation=cv2.INTER_CUBIC)
-    bowl_full -= float(np.mean(bowl_full))
+    bowl_poly = cv2.resize(b64, (w, h), interpolation=cv2.INTER_CUBIC)
+    bowl_poly = (bowl_poly - float(np.mean(bowl_poly))).astype(np.float32)
+
+    # 大网格（>= 12 视野）：构造中心反演非参数中位数候选碗面，并严格用重叠区差分标定其幅值 alpha* 与闭环择优
+    if n_tiles >= 12:
+        ds_h = min(h, 128)
+        ds_w = min(w, 128)
+        ds_stack = np.stack(
+            [
+                cv2.resize(
+                    (p - float(np.median(p))).astype(np.float32),
+                    (ds_w, ds_h),
+                    interpolation=cv2.INTER_AREA,
+                )
+                for p in planes
+            ],
+            axis=0,
+        )
+        emp_ds = np.median(ds_stack, axis=0).astype(np.float32)
+        even_ds = 0.5 * (emp_ds + emp_ds[::-1, ::-1])
+        sigma_ds = max(1.5, float(min(ds_h, ds_w)) / 42.0)
+        smooth_ds = gaussian_filter(even_ds, sigma=sigma_ds, mode="nearest").astype(np.float32)
+        smooth_ds -= float(np.mean(smooth_ds))
+        bowl_med_raw = (
+            cv2.resize(smooth_ds, (w, h), interpolation=cv2.INTER_CUBIC)
+            if (ds_h != h or ds_w != w)
+            else smooth_ds
+        )
+        bowl_med_raw = (bowl_med_raw - float(np.mean(bowl_med_raw))).astype(np.float32)
+
+        # 将候选非参数碗面投影到全部重叠像素，用 Huber IRLS 在去均值重叠差分上标定唯一标量幅值 alpha*
+        x_med_all = np.concatenate(
+            [
+                map_coordinates(bowl_med_raw, [gi, gj], order=1, mode="nearest")
+                - map_coordinates(bowl_med_raw, [yj, xj], order=1, mode="nearest")
+                for gi, gj, yj, xj in rows_coords
+            ]
+        ).astype(np.float64)
+        w_m = np.ones_like(y_all)
+        alpha_star = 0.0
+        for _ in range(6):
+            xc_m = _center_by_pair(x_med_all, w_m)
+            yc_m = _center_by_pair(y_all, w_m)
+            denom_m = float(np.sum(w_m * xc_m * xc_m))
+            if denom_m <= 1e-12:
+                alpha_star = 0.0
+                break
+            alpha_star = float(np.clip(float(np.sum(w_m * xc_m * yc_m)) / denom_m, 0.0, 1.5))
+            r_m = yc_m - alpha_star * xc_m
+            mad_m = float(np.median(np.abs(r_m - np.median(r_m)))) * 1.4826 + 1e-7
+            hk_m = 1.35 * mad_m
+            w_m = np.where(np.abs(r_m) <= hk_m, 1.0, hk_m / np.maximum(np.abs(r_m), 1e-9))
+
+        res_med = _center_by_pair(y_all - alpha_star * x_med_all)
+        loss_med = _huber_overlap_loss(res_med)
+
+        # 仅当重叠标定后的非参数碗面真正显著改善重叠一致性，且优于/持平多项式模型时采纳；
+        # 周期性无碗面样本上 alpha_star ≈ 0 且 loss_med >= loss_zero，自动安全退回零/多项式。
+        if alpha_star >= 0.15 and loss_med < 0.98 * loss_zero and loss_med <= 1.05 * loss_poly:
+            bowl_cal = (alpha_star * bowl_med_raw).astype(np.float32)
+            bowl_cal -= float(np.mean(bowl_cal))
+            return VignettingProfile(
+                shading=ones,
+                dark_offset=zeros,
+                additive_background=bowl_cal,
+                correction_kind="additive",
+                mode="additive_centrosymmetric_median_calibrated",
+                modality=modality,
+                normalization=normalization,
+                peak_to_corner=1.0,
+                diagnostics={
+                    "source": "centrosymmetric_median_overlap_calibrated",
+                    "n_tiles": int(n_tiles),
+                    "overlap_pairs": int(pair_idx),
+                    "alpha_calibrated": float(alpha_star),
+                    "loss_zero": float(loss_zero),
+                    "loss_poly": float(loss_poly),
+                    "loss_median": float(loss_med),
+                    "bowl_ptp": float(np.ptp(bowl_cal)),
+                    "bowl_std": float(np.std(bowl_cal)),
+                },
+            )
+
+    # 若连重叠多项式都无法改善重叠失配（例如完全平坦无碗面图像），返回零碗面保护真实样本
+    if loss_poly >= loss_zero:
+        bowl_full = zeros
+    else:
+        bowl_full = bowl_poly
 
     return VignettingProfile(
         shading=ones,

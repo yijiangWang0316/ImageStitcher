@@ -40,7 +40,7 @@ from .modality import (
 )
 from .photometry_equalizer import apply_photometry, equalize_photometry
 from .pose_optimization import optimize_pose_graph
-from .registration_3d import register_overlapping_tiles, score_scan_topology
+from .registration_3d import register_overlapping_tiles, resolve_auto_scan_order, score_scan_topology
 from .seam_blending import assemble_tiles_stitch
 
 
@@ -130,38 +130,17 @@ def run_tile_stitching(
             eff_step_hw = (raw_h * (1.0 - ov_y), raw_w * (1.0 - ov_x))
 
         if scan_order == "auto" and resolved_grid[0] >= 2 and resolved_grid[1] >= 2:
-            candidates = (
-                ("raster", "snake", "spiral_ccw", "spiral_cw")
-                if (resolved_grid[0] >= 3 or resolved_grid[1] >= 3)
-                else ("raster", "snake")
+            resolved_scan_order, nominal_xy, auto_info = resolve_auto_scan_order(
+                tile_list,
+                resolved_grid,
+                tile_hw,
+                overlap=overlap,
+                step_hw=eff_step_hw,
+                modality=resolved_modality,
+                max_shift_px=max_shift_px,
+                device=device,
             )
-            best_order = "raster"
-            best_score = -1.0
-            best_xy: np.ndarray | None = None
-            cand_scores: dict[str, float] = {}
-            for cand in candidates:
-                pos_c = build_nominal_grid_positions(
-                    resolved_grid, tile_hw, overlap=overlap, scan_order=cand, step_hw=eff_step_hw
-                )
-                sc_c = score_scan_topology(
-                    tile_list, pos_c, modality=resolved_modality, max_shift_px=max_shift_px, device=device
-                )
-                cand_scores[cand] = sc_c
-                if sc_c > best_score:
-                    best_score = sc_c
-                    best_order = cand
-                    best_xy = pos_c
-            resolved_scan_order = best_order
-            assert best_xy is not None
-            nominal_xy = best_xy
-            topology_check.update(
-                {
-                    "resolved_scan_order": resolved_scan_order,
-                    "raster_score": cand_scores.get("raster", 0.0),
-                    "snake_score": cand_scores.get("snake", 0.0),
-                    "candidate_scores": cand_scores,
-                }
-            )
+            topology_check.update(auto_info)
         else:
             resolved_scan_order = "raster" if scan_order == "auto" else scan_order
             nominal_xy = build_nominal_grid_positions(

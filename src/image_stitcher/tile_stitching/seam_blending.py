@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -154,11 +155,17 @@ def _prepare_multiband_context(
     feather_fraction: float,
     pyramid_levels: int,
     device: torch.device,
+    tile_weights: Sequence[float] | None = None,
 ) -> _MultibandContext:
     """一次性预计算全部视野的二维覆盖掩膜、Voronoi 优势区与多频段归一化权重金字塔。"""
     h, w = tile_hw
     max_lvl_by_dim = max(1, int(np.floor(np.log2(max(min(h, w) // 16, 2)))))
     n_levels = int(np.clip(pyramid_levels, 1, min(6, max_lvl_by_dim)))
+    tw_arr = (
+        np.ones(n_tiles, dtype=np.float32)
+        if tile_weights is None
+        else np.clip(np.asarray(tile_weights, dtype=np.float32), 1e-6, 1e6)
+    )
 
     dist_pillow = build_distance_pillow(h, w, device=device)
     taper_w = build_raised_cosine_weights(h, w, feather_fraction=max(feather_fraction, 0.14), device=device)
@@ -198,6 +205,9 @@ def _prepare_multiband_context(
         foot_masks.append(m_k)
         taper_masks.append(t_k)
         cov_sum += m_k
+        if tile_weights is not None:
+            tw_k = float(tw_arr[k])
+            dist_canvas[k] = torch.where(dist_canvas[k] >= 0.0, dist_canvas[k] * tw_k, dist_canvas[k])
 
     # 构造带平局均分的 Voronoi 优势掩膜（任意被覆盖像素上各视野权重之和严格为 1）
     max_d = dist_canvas.max(dim=0, keepdim=True).values
@@ -224,11 +234,12 @@ def _prepare_multiband_context(
             mk_list.append(_downsample_2x(mk_list[-1]))
             tk_list.append(_downsample_2x(tk_list[-1]))
         # 高/中频细节按平滑后的 Voronoi 切换（避免重影），最粗低频残差层改用全宽羽化权重以平滑过渡低频晕轮
+        tw_k = float(tw_arr[k])
         mod_w = []
         for l_idx in range(n_levels):
-            w_raw = wk_list[l_idx] * torch.clamp(tk_list[l_idx], min=1e-4) * (mk_list[l_idx] > 1e-3).float()
+            w_raw = wk_list[l_idx] * torch.clamp(tk_list[l_idx], min=1e-4) * (mk_list[l_idx] > 1e-3).float() * tw_k
             mod_w.append(w_raw)
-        mod_w.append(torch.clamp(tk_list[n_levels], min=1e-4) * (mk_list[n_levels] > 1e-3).float())
+        mod_w.append(torch.clamp(tk_list[n_levels], min=1e-4) * (mk_list[n_levels] > 1e-3).float() * tw_k)
         w_pyrs.append(mod_w)
         m_pyrs.append(mk_list)
 
@@ -330,6 +341,7 @@ def _assemble_multiband_zyx(
     feather_fraction: float,
     pyramid_levels: int,
     device: torch.device,
+    tile_weights: Sequence[float] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """归一化卷积 Burt-Adelson 多频段拉普拉斯金字塔融合（按 Z 轴分块流式计算以严控显存）。"""
     first = np.asarray(tiles[0], dtype=np.float32)
@@ -346,6 +358,7 @@ def _assemble_multiband_zyx(
         feather_fraction=feather_fraction,
         pyramid_levels=pyramid_levels,
         device=device,
+        tile_weights=tile_weights,
     )
 
     has_z_shift = bool(is_3d and np.max(np.abs(pos_z)) >= 1e-4)
@@ -399,11 +412,13 @@ def _build_poisson_dct_plan(h: int, w: int, screen_len_px: float, device: torch.
     fwd_phase_w = torch.exp(-1j * np.pi * kx / (2.0 * float(w)))
     inv_phase_h = torch.exp(1j * np.pi * ky / (2.0 * float(h)))
     inv_phase_w = torch.exp(1j * np.pi * kx / (2.0 * float(w)))
-    denom = (
-        (2.0 - 2.0 * torch.cos(float(np.pi) * ky / float(h)))[:, None]
-        + (2.0 - 2.0 * torch.cos(float(np.pi) * kx / float(w)))[None, :]
-        + lam
-    )
+    # 使用精确半角恒等式 2 - 2*cos(theta) == 4*sin^2(theta/2) 并在 float64 下求特征值，
+    # 彻底避免超宽画布（>= 16384 px）在 float32 下发生 1 - cos(theta) -> 0 的灾难性相消。
+    ky64 = torch.arange(h, device=device, dtype=torch.float64)
+    kx64 = torch.arange(w, device=device, dtype=torch.float64)
+    sy = torch.sin((0.5 * float(np.pi) / float(h)) * ky64)
+    sx = torch.sin((0.5 * float(np.pi) / float(w)) * kx64)
+    denom = ((4.0 * sy * sy)[:, None] + (4.0 * sx * sx)[None, :] + float(lam)).to(dtype=torch.float32)
     return _PoissonDCTPlan(
         lam=lam,
         fwd_phase_h=fwd_phase_h,
@@ -553,6 +568,7 @@ def _assemble_poisson_zyx(
     feather_fraction: float,
     pyramid_levels: int,
     device: torch.device,
+    tile_weights: Sequence[float] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """单遍合流 Z-chunk 的幺正傅里叶移位 + 能量守恒 C² 升余弦梯度域屏蔽泊松无缝融合。
 
@@ -563,6 +579,11 @@ def _assemble_poisson_zyx(
     z_dim = first.shape[0] if is_3d else 1
     ht, wt = first.shape[-2], first.shape[-1]
     n_tiles = len(tiles)
+    tw_arr = (
+        np.ones(n_tiles, dtype=np.float32)
+        if tile_weights is None
+        else np.clip(np.asarray(tile_weights, dtype=np.float32), 1e-6, 1e6)
+    )
 
     # 一次性预计算二维空间基线上下文、DCT 泊松求解计划与各视野傅里叶移位核：
     # 中小画幅沿用归一化多频段金字塔基线；超大网格（如 8x6 万级画布）自动切至 O(1) 显存余弦基线，
@@ -581,6 +602,7 @@ def _assemble_poisson_zyx(
             feather_fraction=feather_fraction,
             pyramid_levels=pyramid_levels,
             device=device,
+            tile_weights=tile_weights,
         )
         weight_np = mb_ctx.cov_sum.cpu().numpy()
         covered_2d = mb_ctx.cov_sum > 1e-6
@@ -674,12 +696,13 @@ def _assemble_poisson_zyx(
             if sh < 6 or sw < 6:
                 continue
             warped = _fft_shift_2d_batch(t_ch, fy, fx, cached_pad_phase=pad_phase)[:, :sh, :sw]
+            tw_k = float(tw_arr[k])
             if base_num is not None and base_den is not None:
-                bw_p = base_cos_w[:sh, :sw].unsqueeze(0)
+                bw_p = base_cos_w[:sh, :sw].unsqueeze(0) * tw_k
                 base_num[:, iy:iy1, ix:ix1] += warped * bw_p
                 base_den[:, iy:iy1, ix:ix1] += bw_p
 
-            w_p = cos_w[:sh, :sw]
+            w_p = cos_w[:sh, :sw] * tw_k
 
             # 将单视野前向差分梯度分解为局部低频斜率与零均值高频纹理/噪声，分别加权累加
             t_gy = warped[:, 1:, :] - warped[:, :-1, :]
@@ -791,6 +814,7 @@ def assemble_tiles_stitch(
     feather_fraction: float = 0.20,
     mode: str = "feather",
     pyramid_levels: int = 5,
+    tile_weights: Sequence[float] | None = None,
     device: str = "cpu",
 ) -> tuple[np.ndarray, np.ndarray]:
     """阶段 5 主入口：按全局亚像素坐标将 2D `(Y, X)` 或 3D `(Z, Y, X)` 视野无缝拼装到统一画布。"""
@@ -808,6 +832,8 @@ def assemble_tiles_stitch(
         raise ValueError(f"输入视野维度必须为 2D (Y, X) 或 3D (Z, Y, X)，当前为 {first.shape}")
 
     pos = np.asarray(positions, dtype=np.float64).copy()
+    if tile_weights is not None and len(tile_weights) != len(tiles):
+        raise ValueError(f"tile_weights 长度 ({len(tile_weights)}) 必须与视野数 ({len(tiles)}) 一致")
     if pos.shape[1] == 3:
         # 轴向坐标以中位数居中，最大限度减少边缘 Z 层的越界截断
         pos_z = pos[:, 0] - float(np.median(pos[:, 0]))
@@ -834,6 +860,7 @@ def assemble_tiles_stitch(
                 feather_fraction=feather_fraction,
                 pyramid_levels=pyramid_levels,
                 device=dev,
+                tile_weights=tile_weights,
             )
         if mode == "poisson":
             return _assemble_poisson_zyx(
@@ -846,6 +873,7 @@ def assemble_tiles_stitch(
                 feather_fraction=feather_fraction,
                 pyramid_levels=pyramid_levels,
                 device=dev,
+                tile_weights=tile_weights,
             )
 
         if mode == "feather":
@@ -891,6 +919,8 @@ def assemble_tiles_stitch(
                     shifted_z, zw_all = _resample_tile_z(full_t, float(pos_z[k]))
                     t_zyx = shifted_z[z_start:z_end]
                     zw = zw_all[z_start:z_end]
+                if tile_weights is not None:
+                    zw = zw * float(max(float(tile_weights[k]), 1e-6))
 
                 iy = int(np.floor(py))
                 ix = int(np.floor(px))

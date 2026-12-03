@@ -1,20 +1,21 @@
 """目录级显微图像发现、仪器上下文解析与统一自适应推理入口。
 
 本模块负责把底层纯物理算法包装成普通科研用户也能“一条命令 / 三行代码”直接操作的工具：
-1. **自动发现图块**：支持 2D/3D TIFF 与 2D PNG/JPG/BMP 目录，按文件名中的数字自然排序，
-   自动排除已拼好的输出文件与预览图，并识别多通道目录结构；
+1. **自动发现图块与安全护栏**：支持 2D/3D TIFF（准确区分平面分储 RGB 与三维 Z 栈）与 2D PNG/JPG/BMP 目录，
+   按文件名中的数字自然排序，自动排除历史产物并严格禁止输出路径覆盖原始图块；
 2. **可选元数据解析**：若目录（或上级目录）中存在仪器导出的 `stitch_context.json`，
-   自动提取网格行列、标称重叠率、预裁边宽度、Z 层间距和通道名；若没有任何元数据文件，
-   也能仅靠图像内容自适应推理，且用户显式传入的任何参数都优先于元数据；
+   自动提取网格行列、标称重叠率（含合法的零重叠 `useRepeatRate=1.0`）、预裁边宽度、Z 层间距和通道名；
+   声明块数与实际文件数不符时直接报错提醒，绝不静默改写几何；
 3. **小图高速 / 大图流式自动切换**：先读文件头估算未压缩体积——2D 或小体积 3D 直接走内存高速通道
    （`stitch_tiles`），超大 3D 体栈（默认 > 1.5 GB）自动切到低内存磁盘 Z 流式引擎
-   （`run_streaming_3d_stitching`），统一输出 ImageJ 兼容 TIFF / BigTIFF、快速预览 PNG
-   与可读性良好的诊断报告。
+   （`run_streaming_3d_stitching`），全部输出均先写同目录临时文件再原子替换，安全输出 TIFF / BigTIFF、
+   快速预览 PNG 与诊断报告。
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 from collections.abc import Callable, Sequence
@@ -28,18 +29,20 @@ import tifffile
 import torch
 
 from .catalog import stitch_tiles
-from .tile_stitching.grid_layout import infer_grid_shape
-from .tile_stitching.modality import MODALITY_QUANTITATIVE_PHASE
+from .tile_stitching.grid_layout import cast_to_target_dtype, infer_grid_shape
 from .tile_stitching.registration_3d import PairRegistration
 from .tile_stitching.streaming_pipeline import (
     BIGTIFF_THRESHOLD_BYTES,
+    TIFF_SUFFIXES,
     _format_imagej_description,
+    _make_sibling_temp_path,
+    classify_tiff_file,
     connected_component_sizes,
     inspect_tiff_stack,
+    is_valid_refractive_index_scale,
     run_streaming_3d_stitching,
 )
 
-TIFF_SUFFIXES = (".tif", ".tiff")
 IMAGE_2D_SUFFIXES = (".png", ".jpg", ".jpeg", ".bmp")
 SUPPORTED_STREAMING_MODES = ("auto", "always", "never")
 _OUTPUT_NAME_HINTS = ("stitched", "imagestitcher", "preview", "healed", "stitch_report")
@@ -112,14 +115,15 @@ def load_stitch_context(path: str | Path) -> StitchContext:
     cols = sp.get("posCols") or plan.get("requestedCols")
     grid_shape = (int(rows), int(cols)) if (rows and cols and int(rows) > 0 and int(cols) > 0) else None
 
+    # 允许 useRepeatRate == 1.0（即合法的 0.0 零重叠相邻扫描），避免误回退到默认 15% 重叠
     repeat_rate: float | None = None
     for val in (sp.get("useRepeatRate"), sp.get("noliveRepeatRate"), plan.get("repeatRate")):
         if val is not None:
             fv = float(val)
-            if 0.0 < fv < 1.0:
+            if 0.0 < fv <= 1.0:
                 repeat_rate = fv
                 break
-    overlap = (1.0 - repeat_rate) if repeat_rate is not None else None
+    overlap = max(0.0, 1.0 - repeat_rate) if repeat_rate is not None else None
 
     border_crop_px: int | None = None
     if sp.get("tileCrop") is not None:
@@ -149,14 +153,18 @@ def load_stitch_context(path: str | Path) -> StitchContext:
     )
 
 
+def _is_output_artifact_name(path: Path) -> bool:
+    """判断文件名是否属于本工具或常见拼接软件生成的产物名称（如 `*_stitched.tif` / `*_preview.png`）。"""
+    stem_low = path.stem.lower()
+    return any(h in stem_low for h in _OUTPUT_NAME_HINTS)
+
+
 def _list_matching_files(
     directory: Path,
     *,
     pattern: str = "auto",
-    exclude_resolved: set[Path] | None = None,
 ) -> list[Path]:
     """扫描单个目录下的候选图块文件，按自然数字排序并自动剔除历史拼接产物。"""
-    excluded = exclude_resolved or set()
 
     def _collect_by_suffixes(suffixes: tuple[str, ...]) -> list[Path]:
         seen: set[Path] = set()
@@ -167,7 +175,7 @@ def _list_matching_files(
             if entry.suffix.lower() not in suffixes:
                 continue
             rp = entry.resolve()
-            if rp in excluded or rp in seen:
+            if rp in seen:
                 continue
             seen.add(rp)
             found.append(entry)
@@ -186,25 +194,39 @@ def _list_matching_files(
             if not entry.is_file() or entry.name.startswith("."):
                 continue
             rp = entry.resolve()
-            if rp in excluded or rp in seen:
+            if rp in seen:
                 continue
             seen.add(rp)
             candidates.append(entry)
         candidates.sort(key=natural_sort_key)
 
-    # 若目录中混放了之前生成的结果文件（如 *_stitched.tif / *_preview.png），自动排除它们
+    # 若目录中同时存在真实原片与历史拼接结果（如 *_stitched.tif / *_preview.png），自动排除后者
     if len(candidates) > 2:
-        cleaned = [p for p in candidates if not any(h in p.stem.lower() for h in _OUTPUT_NAME_HINTS)]
+        cleaned = [p for p in candidates if not _is_output_artifact_name(p)]
         if len(cleaned) >= 2:
             candidates = cleaned
     return candidates
 
 
-def list_channel_directories(input_dir: str | Path, *, pattern: str = "auto") -> list[Path]:
-    """列出多通道采集根目录下所有包含至少 2 个视野文件的通道子目录。"""
+def _looks_like_output_directory(directory: Path, *, pattern: str = "auto") -> bool:
+    """判断子目录是否为历史输出目录（含 `.stitch_report.json` 或目录内图像全部为拼接产物）。"""
+    if any(directory.glob("*.stitch_report.json")):
+        return True
+    files = _list_matching_files(directory, pattern=pattern)
+    return bool(files) and all(_is_output_artifact_name(p) for p in files)
+
+
+def list_channel_directories(
+    input_dir: str | Path,
+    *,
+    pattern: str = "auto",
+    exclude_dirs: Sequence[str | Path] | None = None,
+) -> list[Path]:
+    """列出多通道采集根目录下所有包含至少 2 个原始视野文件的通道子目录（自动跳过输出目录）。"""
     in_path = Path(input_dir)
     if not in_path.is_dir():
         return []
+    excluded = {Path(d).resolve() for d in (exclude_dirs or ())}
     ctx = load_stitch_context(in_path)
     ordered_dirs: list[Path] = []
     seen: set[Path] = set()
@@ -212,20 +234,27 @@ def list_channel_directories(input_dir: str | Path, *, pattern: str = "auto") ->
     # 优先按 stitch_context.json 中记录的 nameList 顺序排布
     for name in ctx.channels:
         sub = in_path / name
-        if sub.is_dir():
-            rp = sub.resolve()
-            if rp not in seen and len(_list_matching_files(sub, pattern=pattern)) >= 2:
-                seen.add(rp)
-                ordered_dirs.append(sub)
+        if not sub.is_dir():
+            continue
+        rp = sub.resolve()
+        if rp in excluded or rp in seen:
+            continue
+        if len(_list_matching_files(sub, pattern=pattern)) >= 2:
+            seen.add(rp)
+            ordered_dirs.append(sub)
 
     for sub in sorted(in_path.iterdir(), key=natural_sort_key):
         if not sub.is_dir():
             continue
+        rp = sub.resolve()
+        if rp in excluded or rp in seen:
+            continue
         low = sub.name.lower()
         if any(low.startswith(pref) for pref in _IGNORED_SUBDIR_PREFIXES):
             continue
-        rp = sub.resolve()
-        if rp not in seen and len(_list_matching_files(sub, pattern=pattern)) >= 2:
+        if _looks_like_output_directory(sub, pattern=pattern):
+            continue
+        if len(_list_matching_files(sub, pattern=pattern)) >= 2:
             seen.add(rp)
             ordered_dirs.append(sub)
     return ordered_dirs
@@ -236,7 +265,7 @@ def discover_tile_files(
     *,
     pattern: str = "auto",
     channel: str | None = None,
-    exclude_paths: Sequence[str | Path] | None = None,
+    exclude_dirs: Sequence[str | Path] | None = None,
 ) -> tuple[Path, list[Path], StitchContext]:
     """定位输入目录中的视野文件列表与可选 `stitch_context.json`。
 
@@ -246,9 +275,6 @@ def discover_tile_files(
     if not in_path.is_dir():
         raise FileNotFoundError(f"输入目录不存在：{in_path}")
 
-    exclude_resolved = {Path(p).resolve() for p in (exclude_paths or ())}
-
-    # 若显式指定了通道子目录名，优先精确/忽略大小写匹配
     if channel:
         target = in_path / channel
         if not target.is_dir():
@@ -257,25 +283,23 @@ def discover_tile_files(
                     target = sub
                     break
         if not target.is_dir():
-            avail = [d.name for d in list_channel_directories(in_path, pattern=pattern)]
+            avail = [d.name for d in list_channel_directories(in_path, pattern=pattern, exclude_dirs=exclude_dirs)]
             raise FileNotFoundError(
                 f"在 {in_path} 下未找到通道子目录 {channel!r}；检测到的可用通道：{avail}"
             )
-        files = _list_matching_files(target, pattern=pattern, exclude_resolved=exclude_resolved)
+        files = _list_matching_files(target, pattern=pattern)
         if len(files) < 2:
             raise FileNotFoundError(f"通道目录 {target} 下至少需要 2 个视野文件，实际找到 {len(files)} 个")
         return target, files, load_stitch_context(target)
 
-    # 先直接在当前目录查找图块
-    files = _list_matching_files(in_path, pattern=pattern, exclude_resolved=exclude_resolved)
+    files = _list_matching_files(in_path, pattern=pattern)
     if len(files) >= 2:
         return in_path, files, load_stitch_context(in_path)
 
-    # 当前目录没有足够图块时，检查是否存在通道子目录
-    channel_dirs = list_channel_directories(in_path, pattern=pattern)
+    channel_dirs = list_channel_directories(in_path, pattern=pattern, exclude_dirs=exclude_dirs)
     if len(channel_dirs) == 1:
         sub = channel_dirs[0]
-        sub_files = _list_matching_files(sub, pattern=pattern, exclude_resolved=exclude_resolved)
+        sub_files = _list_matching_files(sub, pattern=pattern)
         return sub, sub_files, load_stitch_context(sub)
     if len(channel_dirs) > 1:
         names = [d.name for d in channel_dirs]
@@ -291,39 +315,41 @@ def discover_tile_files(
     )
 
 
+def _rgb_to_luminance(rgb_hwc: np.ndarray, orig_dtype: np.dtype) -> np.ndarray:
+    """将 2D RGB/RGBA 数组按 ITU-R BT.601 亮度权重安全转为单通道灰度并保持原位深。"""
+    rgb = rgb_hwc[:, :, :3].astype(np.float32)
+    gray = 0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]
+    return cast_to_target_dtype(gray, orig_dtype, None)
+
+
 def _read_tile_array(path: Path) -> np.ndarray:
-    """读取单个 2D/3D 视野图像文件，并将常见 RGB 灰度明场 2D 图安全规整为单通道数组。"""
+    """读取单个 2D/3D 视野图像文件，依据精确轴标签区分平面分储 RGB 与三维 Z 栈。"""
     if path.suffix.lower() in TIFF_SUFFIXES:
+        layout = classify_tiff_file(path)
         arr = tifffile.imread(str(path))
-    else:
-        raw_bytes = np.fromfile(str(path), dtype=np.uint8)
-        arr = cv2.imdecode(raw_bytes, cv2.IMREAD_UNCHANGED)
-        if arr is None:
-            raise FileNotFoundError(f"无法读取图像文件：{path}")
-        if arr.ndim == 3 and arr.shape[2] == 3:
-            arr = cv2.cvtColor(arr, cv2.COLOR_BGR2GRAY)
-        elif arr.ndim == 3 and arr.shape[2] == 4:
-            arr = cv2.cvtColor(arr, cv2.COLOR_BGRA2GRAY)
+        if layout.is_rgb:
+            if layout.rgb_layout == "planar":
+                arr = np.moveaxis(arr, 0, -1)
+            return _rgb_to_luminance(arr, layout.dtype)
+        # 压缩单通道文件中长度为 1 的冗余轴
+        if arr.ndim > 2:
+            arr = np.squeeze(arr)
+        if arr.ndim == 3 and arr.shape[0] == 1:
+            arr = arr[0]
+        if arr.ndim not in (2, 3):
+            raise ValueError(f"单通道 TIFF 读取结果维度异常（{path.name}）：{arr.shape}")
+        return arr
 
-    # 处理带多余长度为 1 的通道轴，例如 (1, H, W) 或 (Z, 1, H, W)
-    if arr.ndim == 4 and 1 in arr.shape:
-        arr = np.squeeze(arr)
-    if arr.ndim == 3 and arr.shape[0] == 1:
-        arr = arr[0]
-    # 兼容保存为 (H, W, 3) / (H, W, 4) 的 2D RGB TIFF（如彩色相机拍出的明场）
-    if arr.ndim == 3 and arr.shape[2] in (3, 4) and arr.shape[0] > 16 and arr.shape[1] > 16:
-        orig_dtype = arr.dtype
-        rgb = arr[:, :, :3].astype(np.float32)
-        gray = 0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]
-        if orig_dtype == np.uint8:
-            arr = np.clip(np.rint(gray), 0, 255).astype(np.uint8)
-        elif orig_dtype == np.uint16:
-            arr = np.clip(np.rint(gray), 0, 65535).astype(np.uint16)
-        else:
-            arr = gray.astype(orig_dtype)
-
-    if arr.ndim not in (2, 3):
-        raise ValueError(f"仅支持单通道 2D (Y, X) 或 3D (Z, Y, X) 显微视野，{path.name} 的形状为 {arr.shape}")
+    raw_bytes = np.fromfile(str(path), dtype=np.uint8)
+    arr = cv2.imdecode(raw_bytes, cv2.IMREAD_UNCHANGED)
+    if arr is None:
+        raise FileNotFoundError(f"无法读取图像文件：{path}")
+    if arr.ndim == 3 and arr.shape[2] == 3:
+        arr = cv2.cvtColor(arr, cv2.COLOR_BGR2GRAY)
+    elif arr.ndim == 3 and arr.shape[2] == 4:
+        arr = cv2.cvtColor(arr, cv2.COLOR_BGRA2GRAY)
+    if arr.ndim != 2:
+        raise ValueError(f"仅支持二维灰度或 RGB 常规图像，{path.name} 的形状为 {arr.shape}")
     return arr
 
 
@@ -366,7 +392,13 @@ def save_quick_preview_png(
     ok, buf = cv2.imencode(".png", img_u8)
     if not ok:
         raise RuntimeError(f"编码预览图失败：{out}")
-    buf.tofile(str(out))
+    tmp_path = _make_sibling_temp_path(out)
+    try:
+        buf.tofile(str(tmp_path))
+        os.replace(str(tmp_path), str(out))
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return out
 
 
@@ -399,7 +431,7 @@ def _build_quality_assessment(
     *,
     register: bool,
 ) -> dict[str, Any]:
-    """结合配准边数、连通分量与闭环误差给出人话版质量自检结论与排查建议。"""
+    """结合配准边数、连通覆盖率、闭环误差与在焦检测状态给出严格的人话版质量自检结论。"""
     comp_sizes = _links_from_diagnostics(n_tiles, diag)
     reg_pairs = int(scalars.get("registered_pairs", 0))
     cand_links = int(diag.get("num_candidate_links", reg_pairs))
@@ -411,17 +443,30 @@ def _build_quality_assessment(
     if topo_warn:
         warnings.append(str(topo_warn))
 
+    if diag.get("focus_slab_uniform_fallback"):
+        warnings.append("三维全栈未检测到明显清晰度单峰（已回退至中央 Z 块配准），请确认样本是否存在有效结构层。")
+
     if register and n_tiles > 1:
         if reg_pairs == 0:
-            warnings.append("未能锁定任何有效重叠配准边，已退回标称位置；请核对网格行列、重叠率 --overlap 与扫描顺序。")
+            warnings.append(
+                "未能锁定任何有效重叠配准边，已退回标称位置；请核对网格行列、重叠率 --overlap 与扫描顺序。"
+            )
         else:
-            if len(comp_sizes) > 1 and comp_sizes[1] >= 3:
+            # 只要主连通分量未覆盖绝大多数视野（小网格不允许缺片；大网格至多容忍 1 个纯黑孤立角），立即告警
+            min_main_comp = max(n_tiles - 1, int(np.ceil(0.85 * n_tiles))) if n_tiles >= 8 else n_tiles
+            if comp_sizes[0] < min_main_comp or (len(comp_sizes) > 1 and comp_sizes[1] >= 2):
                 warnings.append(
-                    f"位姿图存在多个较大连通分量 {comp_sizes}（有效边 {reg_pairs}/{cand_links}），"
-                    "可能有局部视野错位或载物台跳变较大，可尝试调大 --max-shift 或核对 --overlap。"
+                    f"位姿图未完全连通（连通分量 {comp_sizes}，有效边 {reg_pairs}/{cand_links}），"
+                    "存在未锁定或断裂的视野，请核对 --scan-order / --overlap 或适当增大 --max-shift。"
+                )
+            elif cand_links > 0 and reg_pairs < max(1, int(np.ceil(0.5 * cand_links))):
+                warnings.append(
+                    f"有效配准边比例偏低（{reg_pairs}/{cand_links}），请检查是否存在空视野或重叠率偏差。"
                 )
             if mean_rbncc < 0.18:
-                warnings.append(f"平均重叠互相关偏低（{mean_rbncc:.3f}），请检查样本是否大面积为空或扫描顺序有误。")
+                warnings.append(
+                    f"平均重叠互相关偏低（{mean_rbncc:.3f}），请检查样本是否大面积为空或扫描顺序有误。"
+                )
             if rms_xy > 2.5:
                 warnings.append(
                     f"平面闭环残差偏高（{rms_xy:.2f} px），可能存在明显镜头旋转畸变或局部错配。"
@@ -455,8 +500,72 @@ def _resolve_in_ram_max_shift(
 
 def _default_output_path(input_dir: Path, tile_dir: Path) -> Path:
     """当用户省略输出路径时，在输入目录内创建独立的 `ImageStitcher_output` 子目录存放结果。"""
-    safe_stem = re.sub(r'[<>:"/\\|?*]+', "_", tile_dir.name).strip(" ._") or "mosaic"
+    safe_stem = re.sub(r'[<>:"/\\|?*]+', "_", tile_dir.name).strip(" .") or "mosaic"
     return input_dir / "ImageStitcher_output" / f"{safe_stem}_stitched.tif"
+
+
+def _check_output_conflicts_with_inputs(
+    tile_files: Sequence[Path],
+    planned_outputs: Sequence[Path],
+) -> None:
+    """严禁任何输出文件（主图、预览图、报告 JSON）覆盖原始输入视野文件。"""
+    raw_set = {os.path.normcase(str(p.resolve())) for p in tile_files}
+    for out_p in planned_outputs:
+        norm_out = os.path.normcase(str(out_p.resolve()))
+        if norm_out in raw_set:
+            raise ValueError(
+                f"拒绝执行：输出路径 {out_p} 与原始输入图块文件重合，写入会覆盖原片！"
+                "请修改输出文件名（例如 *_stitched.tif）或保存到独立输出目录。"
+            )
+
+
+def _atomic_write_in_ram_output(
+    out_path: Path,
+    stitched: np.ndarray,
+    *,
+    z_step_um: float | None,
+) -> None:
+    """先写入同目录临时文件再原子替换目标输出，避免中途异常破坏已有结果。"""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = _make_sibling_temp_path(out_path)
+    use_bigtiff = int(stitched.nbytes) >= BIGTIFF_THRESHOLD_BYTES
+    try:
+        if out_path.suffix.lower() in TIFF_SUFFIXES:
+            if stitched.ndim == 3:
+                if use_bigtiff:
+                    desc = _format_imagej_description(stitched.shape[0], z_step_um=z_step_um)
+                    with tifffile.TiffWriter(str(tmp_path), bigtiff=True) as tw:
+                        for z in range(stitched.shape[0]):
+                            tw.write(
+                                stitched[z],
+                                photometric="minisblack",
+                                description=desc if z == 0 else None,
+                                metadata=None,
+                            )
+                else:
+                    ij_ok = stitched.dtype in (np.uint8, np.uint16, np.float32)
+                    ij_meta: dict[str, Any] | None = None
+                    if ij_ok:
+                        ij_meta = {"axes": "ZYX"}
+                        if z_step_um is not None and z_step_um > 0.0:
+                            ij_meta["unit"] = "um"
+                            ij_meta["spacing"] = float(z_step_um)
+                    tifffile.imwrite(str(tmp_path), stitched, imagej=ij_ok, metadata=ij_meta)
+            else:
+                tifffile.imwrite(str(tmp_path), stitched, bigtiff=use_bigtiff)
+        else:
+            if stitched.ndim != 2:
+                raise ValueError(
+                    f"三维拼接结果必须保存为 .tif / .tiff 文件，当前目标后缀为 {out_path.suffix!r}"
+                )
+            ok, buf = cv2.imencode(out_path.suffix or ".png", stitched)
+            if not ok:
+                raise RuntimeError(f"编码输出图像失败：{out_path}")
+            buf.tofile(str(tmp_path))
+        os.replace(str(tmp_path), str(out_path))
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def format_stitch_summary(summary: dict[str, Any]) -> str:
@@ -472,8 +581,10 @@ def format_stitch_summary(summary: dict[str, Any]) -> str:
         if summary.get("engine") == "streaming_3d" and summary.get("focus_z_slab")
         else "内存高速模式"
     )
+    grid_src_tag = "（自动推断）" if summary.get("grid_source") == "inferred" else ""
+    ov_src_tag = "（默认）" if summary.get("overlap_source") == "default_0.15" else ""
     grid_str = (
-        f"{summary['grid_shape'][0]}×{summary['grid_shape'][1]}"
+        f"{summary['grid_shape'][0]}×{summary['grid_shape'][1]}{grid_src_tag}"
         if summary.get("grid_shape")
         else "自定义坐标"
     )
@@ -487,8 +598,8 @@ def format_stitch_summary(summary: dict[str, Any]) -> str:
         f"运行引擎   : {engine_label} | 设备 {summary.get('device', 'cpu')}",
         (
             f"几何与融合 : 网格 {grid_str} | 顺序 {summary.get('resolved_scan_order', '-')} | "
-            f"重叠 {float(summary.get('overlap', 0.0)) * 100.0:.1f}% | 裁边 {summary.get('border_crop_px', 0)} px | "
-            f"融合 {summary.get('blend_mode', '-')}"
+            f"重叠 {float(summary.get('overlap', 0.0)) * 100.0:.1f}%{ov_src_tag} | "
+            f"裁边 {summary.get('border_crop_px', 0)} px | 融合 {summary.get('blend_mode', '-')}"
         ),
         (
             f"配准自检   : [{qa.get('status', 'OK')}] 有效边 {qa.get('valid_edges', 0)}/{qa.get('total_edges', 0)} | "
@@ -540,11 +651,7 @@ def stitch_directory(
     save_preview: bool = True,
     progress_callback: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """统一目录级 2D/3D 多模态拼接入口（自动识别元数据与数据规模，无缝切换内存 / 磁盘流式引擎）。
-
-    无论手头是 2×2 的小张 2D 明场/荧光，还是 48 个视野 × 46 层的 30 GB 3D PGT / 3D 荧光，
-    都可以直接传入目录路径运行，无需自己写读图、切块或 BigTIFF 写盘脚本。
-    """
+    """统一目录级 2D/3D 多模态拼接入口（自动识别元数据与数据规模，无缝切换内存 / 磁盘流式引擎）。"""
     if streaming not in SUPPORTED_STREAMING_MODES:
         raise ValueError(f"不支持的流式开关 streaming={streaming!r}，可选：{SUPPORTED_STREAMING_MODES}")
 
@@ -552,24 +659,50 @@ def stitch_directory(
     in_path = Path(input_dir)
     resolved_dev = resolve_device(device)
 
-    out_path_hint = [output_tif] if output_tif is not None else None
-    tile_dir, tile_files, ctx = discover_tile_files(
-        in_path, pattern=pattern, channel=channel, exclude_paths=out_path_hint
-    )
+    # 先按原始目录内容完整发现输入原片，严禁因 output_tif 恰好指向原片而静默剔除原片
+    tile_dir, tile_files, ctx = discover_tile_files(in_path, pattern=pattern, channel=channel)
     out_path = Path(output_tif) if output_tif is not None else _default_output_path(in_path, tile_dir)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # 合并可选元数据默认值（显式传入参数始终优先于 stitch_context.json）
+    planned_outputs = [out_path]
+    preview_file = out_path.with_name(f"{out_path.stem}_preview.png")
+    report_file = out_path.with_suffix(".stitch_report.json")
+    if save_preview:
+        planned_outputs.append(preview_file)
+    if save_report_json:
+        planned_outputs.append(report_file)
+    _check_output_conflicts_with_inputs(tile_files, planned_outputs)
+
+    # 合并可选元数据默认值（显式参数优先；若元数据声明的网格块数与实际文件数不符则显式报错，绝不静默改几何）
     resolved_grid = grid_shape
-    if resolved_grid is None and positions is None:
-        if ctx.grid_shape is not None and ctx.grid_shape[0] * ctx.grid_shape[1] == len(tile_files):
-            resolved_grid = ctx.grid_shape
-        else:
-            resolved_grid = infer_grid_shape(len(tile_files))
+    if positions is not None:
+        grid_source = "positions"
+    elif resolved_grid is not None:
+        grid_source = "explicit"
+    elif ctx.grid_shape is not None:
+        expected_n = ctx.grid_shape[0] * ctx.grid_shape[1]
+        if expected_n != len(tile_files):
+            raise ValueError(
+                f"元数据 {ctx.context_path.name if ctx.context_path else 'stitch_context.json'} "
+                f"声明扫描网格为 {ctx.grid_shape[0]}×{ctx.grid_shape[1]}（应有 {expected_n} 个视野），"
+                f"但目录 {tile_dir} 中实际找到 {len(tile_files)} 个文件；"
+                "请检查是否存在缺片，或显式通过 --rows / --cols 指定目标网格。"
+            )
+        resolved_grid = ctx.grid_shape
+        grid_source = "context"
+    else:
+        resolved_grid = infer_grid_shape(len(tile_files))
+        grid_source = "inferred"
 
     resolved_crop = int(border_crop_px) if border_crop_px is not None else int(ctx.border_crop_px or 0)
-    default_overlap = ctx.overlap if ctx.overlap is not None else 0.15
-    resolved_overlap = float(overlap) if overlap is not None else float(default_overlap)
+    if overlap is not None:
+        resolved_overlap = float(overlap)
+        overlap_source = "explicit"
+    elif ctx.overlap is not None:
+        resolved_overlap = float(ctx.overlap)
+        overlap_source = "context"
+    else:
+        resolved_overlap = 0.15
+        overlap_source = "default_0.15"
     resolved_z_step = float(z_step_um) if z_step_um is not None else ctx.z_step_um
 
     # 检查输入文件类型与估算体积，自动决定内存高速路径还是低内存 3D 磁盘流式路径
@@ -578,12 +711,17 @@ def stitch_directory(
     stack_info = inspect_tiff_stack(tile_files) if all_tiff else None
     ram_budget_bytes = int(max(float(ram_budget_gb), 0.1) * (1024**3))
 
+    if stack_info is not None and stack_info.is_3d and out_path.suffix.lower() not in TIFF_SUFFIXES:
+        raise ValueError(f"三维拼接结果必须保存为 .tif / .tiff 文件，当前目标后缀为 {out_path.suffix!r}")
+
     if streaming == "always":
         if not all_tiff or stack_info is None or not stack_info.is_3d:
             raise ValueError("streaming='always' 仅适用于三维 (Z, Y, X) TIFF 图块目录")
         use_streaming = True
     elif streaming == "auto" and stack_info is not None and stack_info.is_3d:
         use_streaming = stack_info.estimated_float32_bytes > ram_budget_bytes
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
 
     if use_streaming:
         assert stack_info is not None
@@ -633,9 +771,9 @@ def stitch_directory(
         tiles = [_read_tile_array(p) for p in tile_files]
         t_load = time.perf_counter() - t0
         raw_hw = (int(tiles[0].shape[-2]), int(tiles[0].shape[-1]))
+        orig_tile_dtype = np.asarray(tiles[0]).dtype
         resolved_max_shift = _resolve_in_ram_max_shift(max_shift_px, raw_hw, resolved_crop, resolved_overlap)
 
-        orig_tile_dtype = np.asarray(tiles[0]).dtype
         t1 = time.perf_counter()
         res = stitch_tiles(
             tiles,
@@ -659,55 +797,23 @@ def stitch_directory(
         t_stitch = time.perf_counter() - t1
 
         stitched = res["outputs"]["image"]
+        resolved_mod = str(res["diagnostics"].get("modality", ""))
+        p50_val = float(np.median(stitched))
         apply_ri_u16 = bool(
-            ri_to_uint16
-            and res["diagnostics"].get("modality") == MODALITY_QUANTITATIVE_PHASE
-            and orig_tile_dtype.kind == "f"
+            ri_to_uint16 and is_valid_refractive_index_scale(resolved_mod, orig_tile_dtype, p50_val)
         )
         if apply_ri_u16:
             stitched = np.clip(np.rint((stitched.astype(np.float32) - 1.0) * 65535.0), 0.0, 65535.0).astype(np.uint16)
             res["outputs"]["image"] = stitched
-        elif ri_to_uint16 and orig_tile_dtype.kind == "f" and output_dtype is not None:
-            # 非定量折射率浮点数据若指定了 output_dtype，仍按目标位深回写
-            stitched = stitched.astype(np.dtype(output_dtype))
+        elif ri_to_uint16 and orig_tile_dtype.kind == "f":
+            # 未触发 RI 编码时（如显式荧光或非 [1, 2] 浮点），使用统一饱和转换而非裸 astype 回绕
+            stitched = cast_to_target_dtype(stitched.astype(np.float32), orig_tile_dtype, output_dtype)
             res["outputs"]["image"] = stitched
 
-        use_bigtiff = int(stitched.nbytes) >= BIGTIFF_THRESHOLD_BYTES
-        if out_path.suffix.lower() in TIFF_SUFFIXES:
-            if stitched.ndim == 3:
-                if use_bigtiff:
-                    desc = _format_imagej_description(stitched.shape[0], z_step_um=resolved_z_step)
-                    with tifffile.TiffWriter(str(out_path), bigtiff=True) as tw:
-                        for z in range(stitched.shape[0]):
-                            tw.write(
-                                stitched[z],
-                                photometric="minisblack",
-                                description=desc if z == 0 else None,
-                                metadata=None,
-                            )
-                else:
-                    ij_meta: dict[str, Any] = {"axes": "ZYX"}
-                    if resolved_z_step is not None and resolved_z_step > 0.0:
-                        ij_meta["unit"] = "um"
-                        ij_meta["spacing"] = float(resolved_z_step)
-                    tifffile.imwrite(
-                        str(out_path),
-                        stitched,
-                        imagej=(stitched.dtype in (np.uint8, np.uint16, np.float32)),
-                        metadata=ij_meta if stitched.dtype in (np.uint8, np.uint16, np.float32) else None,
-                    )
-            else:
-                tifffile.imwrite(str(out_path), stitched, bigtiff=use_bigtiff)
-        else:
-            if stitched.ndim != 2:
-                raise ValueError(f"三维拼接结果必须保存为 .tif / .tiff 文件，当前目标后缀为 {out_path.suffix!r}")
-            ok, buf = cv2.imencode(out_path.suffix or ".png", stitched)
-            if not ok:
-                raise RuntimeError(f"编码输出图像失败：{out_path}")
-            buf.tofile(str(out_path))
+        _atomic_write_in_ram_output(out_path, stitched, z_step_um=resolved_z_step)
 
         input_tile_shape = [int(d) for d in tiles[0].shape]
-        input_dtype_str = str(tiles[0].dtype)
+        input_dtype_str = str(orig_tile_dtype)
         out_shape = [int(d) for d in stitched.shape]
         out_dtype_str = str(stitched.dtype)
         preview_source = stitched[stitched.shape[0] // 2] if stitched.ndim == 3 else stitched
@@ -715,7 +821,6 @@ def stitch_directory(
 
     preview_path_str: str | None = None
     if save_preview and preview_source is not None:
-        preview_file = out_path.with_name(f"{out_path.stem}_preview.png")
         save_quick_preview_png(preview_source, preview_file, max_side=2048)
         preview_path_str = str(preview_file)
 
@@ -737,8 +842,10 @@ def stitch_directory(
         "modality": diag.get("modality"),
         "modality_label": diag.get("modality_label"),
         "grid_shape": list(resolved_grid) if resolved_grid is not None else None,
+        "grid_source": grid_source,
         "resolved_scan_order": (diag.get("topology_check") or {}).get("resolved_scan_order"),
         "overlap": round(resolved_overlap, 6),
+        "overlap_source": overlap_source,
         "border_crop_px": resolved_crop,
         "blend_mode": diag.get("blend_mode"),
         "focus_z_slab": diag.get("focus_z_slab"),
@@ -757,10 +864,15 @@ def stitch_directory(
     }
 
     if save_report_json:
-        report_path = out_path.with_suffix(".stitch_report.json")
-        summary["report_json"] = str(report_path)
-        report_path_str = str(report_path)
-        report_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        summary["report_json"] = str(report_file)
+        report_path_str = str(report_file)
+        tmp_rep = _make_sibling_temp_path(report_file)
+        try:
+            tmp_rep.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(str(tmp_rep), str(report_file))
+        except Exception:
+            tmp_rep.unlink(missing_ok=True)
+            raise
 
     summary["report_json"] = report_path_str
     summary_text = format_stitch_summary(summary)

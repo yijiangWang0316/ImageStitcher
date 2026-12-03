@@ -33,6 +33,7 @@ from .registration_3d import (
     PairRegistration,
     register_overlapping_tiles,
     register_pair_3d_rbncc,
+    resolve_auto_scan_order,
     score_scan_topology,
 )
 from .seam_blending import SUPPORTED_BLEND_MODES, assemble_tiles_stitch, build_raised_cosine_weights
@@ -81,6 +82,7 @@ __all__ = [
     "optimize_pose_graph",
     "register_overlapping_tiles",
     "register_pair_3d_rbncc",
+    "resolve_auto_scan_order",
     "resolve_blend_mode",
     "run_streaming_3d_stitching",
     "run_tile_stitching",

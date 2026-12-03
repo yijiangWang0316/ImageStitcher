@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import sys
 import time
@@ -71,8 +72,8 @@ def _print_environment_check() -> int:
 
 
 def _sanitize_channel_filename(name: str) -> str:
-    """将通道目录名规整为安全的输出文件名片段。"""
-    return re.sub(r'[<>:"/\\|?*]+', "_", name).strip(" ._") or "channel"
+    """将通道目录名规整为安全的输出文件名片段（保留前导下划线以区分 `_GFP` 与 `GFP`）。"""
+    return re.sub(r'[<>:"/\\|?*]+', "_", name).strip(" .") or "channel"
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -267,17 +268,31 @@ def main(argv: list[str] | None = None) -> int:
     # 多通道批处理：--channel all 自动遍历根目录下全部可拼接通道子目录
     if args.channel and args.channel.lower() == "all":
         in_dir = Path(args.input_path)
-        channel_dirs = list_channel_directories(in_dir, pattern=args.pattern)
-        if not channel_dirs:
-            raise FileNotFoundError(f"在 {in_dir} 下未发现包含图块的通道子目录")
         out_root = Path(raw_output) if raw_output else (in_dir / "ImageStitcher_output")
         if out_root.suffix.lower() in {".tif", ".tiff", ".png", ".jpg", ".jpeg"}:
             raise ValueError("--channel all 模式会输出多个通道文件，请将输出路径设为目录而非单个文件名")
-        out_root.mkdir(parents=True, exist_ok=True)
-        ch_names = [d.name for d in channel_dirs]
-        print(f"[ImageStitcher] 检测到 {len(channel_dirs)} 个通道：{ch_names}，开始逐一拼接...", flush=True)
+        channel_dirs = list_channel_directories(in_dir, pattern=args.pattern, exclude_dirs=[out_root])
+        if not channel_dirs:
+            raise FileNotFoundError(f"在 {in_dir} 下未发现包含图块的通道子目录")
+
+        # 批处理启动前统一规划并校验所有输出路径，杜绝同名/大小写冲突互相覆盖
+        planned_jobs: list[tuple[Path, Path]] = []
+        seen_targets: dict[str, str] = {}
         for ch_dir in channel_dirs:
             ch_out = out_root / f"{_sanitize_channel_filename(ch_dir.name)}_stitched.tif"
+            norm_key = os.path.normcase(str(ch_out.resolve()))
+            if norm_key in seen_targets:
+                raise ValueError(
+                    f"通道 {seen_targets[norm_key]!r} 与 {ch_dir.name!r} 映射到同一输出文件 {ch_out.name}，"
+                    "请先调整通道目录名或分别单独指定输出文件。"
+                )
+            seen_targets[norm_key] = ch_dir.name
+            planned_jobs.append((ch_dir, ch_out))
+
+        out_root.mkdir(parents=True, exist_ok=True)
+        ch_names = [d.name for d, _ in planned_jobs]
+        print(f"[ImageStitcher] 检测到 {len(planned_jobs)} 个通道：{ch_names}，开始逐一拼接...", flush=True)
+        for ch_dir, ch_out in planned_jobs:
             res = stitch_directory(in_dir, ch_out, channel=ch_dir.name, **common_kwargs)
             print(res["summary_text"], flush=True)
         return 0

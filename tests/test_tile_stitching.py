@@ -499,3 +499,159 @@ def test_modality_policy_table_and_input_immutability() -> None:
     for orig, snap in zip(tiles, snapshots, strict=True):
         assert np.array_equal(orig, snap)
 
+
+def test_large_grid_bowl_preserves_periodic_sample_and_recovers_real_bowl() -> None:
+    """验证大网格（>=12 视野）重叠验证碗面：无光学碗面的周期样本绝不被扣伤，真实高阶碗面仍能准确去除。"""
+    from image_stitcher.tile_stitching import (
+        apply_vignetting_correction,
+        estimate_additive_bowl_from_overlaps,
+    )
+
+    ht, wt = 96, 96
+    nom = build_nominal_grid_positions((3, 4), (ht, wt), overlap=0.25, scan_order="raster")
+    step_y = ht * 0.75
+    step_x = wt * 0.75
+    ty, tx = np.mgrid[0:ht, 0:wt].astype(np.float32)
+
+    # 1. 构造与视野步距同周期的样本信号（无任何光学碗面）：在每块图里呈相同分布，但在重叠区完全一致
+    periodic_tiles = []
+    for py, px in nom:
+        gy = ty + float(py)
+        gx = tx + float(px)
+        sig = 1.333 + 0.0012 * np.cos(2.0 * np.pi * gy / step_y) * np.cos(2.0 * np.pi * gx / step_x)
+        periodic_tiles.append(sig.astype(np.float32))
+    raw_ptp = float(np.ptp(periodic_tiles[0]))
+    prof_no_bowl = estimate_additive_bowl_from_overlaps(periodic_tiles, nom)
+    corr_tiles = [apply_vignetting_correction(t, prof_no_bowl) for t in periodic_tiles]
+    corr_ptp = float(np.ptp(corr_tiles[0]))
+    assert corr_ptp > 0.90 * raw_ptp, f"无光学碗面的周期样本被误扣除：{corr_ptp:.3e} vs {raw_ptp:.3e}"
+
+    # 2. 构造带真实平底+高阶 r^4 光学碗面的 12 块大网格样本：应显著恢复碗面并压低重叠差
+    rng = np.random.default_rng(77)
+    canvas = (1.333 + rng.normal(0.0, 0.0004, size=(340, 420))).astype(np.float32)
+    u = (ty - (ht - 1) * 0.5) / (ht * 0.5)
+    v = (tx - (wt - 1) * 0.5) / (wt * 0.5)
+    r2 = u * u + v * v
+    true_bowl = (0.0035 * (r2 * r2)).astype(np.float32)
+    true_bowl -= float(np.mean(true_bowl))
+    bowl_tiles = [
+        (map_coordinates(canvas, [ty + py, tx + px], order=1, mode="nearest") + true_bowl).astype(np.float32)
+        for py, px in nom
+    ]
+    prof_bowl = estimate_additive_bowl_from_overlaps(bowl_tiles, nom)
+    bowl_err = float(np.sqrt(np.mean((prof_bowl.additive_background - true_bowl) ** 2)))
+    assert bowl_err < 0.35 * float(np.std(true_bowl)), f"大网格真实高阶碗面恢复误差过大: {bowl_err:.3e}"
+
+
+def test_linear_tilt_rejects_monotonic_exposure_drift_and_recovers_real_tilt() -> None:
+    """验证重叠与块内双不变量线性斜坡估计：拒绝曝光漂移假斜坡，同时恢复真实灯源倾斜。"""
+    from image_stitcher.tile_stitching import estimate_vignetting_from_overlaps
+
+    rng = np.random.default_rng(123)
+    ht, wt = 96, 96
+    nom = build_nominal_grid_positions((3, 4), (ht, wt), overlap=0.25, scan_order="raster") + 4.0
+    canvas = _make_biological_canvas(300, 380, seed=321) + 120.0
+    ty, tx = np.mgrid[0:ht, 0:wt].astype(np.float32)
+
+    # 场景 A：完全平坦的光场 + 按列系统递增的曝光漂移（绝不能伪造出左右倾斜暗角）
+    drift_tiles = []
+    for k, (py, px) in enumerate(nom):
+        col = k % 4
+        exp_factor = float(np.exp(0.14 * (col - 1.5)))
+        patch = map_coordinates(canvas, [ty + py, tx + px], order=1, mode="nearest") * exp_factor
+        drift_tiles.append(patch.astype(np.float32))
+    prof_drift = estimate_vignetting_from_overlaps(
+        drift_tiles, nom, dark_offset=0.0, mode="polynomial", include_linear_tilt=True
+    )
+    assert prof_drift.peak_to_corner < 1.06, f"平坦光场+曝光漂移误生虚假暗角: p2c={prof_drift.peak_to_corner:.3f}"
+    assert abs(prof_drift.diagnostics["linear_tilt_uv"][1]) < 0.025
+
+    # 场景 B：真实水平灯源倾斜 exp(0.15 * v) + 宏观纵向样本亮度梯度（应只恢复真实水平倾斜，拒绝纵向样本梯度）
+    yy_full, _ = np.mgrid[0:300, 0:380].astype(np.float32)
+    grad_canvas = canvas * np.exp(-0.35 * (yy_full / 300.0 - 0.5))
+    rad = float(np.hypot(0.5 * (ht - 1), 0.5 * (wt - 1)))
+    fv = (tx - 0.5 * (wt - 1)) / rad
+    true_tilt = np.exp(0.16 * fv).astype(np.float32)
+    tilt_tiles = [
+        (
+            map_coordinates(grad_canvas, [ty + py, tx + px], order=1, mode="nearest")
+            * true_tilt
+            * float(np.exp(rng.uniform(-0.03, 0.03)))
+        ).astype(np.float32)
+        for py, px in nom
+    ]
+    prof_tilt = estimate_vignetting_from_overlaps(
+        tilt_tiles, nom, dark_offset=0.0, mode="polynomial", include_linear_tilt=True
+    )
+    cu_est, cv_est = prof_tilt.diagnostics["linear_tilt_uv"]
+    assert cv_est > 0.09, f"未能恢复真实水平灯源斜坡: cv_est={cv_est:.4f}"
+    assert abs(cu_est) < 0.035, f"受宏观纵向样本梯度污染: cu_est={cu_est:.4f}"
+
+
+def test_poisson_eigenvalue_precision_on_16384px_and_float32_brightfield() -> None:
+    """验证超宽 16384 px 泊松特征值无 float32 相消畸变，以及归一化 float32 明场正确判别。"""
+    from image_stitcher.tile_stitching import detect_imaging_modality
+    from image_stitcher.tile_stitching.seam_blending import _build_poisson_dct_plan, _solve_screened_poisson_2d
+
+    h, w = 8, 16384
+    screen_len = 0.55 * w
+    plan = _build_poisson_dct_plan(h, w, screen_len, torch.device("cpu"))
+    expected_eig1 = 4.0 * float(np.sin(0.5 * np.pi / w) ** 2)
+    actual_eig1 = float(plan.denom[0, 1].item()) - plan.lam
+    assert abs(actual_eig1 - expected_eig1) / expected_eig1 < 1e-4
+
+    # 对最低频余弦波做闭式泊松求解：幅值应严格守恒（误差 < 0.1%，原公式会偏高 +7.56%）
+    x = np.arange(w, dtype=np.float64)
+    u_true = np.broadcast_to(np.cos(np.pi * (x + 0.5) / w)[None, :], (h, w)).astype(np.float32)
+    u_t = torch.from_numpy(u_true).unsqueeze(0)
+    gy = u_t[:, 1:, :] - u_t[:, :-1, :]
+    gx = u_t[:, :, 1:] - u_t[:, :, :-1]
+    u_solved = _solve_screened_poisson_2d(gy, gx, torch.zeros_like(u_t), screen_len_px=screen_len, plan=plan)[0]
+    amp_ratio = float(u_solved[0, 0].item() / (expected_eig1 / (expected_eig1 + plan.lam)))
+    assert abs(amp_ratio - 1.0) < 1e-3, f"超宽泊松最低频幅值畸变: ratio={amp_ratio:.5f}"
+
+    # 归一化 [0, 1] float32 明场（高亮底 + 暗吸收样本）必须识别为 brightfield 而非 quantitative_phase
+    rng = np.random.default_rng(19)
+    yy, xx = np.mgrid[0:96, 0:96].astype(np.float32)
+    bf_f32 = np.full((96, 96), 0.86, dtype=np.float32)
+    for _ in range(25):
+        cy, cx = rng.uniform(8, 88), rng.uniform(8, 88)
+        bf_f32 -= rng.uniform(0.18, 0.45) * np.exp(-0.5 * (((yy - cy) / 3.0) ** 2 + ((xx - cx) / 3.0) ** 2))
+    bf_f32 = np.clip(bf_f32, 0.05, 0.98)
+    mod_f32, _ = detect_imaging_modality([bf_f32, bf_f32])
+    mod_u16, _ = detect_imaging_modality([np.rint(bf_f32 * 65535.0).astype(np.uint16)] * 2)
+    assert mod_f32 == MODALITY_BRIGHTFIELD
+    assert mod_u16 == MODALITY_BRIGHTFIELD
+
+
+def test_scan_order_auto_rechecks_full_res_when_downsampled_scores_tie() -> None:
+    """验证细纹理在降采样打平时，resolve_auto_scan_order 自动触发全分辨率复核选出正确蛇形顺序。"""
+    from image_stitcher.tile_stitching import resolve_auto_scan_order
+
+    ht, wt = 512, 512
+    # 构造每个 4x4 像元严格零均值的随机高频微纹理：4 倍 AREA 降采样到 128x128 后全部抵消为常数（粗评打平为 0），
+    # 但在 512x512 原分辨率上具备极强唯一互相关，验证自动全分辨率复核能准确识别 snake。
+    rng = np.random.default_rng(88)
+    step = int(ht * 0.75)
+    ch, cw = ht + step, wt + step
+    blocks = rng.normal(0.0, 22.0, size=(ch // 4, cw // 4, 4, 4)).astype(np.float32)
+    blocks -= blocks.mean(axis=(2, 3), keepdims=True)
+    fine = blocks.transpose(0, 2, 1, 3).reshape(ch, cw)
+    canvas = np.clip(120.0 + fine, 10.0, 240.0).astype(np.float32)
+
+    snake_pos = build_nominal_grid_positions((2, 2), (ht, wt), overlap=0.25, scan_order="snake")
+    tiles = [canvas[int(py) : int(py) + ht, int(px) : int(px) + wt].copy() for py, px in snake_pos]
+
+    order, _, info = resolve_auto_scan_order(
+        tiles,
+        (2, 2),
+        (ht, wt),
+        overlap=0.25,
+        step_hw=None,
+        modality=MODALITY_FLUORESCENCE,
+        max_shift_px=16.0,
+        device="cpu",
+        max_eval_dim=128,
+    )
+    assert info["full_res_rechecked"] is True
+    assert order == "snake", f"全分辨率复核未能选出正确蛇形拓扑: {info}"

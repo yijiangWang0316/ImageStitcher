@@ -357,3 +357,229 @@ def test_multichannel_cli_all_and_ri_uint16_guard(tmp_path: Path) -> None:
     assert 20000.0 < float(np.median(pgt_vol)) < 24000.0
     assert float(np.median(fl_vol)) < 50.0
     assert 200.0 < float(np.max(fl_vol)) < 10000.0
+
+
+def test_p0_output_cannot_overwrite_raw_input_tile(tmp_path: Path) -> None:
+    """[P0 回归] 输出路径指向任意原始视野图块时必须立即拒绝，绝不剔除并覆盖原片。"""
+    in_dir = tmp_path / "raw_tiles"
+    in_dir.mkdir()
+    rng = np.random.default_rng(7)
+    for k in range(3):
+        arr = rng.integers(50, 200, size=(64, 64), dtype=np.uint8)
+        tifffile.imwrite(str(in_dir / f"tile_{k}.tif"), arr)
+
+    target = in_dir / "tile_0.tif"
+    before_bytes = target.read_bytes()
+    with pytest.raises(ValueError, match="覆盖原片"):
+        stitch_directory(in_dir, target, device="cpu")
+    assert target.read_bytes() == before_bytes
+
+
+def test_planar_rgb_syx_tiff_and_multichannel_cyx_rejection(tmp_path: Path) -> None:
+    """验证平面分储 RGB TIFF (`SYX`) 被识别为 2D 彩色并转灰度拼接，非 RGB 多通道 `CYX` 被明确拦截。"""
+    rgb_dir = tmp_path / "planar_rgb"
+    rgb_dir.mkdir()
+    _, _ = _make_2d_brightfield_tiles(tmp_path / "src_bf", as_png_rgb=False)
+    for k in range(4):
+        gray = tifffile.imread(str(tmp_path / "src_bf" / f"bf_fov_{k}.tif"))
+        planar_rgb = np.stack([gray, gray, gray], axis=0)  # (3, H, W)
+        tifffile.imwrite(
+            str(rgb_dir / f"rgb_{k}.tif"),
+            planar_rgb,
+            photometric="rgb",
+            planarconfig="separate",
+        )
+
+    out_tif = tmp_path / "planar_rgb_out.tif"
+    res = stitch_directory(rgb_dir, out_tif, overlap=0.25, device="cpu", save_preview=False)
+    out_img = tifffile.imread(str(out_tif))
+    assert out_img.ndim == 2, f"平面分储 RGB 被误当作 3D Z 栈写出: shape={out_img.shape}"
+    assert res["summary"]["modality"] == MODALITY_BRIGHTFIELD
+
+    cyx_dir = tmp_path / "multi_channel_cyx"
+    cyx_dir.mkdir()
+    for k in range(2):
+        tifffile.imwrite(
+            str(cyx_dir / f"ch_{k}.tif"),
+            np.zeros((2, 64, 64), dtype=np.uint16),
+            metadata={"axes": "CYX"},
+        )
+    with pytest.raises(ValueError, match="多通道 TIFF"):
+        stitch_directory(cyx_dir, tmp_path / "cyx_out.tif", device="cpu")
+
+
+def test_metadata_zero_overlap_and_grid_mismatch_guard(tmp_path: Path) -> None:
+    """验证 `useRepeatRate=1.0` 正确解析为零重叠，且元数据网格块数不匹配时拒绝静默改几何。"""
+    zero_dir = tmp_path / "zero_ov"
+    zero_dir.mkdir()
+    (zero_dir / "stitch_context.json").write_text(
+        json.dumps({"stitchParams": {"posRows": 2, "posCols": 2, "useRepeatRate": 1.0, "tileCrop": 0}}),
+        encoding="utf-8",
+    )
+    for k in range(4):
+        tifffile.imwrite(str(zero_dir / f"t_{k}.tif"), np.full((32, 32), 100 + 10 * k, dtype=np.uint8))
+
+    ctx = load_stitch_context(zero_dir)
+    assert ctx.overlap == pytest.approx(0.0)
+    res_zero = stitch_directory(
+        zero_dir,
+        tmp_path / "zero_out.tif",
+        register=False,
+        photometry_mode="none",
+        crop_to_valid=False,
+        device="cpu",
+        save_preview=False,
+    )
+    assert res_zero["summary"]["overlap"] == pytest.approx(0.0)
+    assert res_zero["summary"]["output_shape"] == [64, 64]
+
+    # 元数据声明 3×2（6 块）但目录只有 4 块：必须显式报错而非静默改拼 2×2
+    mismatch_dir = tmp_path / "mismatch"
+    mismatch_dir.mkdir()
+    (mismatch_dir / "stitch_context.json").write_text(
+        json.dumps({"stitchParams": {"posRows": 3, "posCols": 2, "useRepeatRate": 0.8}}),
+        encoding="utf-8",
+    )
+    for k in range(4):
+        tifffile.imwrite(str(mismatch_dir / f"t_{k}.tif"), np.full((32, 32), 100, dtype=np.uint8))
+    with pytest.raises(ValueError, match="应有 6 个视野"):
+        stitch_directory(mismatch_dir, tmp_path / "mismatch_out.tif", device="cpu")
+
+
+def test_ri_uint16_guard_and_dtype_saturation_no_wraparound(tmp_path: Path) -> None:
+    """验证显式荧光 float32 同时传 `--ri-uint16 --output-dtype uint8` 时饱和截断至 255 而非回绕为 44。"""
+    fl_dir = tmp_path / "fl_f32"
+    fl_dir.mkdir()
+    for k in range(4):
+        tifffile.imwrite(str(fl_dir / f"fl_{k}.tif"), np.full((48, 48), 300.0, dtype=np.float32))
+
+    out_tif = tmp_path / "fl_u8.tif"
+    stitch_directory(
+        fl_dir,
+        out_tif,
+        modality=MODALITY_FLUORESCENCE,
+        vignetting_mode="none",
+        photometry_mode="none",
+        register=False,
+        ri_to_uint16=True,
+        output_dtype="uint8",
+        device="cpu",
+        save_preview=False,
+    )
+    arr = tifffile.imread(str(out_tif))
+    assert arr.dtype == np.uint8
+    assert int(np.min(arr)) == 255 and int(np.max(arr)) == 255
+
+
+def test_streaming_single_ifd_z_boundary_weight_atomic_write_and_sparse_64z(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """综合回归：单 IFD 无视图钉死、越界 Z 权重 1e-3 与内存路径一致、失败原子写盘、64 层孤立焦层与质检告警。"""
+    from image_stitcher.dataset_io import _build_quality_assessment
+    from image_stitcher.tile_stitching import LazyZTileReader, run_streaming_3d_stitching
+
+    # 1. 单 IFD 3D TIFF：验证缓存切片是独立副本（不钉住整卷数组）且不拒绝单 IFD 布局
+    s_dir = tmp_path / "single_ifd"
+    s_dir.mkdir()
+    vol_a = np.full((6, 64, 64), 100.0, dtype=np.float32)
+    vol_b = np.full((6, 64, 64), 900.0, dtype=np.float32)
+    p_a = s_dir / "tile_0.tif"
+    p_b = s_dir / "tile_1.tif"
+    tifffile.imwrite(str(p_a), vol_a, imagej=True, metadata={"axes": "ZYX"})
+    tifffile.imwrite(str(p_b), vol_b, imagej=True, metadata={"axes": "ZYX"})
+    with LazyZTileReader([p_a, p_b], z_dim=6, cache_slices=2) as reader:
+        sl = reader.get_slice(0, 0)
+        assert sl.base is None
+
+    # 2. 越界 Z 权重一致性：pos_z = [-1.0, +1.0] 时，tile 1 在 z_out=0 处 z_src=-1.0 越界，
+    # 流式路径必须与内存路径一致赋予 1e-3 兜底权重，重叠区首层接近 100.8 而非 500.0
+    pos_3d = np.array([[-1.0, 0.0, 0.0], [1.0, 0.0, 48.0]], dtype=np.float64)
+    out_zb = tmp_path / "z_bounds_stream.tif"
+    run_streaming_3d_stitching(
+        [p_a, p_b],
+        out_zb,
+        positions=pos_3d,
+        register=False,
+        align_z=True,
+        vignetting_mode="none",
+        photometry_mode="none",
+        equalize_exposure=False,
+        blend_mode="feather",
+        crop_to_valid=False,
+        device="cpu",
+    )
+    st_vol = tifffile.imread(str(out_zb))
+    ov_val_z0 = float(np.mean(st_vol[0, 16:48, 52:60]))
+    assert ov_val_z0 < 120.0, f"流式路径越界 Z 层未降低权重，重叠区被端层拉偏至 {ov_val_z0:.1f}"
+
+    # 3. 流式路径禁止写入 .png 目标后缀
+    with pytest.raises(ValueError, match=r"\.tif"):
+        run_streaming_3d_stitching([p_a, p_b], tmp_path / "bad_ext.png", positions=pos_3d, register=False, device="cpu")
+
+    # 4. 原子写盘保护：第 3 页写盘失败时，既有输出文件保持原样且不残留临时文件
+    existing_out = tmp_path / "keep_existing.tif"
+    sentinel = b"EXISTING_VALID_TIFF_SENTINEL"
+    existing_out.write_bytes(sentinel)
+    real_write = tifffile.TiffWriter.write
+    call_count = {"n": 0}
+
+    def _flaky_write(self: tifffile.TiffWriter, *args: object, **kwargs: object) -> object:
+        call_count["n"] += 1
+        if call_count["n"] == 3:
+            raise OSError("模拟磁盘空间不足")
+        return real_write(self, *args, **kwargs)
+
+    monkeypatch.setattr(tifffile.TiffWriter, "write", _flaky_write)
+    with pytest.raises(OSError, match="模拟磁盘空间不足"):
+        run_streaming_3d_stitching(
+            [p_a, p_b],
+            existing_out,
+            positions=pos_3d,
+            register=False,
+            vignetting_mode="none",
+            photometry_mode="none",
+            equalize_exposure=False,
+            blend_mode="feather",
+            device="cpu",
+        )
+    assert existing_out.read_bytes() == sentinel
+    assert list(tmp_path.glob("*.tmp.tif")) == []
+
+    # 5. 64 层稀疏共聚焦仅 Z=2 有结构：自适应焦带加密补扫必须命中 Z=2
+    sparse64_dir = tmp_path / "sparse64"
+    sparse64_dir.mkdir()
+    yy, xx = np.mgrid[0:64, 0:64].astype(np.float32)
+    s64 = np.zeros((64, 64, 64), dtype=np.uint16)
+    s64[2] = np.clip(np.rint(1200.0 * np.exp(-0.5 * (((yy - 32.0) / 3.0) ** 2 + ((xx - 32.0) / 3.0) ** 2))), 0, 65535)
+    p_s64 = sparse64_dir / "t0.tif"
+    tifffile.imwrite(str(p_s64), s64)
+    z0, z1 = select_focus_z_slab([p_s64], z_dim=64, max_reg_slices=11)
+    assert z0 <= 2 < z1, f"64 层孤立焦层 Z=2 漏检: [{z0}, {z1})"
+
+    # 6. 碎片化位姿图 [2, 1, 1]（仅 1/6 边）必须判定为 WARN 而非 OK
+    qa_bad = _build_quality_assessment(
+        4,
+        {"registered_pairs": 1, "mean_rbncc": 0.45, "loop_residual_rms_xy": 0.0},
+        {"num_candidate_links": 6, "connected_components": [2, 1, 1]},
+        register=True,
+    )
+    assert qa_bad["status"] == "WARN"
+
+
+def test_multichannel_cli_preserves_leading_underscore_and_excludes_custom_output_dir(tmp_path: Path) -> None:
+    """验证 `--channel all` 区分 `_GFP` 与 `GFP` 且自定义中文输出子目录在重跑时不会被吞入为输入通道。"""
+    _make_2d_brightfield_tiles(tmp_path / "_GFP", seed=11)
+    _make_2d_brightfield_tiles(tmp_path / "GFP", seed=22)
+
+    custom_out = tmp_path / "拼接成果"
+    rc1 = cli_main(
+        [str(tmp_path), "-o", str(custom_out), "--channel", "all", "--overlap", "0.25", "--device", "cpu", "--quiet"]
+    )
+    assert rc1 == 0
+    assert (custom_out / "_GFP_stitched.tif").is_file()
+    assert (custom_out / "GFP_stitched.tif").is_file()
+
+    # 第二次不传 -o 重跑或直接发现通道：自定义中文输出目录 `拼接成果` 不得被当成新通道吞入
+    found = [d.name for d in list_channel_directories(tmp_path)]
+    assert "拼接成果" not in found
+    assert set(found) == {"_GFP", "GFP"}

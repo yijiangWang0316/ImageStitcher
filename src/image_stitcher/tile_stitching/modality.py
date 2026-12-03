@@ -174,15 +174,18 @@ def detect_imaging_modality(tiles: list[np.ndarray] | np.ndarray) -> tuple[str, 
         "rel_std": rel_std,
     }
 
-    # 规则 1：有符号负相位，或浮点数据围绕非零介质基线（如水 1.333）窄幅双极性起伏
+    # 规则 1a：存在明显负值（有符号相位/光程差），直接判为无标记定量相位
     if v_min < -1e-4:
         return MODALITY_QUANTITATIVE_PHASE, stats
-    if first_dtype.kind == "f" and abs(p50) > 0.1 and rel_std < 0.08:
-        return MODALITY_QUANTITATIVE_PHASE, stats
 
-    # 规则 2：透射明场（高亮背景 + 暗吸收样本导致强负偏态）
+    # 规则 2：透射明场（高亮背景 + 暗吸收样本导致强负偏态；必须在无符号浮点规则前判定，
+    # 避免归一化到 [0, 1] 的 float32 明场被误判为围绕非零基线起伏的定量相位）
     if v_max > 0.0 and p50 > 0.35 * v_max and lower_tail > 1.6 * max(upper_tail, 1e-6):
         return MODALITY_BRIGHTFIELD, stats
+
+    # 规则 1b：非负浮点数据围绕非零介质基线（如水折射率 1.333）窄幅起伏
+    if first_dtype.kind == "f" and abs(p50) > 0.1 and rel_std < 0.08:
+        return MODALITY_QUANTITATIVE_PHASE, stats
 
     # 规则 3：整数偏移编码的定量相位/折射率（高直流基座 + 极窄对称方差）
     if p50 > 1000.0 and rel_std < 0.04 and upper_tail < 1.8 * max(lower_tail, 1e-6):

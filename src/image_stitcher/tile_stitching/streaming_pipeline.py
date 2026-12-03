@@ -6,18 +6,20 @@
 甚至更大时，一次性把所有视野载入内存会直接触发 OOM 或磁盘疯狂换页。
 
 本模块严格复用 `tile_stitching` 的同一套核心物理算法（阶段 0 ~ 阶段 5 零重复实现），仅改变数据流调度：
-1. **自适应在焦块选层**：快速抽样扫描全栈清晰度，自动定位包含最丰富样本结构的连续 Z 块（默认 11 层），
-   无需任何写死的层号；
-2. **在焦块高精度标定**：仅把该 11 层在焦块载入内存，完整运行阶段 0（模态识别与扫描拓扑判别）、
-   阶段 1（初平场/初碗面）、阶段 2/3（3D RBNCC 配准与 Huber 弹簧网络位姿平差）和阶段 3.5（Z 对齐重叠区精修）；
-3. **单遍磁盘 Z 流式融合写盘**：释放配准块后，使用 2 层滑动缓存惰性逐层读取原始 TIFF、按三维 Z 坐标线性重采样、
-   执行阶段 4 光度/基线均衡与阶段 5 GPU/CPU 接缝融合，逐层直接写入 ImageJ 兼容 TIFF / BigTIFF，
-   将主内存长期压在数 GB 内。
+1. **自适应在焦块选层**：先快速抽样扫描全栈清晰度，若粗抽样无显著峰则自动加密补扫，
+   确保哪怕 64 层共聚焦只有单层在焦也不会漏检；
+2. **单副本在焦块高精度标定**：仅把该在焦块载入内存（并就地替换平场副本省去双倍内存），
+   运行阶段 0（模态识别与带全分辨率兜底的扫描拓扑判别）、阶段 1~3（3D RBNCC 配准与 Huber 位姿平差）
+   和阶段 3.5（Z 对齐重叠区精修）；
+3. **单遍磁盘 Z 流式融合 + 原子写盘**：使用受控滑动缓存读取每层（兼容多 IFD 与单 IFD 内存映射/单次解码）、
+   施加与内存路径一致的越界 Z 权重（`1e-3`）及 3 层滑动 Tikhonov Z 平滑、
+   先写同目录临时文件并校验完整页数后再原子替换目标 TIFF / BigTIFF，失败绝不破坏旧文件。
 """
 
 from __future__ import annotations
 
 import gc
+import os
 import time
 from collections import deque
 from collections.abc import Callable, Sequence
@@ -52,11 +54,27 @@ from .modality import (
 )
 from .photometry_equalizer import PhotometryResult, apply_photometry, equalize_photometry
 from .pose_optimization import optimize_pose_graph
-from .registration_3d import PairRegistration, register_overlapping_tiles, score_scan_topology
+from .registration_3d import PairRegistration, register_overlapping_tiles, resolve_auto_scan_order
 from .seam_blending import assemble_tiles_stitch
 
 # 超过 3.0 GB 的输出自动启用 BigTIFF（标准 TIFF 协议上限为 4 GB）
 BIGTIFF_THRESHOLD_BYTES = int(3.0 * (1024**3))
+TIFF_SUFFIXES = (".tif", ".tiff")
+
+
+@dataclass(frozen=True)
+class TiffSeriesLayout:
+    """单个 TIFF 文件主序列的维度、色彩布局与读盘方式描述。"""
+
+    is_3d: bool
+    z_dim: int
+    raw_h: int
+    raw_w: int
+    dtype: np.dtype
+    is_rgb: bool
+    rgb_layout: str  # "none" | "interleaved" | "planar"
+    axes: str
+    multi_ifd: bool
 
 
 @dataclass(frozen=True)
@@ -71,89 +89,212 @@ class TileStackInfo:
     orig_dtype: np.dtype
     estimated_float32_bytes: int
     all_tiff: bool
+    is_rgb: bool = False
 
 
-def _normalize_tiff_series_shape(shape: tuple[int, ...], path: Path) -> tuple[bool, int, int, int]:
-    """将常见单通道 2D/3D TIFF 形状规整为 `(is_3d, z_dim, h, w)`。"""
-    dims = tuple(int(d) for d in shape)
-    if len(dims) == 2:
-        return False, 1, dims[0], dims[1]
-    if len(dims) == 3:
-        if dims[0] == 1:
-            return False, 1, dims[1], dims[2]
-        # 2D 彩色相机导出的 (H, W, 3) / (H, W, 4) 明场 TIFF，交由 2D 内存模式规整为灰度后拼接
-        if dims[2] in (3, 4) and dims[0] > 16 and dims[1] > 16:
-            return False, 1, dims[0], dims[1]
-        return True, dims[0], dims[1], dims[2]
-    if len(dims) == 4:
-        # 兼容仪器导出的单通道 (Z, 1, H, W) 或 (1, Z, H, W)
-        squeezed = tuple(d for d in dims if d != 1)
-        if len(squeezed) == 2:
-            return False, 1, squeezed[0], squeezed[1]
-        if len(squeezed) == 3:
-            return True, squeezed[0], squeezed[1], squeezed[2]
+def classify_tiff_file(path: str | Path) -> TiffSeriesLayout:
+    """依据 `series.axes` 与光度标签精确解析 TIFF 是 2D 灰度、2D 彩色 RGB、单通道 3D 还是多通道图像。"""
+    p = Path(path)
+    with tifffile.TiffFile(str(p)) as tf:
+        series = tf.series[0]
+        axes = str(series.axes).upper()
+        shape = tuple(int(d) for d in series.shape)
+        dtype = np.dtype(series.dtype)
+        photometric = tf.pages[0].photometric if len(tf.pages) > 0 else None
+        n_pages = len(tf.pages)
+
+    # 1. 显式识别 2D 彩色 RGB/RGBA（含常规交错 YXS 与平面分储 SYX），绝不把 3 个颜色平面误当成 3 层 Z
+    is_rgb_phot = photometric == tifffile.PHOTOMETRIC.RGB
+    if axes == "YXS" or (is_rgb_phot and len(shape) == 3 and shape[2] in (3, 4) and shape[0] > 16 and shape[1] > 16):
+        if len(shape) != 3 or shape[2] not in (3, 4):
+            raise ValueError(f"不支持的彩色 TIFF 形状 {shape}（axes={axes!r}）：{p.name}")
+        return TiffSeriesLayout(
+            is_3d=False,
+            z_dim=1,
+            raw_h=shape[0],
+            raw_w=shape[1],
+            dtype=dtype,
+            is_rgb=True,
+            rgb_layout="interleaved",
+            axes=axes,
+            multi_ifd=False,
+        )
+    if axes == "SYX" or (is_rgb_phot and len(shape) == 3 and shape[0] in (3, 4) and shape[1] > 16 and shape[2] > 16):
+        if len(shape) != 3 or shape[0] not in (3, 4):
+            raise ValueError(f"不支持的平面分储彩色 TIFF 形状 {shape}（axes={axes!r}）：{p.name}")
+        return TiffSeriesLayout(
+            is_3d=False,
+            z_dim=1,
+            raw_h=shape[1],
+            raw_w=shape[2],
+            dtype=dtype,
+            is_rgb=True,
+            rgb_layout="planar",
+            axes=axes,
+            multi_ifd=False,
+        )
+
+    # 2. 拒绝非 RGB 的多通道或多时间帧体栈，给出清晰指引而不静默拼错轴
+    if "S" in axes:
+        raise ValueError(
+            f"不支持高维彩色样本 TIFF（axes={axes!r}, shape={shape}）：{p.name}。"
+            "目前仅支持单通道 2D/3D 或 2D RGB 显微图像。"
+        )
+    if "C" in axes and shape[axes.index("C")] > 1:
+        raise ValueError(
+            f"检测到多通道 TIFF（axes={axes!r}, shape={shape}）：{p.name}。"
+            "当前拼接流程面向单通道 2D/3D 视野，请先拆分为单通道文件再拼接。"
+        )
+    if "T" in axes and shape[axes.index("T")] > 1 and any(a in axes for a in ("Z", "I", "Q")):
+        z_ax = next(a for a in ("Z", "I", "Q") if a in axes)
+        if shape[axes.index(z_ax)] > 1:
+            raise ValueError(
+                f"检测到多时间帧三维 TIFF（axes={axes!r}, shape={shape}）：{p.name}，请先按时间帧拆分后再拼接。"
+            )
+
+    # 3. 规整单通道 2D (Y, X) 或 3D (Z, Y, X)，自动压缩多余的长度为 1 的轴
+    kept = [(ax, dim) for ax, dim in zip(axes, shape, strict=False) if dim != 1 or ax in ("Y", "X")]
+    kept_dims = tuple(dim for _, dim in kept)
+    if len(kept_dims) == 2:
+        return TiffSeriesLayout(
+            is_3d=False,
+            z_dim=1,
+            raw_h=kept_dims[0],
+            raw_w=kept_dims[1],
+            dtype=dtype,
+            is_rgb=False,
+            rgb_layout="none",
+            axes=axes,
+            multi_ifd=False,
+        )
+    if len(kept_dims) == 3:
+        z_dim, raw_h, raw_w = kept_dims
+        if z_dim <= 1:
+            return TiffSeriesLayout(
+                is_3d=False,
+                z_dim=1,
+                raw_h=raw_h,
+                raw_w=raw_w,
+                dtype=dtype,
+                is_rgb=False,
+                rgb_layout="none",
+                axes=axes,
+                multi_ifd=False,
+            )
+        return TiffSeriesLayout(
+            is_3d=True,
+            z_dim=z_dim,
+            raw_h=raw_h,
+            raw_w=raw_w,
+            dtype=dtype,
+            is_rgb=False,
+            rgb_layout="none",
+            axes=axes,
+            multi_ifd=(n_pages >= z_dim),
+        )
+
     raise ValueError(
-        f"仅支持单通道 2D (Y, X) 或 3D (Z, Y, X) 显微视野，文件 {path.name} 的形状为 {dims}。"
-        "如为多通道数据，请先拆分为单通道目录或通过 --channel 指定通道。"
+        f"仅支持单通道 2D (Y, X) 或 3D (Z, Y, X) 显微视野，文件 {p.name} 的布局为 axes={axes!r}, shape={shape}。"
     )
 
 
 def inspect_tiff_stack(tile_paths: Sequence[str | Path]) -> TileStackInfo:
-    """只读 TIFF 文件头，校验全部视野尺寸一致并估算展开为 float32 后的内存体积。"""
+    """只读 TIFF 文件头，校验全部视野尺寸与布局一致，并估算展开为 float32 后的内存体积。"""
     paths = [Path(p) for p in tile_paths]
     if not paths:
         raise ValueError("输入图块路径列表不能为空")
 
-    first_info: tuple[bool, int, int, int] | None = None
-    first_dtype: np.dtype | None = None
+    first_layout: TiffSeriesLayout | None = None
     for p in paths:
-        with tifffile.TiffFile(str(p)) as tf:
-            series = tf.series[0]
-            info = _normalize_tiff_series_shape(tuple(series.shape), p)
-            dtype = np.dtype(series.dtype)
-        if first_info is None:
-            first_info = info
-            first_dtype = dtype
-        elif info != first_info:
+        layout = classify_tiff_file(p)
+        if first_layout is None:
+            first_layout = layout
+        elif (layout.is_3d, layout.z_dim, layout.raw_h, layout.raw_w, layout.is_rgb) != (
+            first_layout.is_3d,
+            first_layout.z_dim,
+            first_layout.raw_h,
+            first_layout.raw_w,
+            first_layout.is_rgb,
+        ):
             raise ValueError(
-                f"所有输入视野尺寸必须一致：首块为 {first_info[1:]}，但 {p.name} 为 {info[1:]}"
+                "所有输入视野尺寸与维度必须一致："
+                f"首块为 ({first_layout.z_dim}, {first_layout.raw_h}, {first_layout.raw_w})，"
+                f"但 {p.name} 为 ({layout.z_dim}, {layout.raw_h}, {layout.raw_w})"
             )
 
-    assert first_info is not None and first_dtype is not None
-    is_3d, z_dim, raw_h, raw_w = first_info
-    est_bytes = int(len(paths)) * int(z_dim) * int(raw_h) * int(raw_w) * 4
+    assert first_layout is not None
+    est_bytes = int(len(paths)) * int(first_layout.z_dim) * int(first_layout.raw_h) * int(first_layout.raw_w) * 4
     return TileStackInfo(
         n_tiles=len(paths),
-        is_3d=is_3d,
-        z_dim=z_dim,
-        raw_h=raw_h,
-        raw_w=raw_w,
-        orig_dtype=first_dtype,
+        is_3d=first_layout.is_3d,
+        z_dim=first_layout.z_dim,
+        raw_h=first_layout.raw_h,
+        raw_w=first_layout.raw_w,
+        orig_dtype=first_layout.dtype,
         estimated_float32_bytes=est_bytes,
         all_tiff=True,
+        is_rgb=first_layout.is_rgb,
     )
 
 
-def _read_tiff_plane(tf: tifffile.TiffFile, z_idx: int, z_dim: int) -> np.ndarray:
-    """从已打开的 `TiffFile` 中读取指定 Z 层二维平面，兼容多 IFD 与单页三维序列。"""
-    if len(tf.pages) >= z_dim:
-        arr = tf.pages[z_idx].asarray()
-    else:
-        vol = tf.series[0].asarray()
-        vol = np.squeeze(vol)
-        arr = vol[z_idx] if vol.ndim == 3 else vol
-    if arr.ndim > 2:
-        arr = np.squeeze(arr)
-    if arr.ndim != 2:
-        raise ValueError(f"读取到的 Z 切片不是二维灰度平面，实际形状为 {arr.shape}")
-    return arr
+class _SingleTileZAccessor:
+    """单个 3D TIFF 的最优切片访问器：多 IFD 逐页直读；单 IFD 优先零拷贝 memmap，压缩单 IFD 仅解码一次。"""
+
+    def __init__(self, path: Path, z_dim: int) -> None:
+        self.path = path
+        self.z_dim = int(z_dim)
+        self._tf: tifffile.TiffFile | None = tifffile.TiffFile(str(path))
+        self._multi_ifd = len(self._tf.pages) >= self.z_dim
+        self._memmap: np.ndarray | None = None
+        self._decoded_vol: np.ndarray | None = None
+
+        if not self._multi_ifd:
+            try:
+                mm = tifffile.memmap(str(path), mode="r")
+                mm_sq = np.squeeze(mm)
+                if mm_sq.ndim == 3 and mm_sq.shape[0] == self.z_dim:
+                    self._memmap = mm_sq
+            except Exception:
+                self._memmap = None
+
+    def read_plane_raw(self, z_idx: int) -> np.ndarray:
+        """读取指定 Z 层二维平面（原始位深，返回独立拷贝或切片视图由上层安全复制）。"""
+        z_clamped = int(np.clip(z_idx, 0, self.z_dim - 1))
+        if self._multi_ifd:
+            assert self._tf is not None
+            arr = self._tf.pages[z_clamped].asarray()
+        elif self._memmap is not None:
+            arr = self._memmap[z_clamped]
+        else:
+            if self._decoded_vol is None:
+                assert self._tf is not None
+                vol = np.squeeze(self._tf.series[0].asarray())
+                self._decoded_vol = vol
+            arr = self._decoded_vol[z_clamped] if self._decoded_vol.ndim == 3 else self._decoded_vol
+
+        if arr.ndim > 2:
+            arr = np.squeeze(arr)
+        if arr.ndim != 2:
+            raise ValueError(f"读取到的 Z 切片不是二维灰度平面（{self.path.name}）：形状为 {arr.shape}")
+        return arr
+
+    def close(self) -> None:
+        self._memmap = None
+        self._decoded_vol = None
+        if self._tf is not None:
+            try:
+                self._tf.close()
+            except Exception:
+                pass
+            self._tf = None
 
 
 class LazyZTileReader:
     """带受控滑动缓存的 3D TIFF 惰性切片读取器。
 
-    每个视野最多只缓存最近 `cache_slices`（默认 2）层 float32 切片，
-    保证单遍顺次流式扫描全栈时只需读取磁盘一次，同时把缓存内存锁在安全上限内。
+    - 多 IFD TIFF 逐页读取；单 IFD 无压缩 TIFF 走 OS 内存映射；压缩单 IFD TIFF 每个视野最多只解码一次；
+    - 写入缓存前始终创建独立的 float32 拷贝，绝不通过数组视图锁死整卷内存；
+    - 默认保留最近 `cache_slices`（2~3）层，单遍流式扫描全栈时每个磁盘页仅读取一次。
     """
 
     def __init__(
@@ -168,11 +309,11 @@ class LazyZTileReader:
         self._z_dim = int(z_dim)
         self._crop = int(border_crop_px)
         self._cache_slices = max(1, int(cache_slices))
-        self._tfs: list[tifffile.TiffFile] = []
+        self._accessors: list[_SingleTileZAccessor] = []
         self._cache: list[dict[int, np.ndarray]] = [{} for _ in self._paths]
         try:
             for p in self._paths:
-                self._tfs.append(tifffile.TiffFile(str(p)))
+                self._accessors.append(_SingleTileZAccessor(p, self._z_dim))
         except Exception:
             self.close()
             raise
@@ -184,17 +325,18 @@ class LazyZTileReader:
         self.close()
 
     def get_slice(self, tile_idx: int, z_idx: int) -> np.ndarray:
-        """读取单个视野在整数层 `z_idx` 的 float32 平面（已按需裁边）。"""
+        """读取单个视野在整数层 `z_idx` 的独立 float32 平面（已按需裁边）。"""
         z_clamped = int(np.clip(z_idx, 0, self._z_dim - 1))
         cache = self._cache[tile_idx]
         if z_clamped in cache:
             return cache[z_clamped]
 
-        arr = _read_tiff_plane(self._tfs[tile_idx], z_clamped, self._z_dim)
+        arr = self._accessors[tile_idx].read_plane_raw(z_clamped)
         c = self._crop
         if c > 0:
             arr = arr[c:-c, c:-c]
-        arr_f = np.ascontiguousarray(arr, dtype=np.float32)
+        # 强制独立拷贝，防止单 IFD float32 视图长期钉住整卷大数组内存
+        arr_f = np.array(arr, dtype=np.float32, copy=True, order="C")
 
         while len(cache) >= self._cache_slices:
             oldest = min(cache.keys())
@@ -202,27 +344,112 @@ class LazyZTileReader:
         cache[z_clamped] = arr_f
         return arr_f
 
-    def get_interpolated_slice(self, tile_idx: int, z_src: float) -> np.ndarray:
-        """按连续实数层坐标 `z_src` 线性插值读取当前视野切片，实现三维轴向无阶跃对齐。"""
+    def get_interpolated_slice(self, tile_idx: int, z_src: float) -> tuple[np.ndarray, bool]:
+        """按连续实数层坐标 `z_src` 线性插值读取当前视野切片，并返回是否在有效层范围内。"""
+        in_bounds = (-0.5 <= float(z_src)) and (float(z_src) <= float(self._z_dim - 1) + 0.5)
         z_clamped = float(np.clip(z_src, 0.0, float(self._z_dim - 1)))
         z0 = int(np.floor(z_clamped))
         z1 = min(z0 + 1, self._z_dim - 1)
         wz = z_clamped - float(z0)
         s0 = self.get_slice(tile_idx, z0)
         if wz < 1e-4 or z1 == z0:
-            return s0
+            return s0, in_bounds
         s1 = self.get_slice(tile_idx, z1)
-        return ((1.0 - wz) * s0 + wz * s1).astype(np.float32)
+        return ((1.0 - wz) * s0 + wz * s1).astype(np.float32), in_bounds
 
     def close(self) -> None:
-        """立即释放所有打开的文件句柄与内存切片缓存。"""
-        for tf in self._tfs:
-            try:
-                tf.close()
-            except Exception:
-                pass
-        self._tfs.clear()
+        """立即释放所有文件句柄、内存映射与切片缓存。"""
+        for acc in self._accessors:
+            acc.close()
+        self._accessors.clear()
         self._cache.clear()
+
+
+def _plane_focus_score(plane: np.ndarray, border_crop_px: int, target_dim: int = 256) -> float:
+    """计算单层二维切片的降采样梯度清晰度得分（对直流偏置与单点热噪声不敏感）。"""
+    if border_crop_px > 0:
+        plane = plane[border_crop_px:-border_crop_px, border_crop_px:-border_crop_px]
+    step_y = max(1, plane.shape[0] // target_dim)
+    step_x = max(1, plane.shape[1] // target_dim)
+    sub = np.asarray(plane[::step_y, ::step_x], dtype=np.float32)
+    if sub.shape[0] < 2 or sub.shape[1] < 2:
+        return 0.0
+    gy = float(np.mean(np.abs(np.diff(sub, axis=0))))
+    gx = float(np.mean(np.abs(np.diff(sub, axis=1))))
+    return gy + gx
+
+
+def _select_focus_z_slab_with_info(
+    tile_paths: Sequence[str | Path],
+    *,
+    z_dim: int,
+    border_crop_px: int = 0,
+    max_reg_slices: int = 11,
+) -> tuple[int, int, bool]:
+    """自适应定位最在焦连续 Z 块，返回 `(z_start, z_end, used_uniform_fallback)`。
+
+    先用最多 16 个等距采样层快速扫描；若粗采样未检出明显清晰度峰（例如 64 层共聚焦只有单层在焦
+    且刚好落在采样间隔内），自动对全部未采样层加密补扫，彻底杜绝漏检孤立焦层。
+    """
+    win = max(1, min(int(max_reg_slices), int(z_dim)))
+    if z_dim <= win:
+        return 0, int(z_dim), False
+
+    paths = [Path(p) for p in tile_paths]
+    n_tiles = len(paths)
+    if n_tiles <= 6:
+        sample_tile_ids = list(range(n_tiles))
+    else:
+        sample_tile_ids = sorted({int(round(x)) for x in np.linspace(n_tiles * 0.12, n_tiles * 0.88, 6)})
+
+    n_sample_z = min(int(z_dim), 16)
+    sample_zs = np.unique(np.linspace(0, z_dim - 1, n_sample_z).round().astype(int))
+    raw_curves = np.zeros((len(sample_tile_ids), len(sample_zs)), dtype=np.float64)
+
+    for t_pos, tid in enumerate(sample_tile_ids):
+        acc = _SingleTileZAccessor(paths[tid], z_dim)
+        try:
+            for z_pos, z in enumerate(sample_zs):
+                raw_curves[t_pos, z_pos] = _plane_focus_score(acc.read_plane_raw(int(z)), border_crop_px, 256)
+        finally:
+            acc.close()
+
+    def _aggregate_and_check(curves: np.ndarray) -> tuple[np.ndarray, bool]:
+        normed = curves.copy()
+        for r in range(normed.shape[0]):
+            med = float(np.median(normed[r]))
+            if med > 1e-9:
+                normed[r] /= med
+        agg = np.median(normed, axis=0)
+        s_min = float(np.min(agg))
+        s_max = float(np.max(agg))
+        has_peak = (s_max > 1e-9) and (s_max > 1.05 * max(s_min, 1e-9))
+        return agg, has_peak
+
+    agg_coarse, has_coarse_peak = _aggregate_and_check(raw_curves)
+    if has_coarse_peak:
+        full_scores = np.interp(np.arange(z_dim, dtype=np.float64), sample_zs.astype(np.float64), agg_coarse)
+    else:
+        # 粗抽样未发现峰（可能是单层稀疏共聚焦落在抽样缝隙里）：加密补扫全部 Z 层（至多 3 个代表视野）
+        dense_tids = sample_tile_ids[: min(3, len(sample_tile_ids))]
+        dense_curves = np.zeros((len(dense_tids), z_dim), dtype=np.float64)
+        for t_pos, tid in enumerate(dense_tids):
+            acc = _SingleTileZAccessor(paths[tid], z_dim)
+            try:
+                for z in range(z_dim):
+                    dense_curves[t_pos, z] = _plane_focus_score(acc.read_plane_raw(z), border_crop_px, 128)
+            finally:
+                acc.close()
+        agg_dense, has_dense_peak = _aggregate_and_check(dense_curves)
+        if not has_dense_peak:
+            mid_start = (z_dim - win) // 2
+            return int(mid_start), int(mid_start + win), True
+        full_scores = agg_dense
+
+    cumsum = np.concatenate([[0.0], np.cumsum(full_scores)])
+    window_sums = cumsum[win:] - cumsum[:-win]
+    best_start = int(np.argmax(window_sums))
+    return best_start, best_start + win, False
 
 
 def select_focus_z_slab(
@@ -232,62 +459,14 @@ def select_focus_z_slab(
     border_crop_px: int = 0,
     max_reg_slices: int = 11,
 ) -> tuple[int, int]:
-    """自适应检测 3D 体栈中纹理最清晰、信息最丰富的连续 Z 块 `[z_start, z_end)`。
-
-    - 若总层数 `z_dim <= max_reg_slices`，直接使用全部层；
-    - 否则从最多 6 个均匀分布的代表视野中抽样扫描约 16 个 Z 层，用降采样梯度能量寻找峰值焦带；
-    - 若整栈清晰度几乎均匀（无显著单峰），确定性回退到正中间窗口，避免受随机噪声偏置。
-    """
-    win = max(1, min(int(max_reg_slices), int(z_dim)))
-    if z_dim <= win:
-        return 0, int(z_dim)
-
-    paths = [Path(p) for p in tile_paths]
-    n_tiles = len(paths)
-    # 避开最外侧首尾两角，优先抽样网格内部代表视野
-    if n_tiles <= 6:
-        sample_tile_ids = list(range(n_tiles))
-    else:
-        sample_tile_ids = sorted(
-            {int(round(x)) for x in np.linspace(n_tiles * 0.12, n_tiles * 0.88, 6)}
-        )
-
-    n_sample_z = min(int(z_dim), 16)
-    sample_zs = np.unique(np.linspace(0, z_dim - 1, n_sample_z).round().astype(int))
-    tile_curves: list[np.ndarray] = []
-
-    for tid in sample_tile_ids:
-        curve = np.zeros(len(sample_zs), dtype=np.float64)
-        with tifffile.TiffFile(str(paths[tid])) as tf:
-            for idx, z in enumerate(sample_zs):
-                plane = _read_tiff_plane(tf, int(z), z_dim)
-                if border_crop_px > 0:
-                    plane = plane[border_crop_px:-border_crop_px, border_crop_px:-border_crop_px]
-                step_y = max(1, plane.shape[0] // 256)
-                step_x = max(1, plane.shape[1] // 256)
-                sub = np.asarray(plane[::step_y, ::step_x], dtype=np.float32)
-                if sub.shape[0] >= 2 and sub.shape[1] >= 2:
-                    gy = float(np.mean(np.abs(np.diff(sub, axis=0))))
-                    gx = float(np.mean(np.abs(np.diff(sub, axis=1))))
-                    curve[idx] = gy + gx
-        med = float(np.median(curve))
-        if med > 1e-9:
-            curve = curve / med
-        tile_curves.append(curve)
-
-    agg_sample = np.median(np.stack(tile_curves, axis=0), axis=0)
-    full_scores = np.interp(np.arange(z_dim, dtype=np.float64), sample_zs.astype(np.float64), agg_sample)
-
-    s_min = float(np.min(full_scores))
-    s_max = float(np.max(full_scores))
-    if s_max <= 1.05 * max(s_min, 1e-9):
-        mid_start = (z_dim - win) // 2
-        return int(mid_start), int(mid_start + win)
-
-    cumsum = np.concatenate([[0.0], np.cumsum(full_scores)])
-    window_sums = cumsum[win:] - cumsum[:-win]
-    best_start = int(np.argmax(window_sums))
-    return best_start, best_start + win
+    """自适应检测 3D 体栈中纹理最清晰、信息最丰富的连续 Z 块 `[z_start, z_end)`。"""
+    z_start, z_end, _ = _select_focus_z_slab_with_info(
+        tile_paths,
+        z_dim=z_dim,
+        border_crop_px=border_crop_px,
+        max_reg_slices=max_reg_slices,
+    )
+    return z_start, z_end
 
 
 def connected_component_sizes(n_nodes: int, links: Sequence[PairRegistration]) -> list[int]:
@@ -328,7 +507,6 @@ def _compute_conservative_valid_bbox(
     for k in range(pos_xy_shifted.shape[0]):
         py = float(pos_xy_shifted[k, 0])
         px = float(pos_xy_shifted[k, 1])
-        # 保守取向上取整起点、向下取整终点，确保亚像素插值边缘也绝不出现未覆盖黑线
         iy0 = max(0, int(np.ceil(py)))
         ix0 = max(0, int(np.ceil(px)))
         iy1 = min(out_h, int(np.floor(py)) + ht)
@@ -386,10 +564,24 @@ def _cast_slice_for_write(
     *,
     ri_to_uint16: bool,
 ) -> np.ndarray:
-    """将 float32 单层画布转换为目标磁盘位深；可选按 `(RI - 1.0) * 65535` 线性编码。"""
+    """将 float32 单层画布安全饱和转换为目标磁盘位深；可选按 `(RI - 1.0) * 65535` 线性编码。"""
     if ri_to_uint16:
         return np.clip(np.rint((slice_float - 1.0) * 65535.0), 0.0, 65535.0).astype(np.uint16)
     return cast_to_target_dtype(slice_float, orig_dtype, output_dtype)
+
+
+def is_valid_refractive_index_scale(modality: str, orig_dtype: np.dtype, median_val: float) -> bool:
+    """校验数据是否处于物理折射率标尺（float 浮点、定量相位模态、背景中位数位于 [1.0, 2.0]）。"""
+    return (
+        modality == MODALITY_QUANTITATIVE_PHASE
+        and orig_dtype.kind == "f"
+        and 1.0 <= float(median_val) <= 2.0
+    )
+
+
+def _make_sibling_temp_path(target_path: Path) -> Path:
+    """在目标同目录生成唯一临时文件路径，用于原子写盘保护既有输出文件。"""
+    return target_path.with_name(f".{target_path.stem}.{os.getpid()}.{time.time_ns()}.tmp{target_path.suffix}")
 
 
 def run_streaming_3d_stitching(
@@ -435,13 +627,19 @@ def run_streaming_3d_stitching(
     device: str = "cpu",
     progress_callback: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """执行大体积 3D TIFF 的低内存磁盘流式物理拼接，并直接写出 ImageJ 兼容 TIFF / BigTIFF。"""
+    """执行大体积 3D TIFF 的低内存磁盘流式物理拼接，并原子写出 ImageJ 兼容 TIFF / BigTIFF。"""
     if baseline_mode not in {"preserve", "zero"}:
         raise ValueError(f"不支持的暗底基线模式 baseline_mode={baseline_mode!r}")
     if fill_mode not in {"auto", "zero", "median"}:
         raise ValueError(f"不支持的边角填充模式 fill_mode={fill_mode!r}")
     if scan_order not in SUPPORTED_SCAN_ORDERS:
         raise ValueError(f"不支持的扫描顺序 scan_order={scan_order!r}")
+
+    out_path = Path(output_tif)
+    if out_path.suffix.lower() not in TIFF_SUFFIXES:
+        raise ValueError(
+            f"三维流式拼接结果必须保存为 .tif / .tiff 文件，当前目标路径为 {out_path.name!r}"
+        )
 
     def _emit(msg: str) -> None:
         if progress_callback is not None:
@@ -464,8 +662,8 @@ def run_streaming_3d_stitching(
     ht, wt = raw_h - 2 * crop, raw_w - 2 * crop
     tile_hw = (ht, wt)
 
-    # 步骤 1：自适应定位最清晰在焦 Z 块，仅将该块载入内存做高精度标定
-    reg_z_start, reg_z_end = select_focus_z_slab(
+    # 步骤 1：自适应定位最清晰在焦 Z 块（粗扫无峰时自动加密补扫），仅将该块载入内存
+    reg_z_start, reg_z_end, focus_uniform_fallback = _select_focus_z_slab_with_info(
         paths, z_dim=z_dim, border_crop_px=crop, max_reg_slices=max_reg_slices
     )
     slab_depth = reg_z_end - reg_z_start
@@ -474,23 +672,30 @@ def run_streaming_3d_stitching(
     t_load0 = time.perf_counter()
     slab_tiles: list[np.ndarray] = []
     for p in paths:
-        with tifffile.TiffFile(str(p)) as tf:
+        acc = _SingleTileZAccessor(p, z_dim)
+        try:
             pages = []
             for z in range(reg_z_start, reg_z_end):
-                plane = _read_tiff_plane(tf, z, z_dim)
+                plane = acc.read_plane_raw(z)
                 if crop > 0:
                     plane = plane[crop:-crop, crop:-crop]
-                pages.append(plane)
-        slab_tiles.append(np.stack(pages, axis=0).astype(orig_dtype, copy=False))
+                pages.append(np.array(plane, dtype=orig_dtype, copy=True))
+            slab_tiles.append(np.stack(pages, axis=0))
+        finally:
+            acc.close()
     t_load_slab = time.perf_counter() - t_load0
 
-    # 阶段 0b：自动判别成像模态并取出显式策略配置
-    resolved_modality, mod_stats = (
-        detect_imaging_modality(slab_tiles) if modality == "auto" else (modality, {})
-    )
+    # 阶段 0b：自动判别成像模态并记录中位数用于 RI 物理标尺校验
+    if modality == "auto":
+        resolved_modality, mod_stats = detect_imaging_modality(slab_tiles)
+        slab_p50 = float(mod_stats.get("p50", 0.0))
+    else:
+        resolved_modality = modality
+        _, mod_stats = detect_imaging_modality(slab_tiles)
+        slab_p50 = float(mod_stats.get("p50", 0.0))
     modality_policy = get_modality_policy(resolved_modality)
 
-    # 阶段 0c：解析扫描网格、物理步距与扫描拓扑顺序
+    # 阶段 0c：解析扫描网格、物理步距与扫描拓扑顺序（低分/平局自动全分辨率复核）
     topology_check: dict[str, Any] = {"requested_scan_order": scan_order}
     resolved_scan_order = scan_order
     if positions is None:
@@ -506,38 +711,17 @@ def run_streaming_3d_stitching(
         resolved_max_shift = _resolve_streaming_max_shift(max_shift_px, tile_hw, eff_step_hw)
 
         if scan_order == "auto" and resolved_grid[0] >= 2 and resolved_grid[1] >= 2:
-            candidates = (
-                ("raster", "snake", "spiral_ccw", "spiral_cw")
-                if (resolved_grid[0] >= 3 or resolved_grid[1] >= 3)
-                else ("raster", "snake")
+            resolved_scan_order, nominal_xy, auto_info = resolve_auto_scan_order(
+                slab_tiles,
+                resolved_grid,
+                tile_hw,
+                overlap=overlap,
+                step_hw=eff_step_hw,
+                modality=resolved_modality,
+                max_shift_px=resolved_max_shift,
+                device=device,
             )
-            best_order = "raster"
-            best_score = -1.0
-            best_xy: np.ndarray | None = None
-            cand_scores: dict[str, float] = {}
-            for cand in candidates:
-                pos_c = build_nominal_grid_positions(
-                    resolved_grid, tile_hw, overlap=overlap, scan_order=cand, step_hw=eff_step_hw
-                )
-                sc_c = score_scan_topology(
-                    slab_tiles, pos_c, modality=resolved_modality, max_shift_px=resolved_max_shift, device=device
-                )
-                cand_scores[cand] = sc_c
-                if sc_c > best_score:
-                    best_score = sc_c
-                    best_order = cand
-                    best_xy = pos_c
-            resolved_scan_order = best_order
-            assert best_xy is not None
-            nominal_xy = best_xy
-            topology_check.update(
-                {
-                    "resolved_scan_order": resolved_scan_order,
-                    "raster_score": cand_scores.get("raster", 0.0),
-                    "snake_score": cand_scores.get("snake", 0.0),
-                    "candidate_scores": cand_scores,
-                }
-            )
+            topology_check.update(auto_info)
         else:
             resolved_scan_order = "raster" if scan_order == "auto" else scan_order
             nominal_xy = build_nominal_grid_positions(
@@ -560,7 +744,7 @@ def run_streaming_3d_stitching(
         resolved_max_shift = float(32.0 if max_shift_px is None else max_shift_px)
         topology_check["resolved_scan_order"] = "explicit_positions"
 
-    # 阶段 1：在焦块均值初平场/初碗面校正
+    # 阶段 1：在焦块均值初平场/初碗面校正，并逐视野替换以消除两份配准块同时驻留内存的峰值翻倍
     t_reg0 = time.perf_counter()
     slab_means = [np.mean(t, axis=0, dtype=np.float32) for t in slab_tiles]
     vig_profile = estimate_vignetting(
@@ -574,13 +758,14 @@ def run_streaming_3d_stitching(
         dark_field=dark_field,
     )
     del slab_means
-    corr_slab = [apply_vignetting_correction(t, vig_profile) for t in slab_tiles]
+    for k in range(n_tiles):
+        slab_tiles[k] = apply_vignetting_correction(slab_tiles[k], vig_profile)
 
     # 阶段 2 & 3：3D RBNCC 相邻配准与多尺度 Huber 位姿图全局平差
     _emit(f"正在执行 3D 亚像素配准与全局位姿平差（模态：{modality_policy.label}，顺序：{resolved_scan_order}）...")
     if register and n_tiles > 1:
         links = register_overlapping_tiles(
-            corr_slab,
+            slab_tiles,
             nominal_pos,
             modality=resolved_modality,
             align_z=align_z,
@@ -607,7 +792,7 @@ def run_streaming_3d_stitching(
     else:
         links = (
             register_overlapping_tiles(
-                corr_slab,
+                slab_tiles,
                 nominal_pos,
                 modality=resolved_modality,
                 align_z=False,
@@ -625,7 +810,10 @@ def run_streaming_3d_stitching(
         clipped_links = 0
         pose_diag = {"num_links": len(links), "valid_links": sum(1 for lk in links if lk.valid)}
 
-    del corr_slab
+    # 配准完成后立刻释放配准块，将峰值主内存压到最低
+    slab_tiles.clear()
+    del slab_tiles
+    gc.collect()
     t_reg = time.perf_counter() - t_reg0
 
     valid_links = [lk for lk in links if lk.valid]
@@ -648,27 +836,18 @@ def run_streaming_3d_stitching(
     valid_bbox = (int(y0), int(y1), int(x0), int(x1))
     out_crop_h, out_crop_w = int(y1 - y0), int(x1 - x0)
 
-    # 阶段 3.5：在轴向 Z 对齐后的中央在焦块均值上做样本无关重叠区平场 / 碗面精修
+    # 阶段 3.5：通过惰性读取器仅加载中央 5 层并按 Z 位姿对齐，低内存完成样本无关重叠区精修
     n_avg = min(5, slab_depth)
     mid_start = reg_z_start + (slab_depth - n_avg) // 2
-    z_aligned_means: list[np.ndarray] = []
-    for k in range(n_tiles):
-        acc = np.zeros((ht, wt), dtype=np.float32)
+    z_aligned_means: list[np.ndarray] = [np.zeros((ht, wt), dtype=np.float32) for _ in range(n_tiles)]
+    with LazyZTileReader(paths, z_dim=z_dim, border_crop_px=crop, cache_slices=2) as s35_reader:
         for z_out in range(mid_start, mid_start + n_avg):
-            z_shift = float(pos_z_centered[k]) if align_z else 0.0
-            z_local = float(np.clip(z_out - z_shift - reg_z_start, 0.0, float(slab_depth - 1)))
-            zi0 = int(np.floor(z_local))
-            zi1 = min(zi0 + 1, slab_depth - 1)
-            wz = z_local - float(zi0)
-            s0 = slab_tiles[k][zi0].astype(np.float32, copy=False)
-            if wz < 1e-4 or zi1 == zi0:
-                acc += s0
-            else:
-                s1 = slab_tiles[k][zi1].astype(np.float32, copy=False)
-                acc += (1.0 - wz) * s0 + wz * s1
-        z_aligned_means.append((acc / float(n_avg)).astype(np.float32))
-    del slab_tiles
-    gc.collect()
+            for k in range(n_tiles):
+                z_src = float(z_out) - (float(pos_z_centered[k]) if align_z else 0.0)
+                plane_k, _ = s35_reader.get_interpolated_slice(k, z_src)
+                z_aligned_means[k] += plane_k
+    for k in range(n_tiles):
+        z_aligned_means[k] /= float(n_avg)
 
     is_sparse_bg = bool(vig_profile.diagnostics.get("sparse_dark_bg", False))
     if register and flat_field is None and vignetting_mode != "none" and len(valid_links) >= 2:
@@ -698,7 +877,6 @@ def run_streaming_3d_stitching(
         is_sparse_bg=is_sparse_bg,
     )
 
-    # 预先在在焦均值上求解基准光度均衡（用于稀疏共聚焦全栈复用，以及空/暗层回退兜底）
     resolved_phot_mode = photometry_mode
     if resolved_phot_mode == "auto":
         resolved_phot_mode = (
@@ -730,13 +908,9 @@ def run_streaming_3d_stitching(
     del z_aligned_means
     gc.collect()
 
-    # 步骤 2：逐层流式执行阶段 4 光度均衡 + 阶段 5 接缝融合并直接写入 TIFF / BigTIFF
-    out_path = Path(output_tif)
+    # 步骤 2：逐层流式执行阶段 4 光度均衡（含 3 层滑动 Tikhonov Z 平滑）+ 阶段 5 融合，原子写入临时文件
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    # 仅对浮点型无标记定量折射率启用 (RI - 1.0) * 65535 编码，避免双模态批处理误伤荧光 uint16 通道
-    apply_ri_u16 = bool(
-        ri_to_uint16 and resolved_modality == MODALITY_QUANTITATIVE_PHASE and orig_dtype.kind == "f"
-    )
+    apply_ri_u16 = bool(ri_to_uint16 and is_valid_refractive_index_scale(resolved_modality, orig_dtype, slab_p50))
     target_dtype = np.dtype(np.uint16 if apply_ri_u16 else (orig_dtype if output_dtype is None else output_dtype))
     est_out_bytes = int(z_dim) * int(out_crop_h) * int(out_crop_w) * int(target_dtype.itemsize)
     use_bigtiff = est_out_bytes >= BIGTIFF_THRESHOLD_BYTES
@@ -769,83 +943,142 @@ def run_streaming_3d_stitching(
     t_stream0 = time.perf_counter()
     phot_rms_list: list[float] = []
     per_slice_offsets: list[np.ndarray] = []
-    with LazyZTileReader(paths, z_dim=z_dim, border_crop_px=crop, cache_slices=2) as reader:
-        with tifffile.TiffWriter(str(out_path), bigtiff=use_bigtiff) as tw:
-            for z_out in range(z_dim):
-                if align_z:
-                    raw_z = [
-                        reader.get_interpolated_slice(k, float(z_out) - float(pos_z_centered[k]))
-                        for k in range(n_tiles)
-                    ]
-                else:
-                    raw_z = [reader.get_slice(k, z_out) for k in range(n_tiles)]
+    use_3pt_z_smooth = bool(resolved_phot_mode == "additive_per_slice" and z_dim >= 3)
+    reader_cache_slices = 3 if use_3pt_z_smooth else 2
+    tmp_path = _make_sibling_temp_path(out_path)
 
-                corr_z = [apply_vignetting_correction(t, vig_profile) for t in raw_z]
-                del raw_z
+    try:
+        with LazyZTileReader(
+            paths, z_dim=z_dim, border_crop_px=crop, cache_slices=reader_cache_slices
+        ) as reader:
 
-                if resolved_phot_mode == "none":
-                    eq_z = corr_z
-                    phot_rms_list.append(0.0)
-                elif resolved_phot_mode == "additive_per_slice":
-                    phot_z = equalize_photometry(
-                        corr_z, pos_xy_shifted, links=links, mode="additive", modality=resolved_modality
-                    )
-                    eq_z = apply_photometry(corr_z, phot_z, inplace=True)
-                    phot_rms_list.append(float(phot_z.residual_rms))
-                    per_slice_offsets.append(phot_z.offsets.copy())
-                elif resolved_phot_mode == "additive" or is_sparse_bg:
-                    eq_z = apply_photometry(corr_z, slab_phot, inplace=True)
-                    phot_rms_list.append(float(slab_phot.residual_rms))
-                else:
-                    phot_z = equalize_photometry(
-                        corr_z, pos_xy_shifted, links=links, mode="multiplicative", modality=resolved_modality
-                    )
-                    if int(phot_z.diagnostics.get("active_photometric_pairs", 0)) < min_active_pairs_for_slice:
-                        phot_z = slab_phot
-                    eq_z = apply_photometry(corr_z, phot_z, inplace=True)
-                    phot_rms_list.append(float(phot_z.residual_rms))
+            def _load_corrected_slice(z_idx: int) -> tuple[list[np.ndarray], list[float]]:
+                corr_list: list[np.ndarray] = []
+                tw_list: list[float] = []
+                for k in range(n_tiles):
+                    if align_z:
+                        plane_k, in_b = reader.get_interpolated_slice(k, float(z_idx) - float(pos_z_centered[k]))
+                        tw_list.append(1.0 if in_b else 1e-3)
+                    else:
+                        plane_k = reader.get_slice(k, z_idx)
+                        tw_list.append(1.0)
+                    corr_list.append(apply_vignetting_correction(plane_k, vig_profile))
+                return corr_list, tw_list
 
-                canvas_f, weight_map = assemble_tiles_stitch(
-                    eq_z,
-                    pos_xy_shifted,
-                    feather_fraction=feather_fraction,
-                    mode=resolved_blend_mode,
-                    pyramid_levels=pyramid_levels,
-                    device=device,
+            # 3 层滑动缓存，使 additive_per_slice 在单遍磁盘读取下仍具备对称 Tikhonov Z 平滑
+            raw_add_phot_cache: dict[int, PhotometryResult] = {}
+
+            def _get_raw_additive_phot(z_idx: int, preloaded_corr: list[np.ndarray] | None = None) -> PhotometryResult:
+                if z_idx in raw_add_phot_cache:
+                    return raw_add_phot_cache[z_idx]
+                corr_src = preloaded_corr if preloaded_corr is not None else _load_corrected_slice(z_idx)[0]
+                res_p = equalize_photometry(
+                    corr_src, pos_xy_shifted, links=links, mode="additive", modality=resolved_modality
                 )
-                del eq_z, corr_z
+                raw_add_phot_cache[z_idx] = res_p
+                return res_p
 
-                covered = weight_map > 1e-6
-                if pedestal_scalar > 0.0:
-                    canvas_f = np.where(covered, canvas_f + pedestal_scalar, canvas_f)
-                if use_median_fill and not bool(covered.all()):
-                    bg_fill = float(np.median(canvas_f[covered])) if bool(covered.any()) else 0.0
-                    canvas_f = np.where(covered, canvas_f, bg_fill)
+            with tifffile.TiffWriter(str(tmp_path), bigtiff=use_bigtiff) as tw:
+                for z_out in range(z_dim):
+                    corr_z, tile_weights_z = _load_corrected_slice(z_out)
 
-                cropped = canvas_f[y0:y1, x0:x1]
-                del canvas_f, weight_map, covered
+                    if resolved_phot_mode == "none":
+                        eq_z = corr_z
+                        phot_rms_list.append(0.0)
+                    elif resolved_phot_mode == "additive_per_slice":
+                        p_cur = _get_raw_additive_phot(z_out, preloaded_corr=corr_z)
+                        if use_3pt_z_smooth:
+                            if z_out == 0:
+                                p_next = _get_raw_additive_phot(1)
+                                sm_off = (0.75 * p_cur.offsets + 0.25 * p_next.offsets).astype(np.float32)
+                            elif z_out == z_dim - 1:
+                                p_prev = _get_raw_additive_phot(z_out - 1)
+                                sm_off = (0.25 * p_prev.offsets + 0.75 * p_cur.offsets).astype(np.float32)
+                            else:
+                                p_prev = _get_raw_additive_phot(z_out - 1)
+                                p_next = _get_raw_additive_phot(z_out + 1)
+                                sm_off = (
+                                    (1.0 / 6.0) * p_prev.offsets
+                                    + (4.0 / 6.0) * p_cur.offsets
+                                    + (1.0 / 6.0) * p_next.offsets
+                                ).astype(np.float32)
+                            # 清理已过时的旧层缓存
+                            raw_add_phot_cache.pop(z_out - 2, None)
+                            phot_z = PhotometryResult(
+                                gains=p_cur.gains,
+                                offsets=sm_off,
+                                mode="additive",
+                                residual_rms=p_cur.residual_rms,
+                                diagnostics=p_cur.diagnostics,
+                            )
+                        else:
+                            phot_z = p_cur
+                        eq_z = apply_photometry(corr_z, phot_z, inplace=True)
+                        phot_rms_list.append(float(phot_z.residual_rms))
+                        per_slice_offsets.append(phot_z.offsets.copy())
+                    elif resolved_phot_mode == "additive" or is_sparse_bg:
+                        eq_z = apply_photometry(corr_z, slab_phot, inplace=True)
+                        phot_rms_list.append(float(slab_phot.residual_rms))
+                    else:
+                        phot_z = equalize_photometry(
+                            corr_z, pos_xy_shifted, links=links, mode="multiplicative", modality=resolved_modality
+                        )
+                        if int(phot_z.diagnostics.get("active_photometric_pairs", 0)) < min_active_pairs_for_slice:
+                            phot_z = slab_phot
+                        eq_z = apply_photometry(corr_z, phot_z, inplace=True)
+                        phot_rms_list.append(float(phot_z.residual_rms))
 
-                slice_out = _cast_slice_for_write(cropped, orig_dtype, output_dtype, ri_to_uint16=apply_ri_u16)
-                del cropped
-
-                if z_out == preview_z:
-                    preview_slice_2d = _downsample_for_preview(slice_out, max_side=2048)
-
-                tw.write(
-                    slice_out,
-                    photometric="minisblack",
-                    description=desc_first if z_out == 0 else None,
-                    metadata=None,
-                )
-                del slice_out
-
-                # 仅在关键里程碑打印进度，避免刷屏
-                if z_out == z_dim - 1 or (z_dim >= 12 and (z_out + 1) % max(1, z_dim // 5) == 0):
-                    elapsed = time.perf_counter() - t_stream0
-                    eta = (elapsed / (z_out + 1)) * (z_dim - 1 - z_out)
-                    _emit(
-                        f"  进度 {z_out + 1}/{z_dim} 层（已用 {elapsed:.1f}s，预计剩余 {eta:.1f}s）"
+                    canvas_f, weight_map = assemble_tiles_stitch(
+                        eq_z,
+                        pos_xy_shifted,
+                        feather_fraction=feather_fraction,
+                        mode=resolved_blend_mode,
+                        pyramid_levels=pyramid_levels,
+                        tile_weights=tile_weights_z if align_z else None,
+                        device=device,
                     )
+                    del eq_z, corr_z
+
+                    covered = weight_map > 1e-6
+                    if pedestal_scalar > 0.0:
+                        canvas_f = np.where(covered, canvas_f + pedestal_scalar, canvas_f)
+                    if use_median_fill and not bool(covered.all()):
+                        bg_fill = float(np.median(canvas_f[covered])) if bool(covered.any()) else 0.0
+                        canvas_f = np.where(covered, canvas_f, bg_fill)
+
+                    cropped = canvas_f[y0:y1, x0:x1]
+                    del canvas_f, weight_map, covered
+
+                    slice_out = _cast_slice_for_write(
+                        cropped, orig_dtype, output_dtype, ri_to_uint16=apply_ri_u16
+                    )
+                    del cropped
+
+                    if z_out == preview_z:
+                        preview_slice_2d = _downsample_for_preview(slice_out, max_side=2048)
+
+                    tw.write(
+                        slice_out,
+                        photometric="minisblack",
+                        description=desc_first if z_out == 0 else None,
+                        metadata=None,
+                    )
+                    del slice_out
+
+                    if z_out == z_dim - 1 or (z_dim >= 12 and (z_out + 1) % max(1, z_dim // 5) == 0):
+                        elapsed = time.perf_counter() - t_stream0
+                        eta = (elapsed / (z_out + 1)) * (z_dim - 1 - z_out)
+                        _emit(f"  进度 {z_out + 1}/{z_dim} 层（已用 {elapsed:.1f}s，预计剩余 {eta:.1f}s）")
+
+        # 原子替换前核验临时 TIFF 写入页数完整无截断
+        with tifffile.TiffFile(str(tmp_path)) as verify_tf:
+            written_pages = len(verify_tf.pages)
+            if written_pages != z_dim:
+                raise OSError(f"流式写入校验失败：期望 {z_dim} 页，实际写入 {written_pages} 页")
+        os.replace(str(tmp_path), str(out_path))
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
     t_stream = time.perf_counter() - t_stream0
     t_total = time.perf_counter() - t_total_0
@@ -904,6 +1137,7 @@ def run_streaming_3d_stitching(
             "bigtiff": bool(use_bigtiff),
             "ri_to_uint16": bool(apply_ri_u16),
             "focus_z_slab": [int(reg_z_start), int(reg_z_end)],
+            "focus_slab_uniform_fallback": bool(focus_uniform_fallback),
             "preview_z_index": int(preview_z),
             "max_shift_px_used": float(resolved_max_shift),
             "timing_seconds": {

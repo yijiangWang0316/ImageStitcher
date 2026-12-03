@@ -894,9 +894,9 @@ def score_scan_topology(
             return np.asarray(arr[z_indices], dtype=np.float32)
         return np.asarray(arr, dtype=np.float32)[None, :, :]
 
-    # 视野边长超过 max_eval_dim 时做等比例区域降采样，大幅缩短 3x3 以上大图的拓扑搜索耗时
+    # 视野边长超过 max_eval_dim（且 max_eval_dim > 0）时做等比例区域降采样，缩短 3x3 以上大图拓扑搜索耗时
     max_hw = max(h, w)
-    if max_hw > max_eval_dim:
+    if max_eval_dim > 0 and max_hw > max_eval_dim:
         scale = float(max_eval_dim) / float(max_hw)
         dh = max(32, int(round(h * scale)))
         dw = max(32, int(round(w * scale)))
@@ -939,6 +939,74 @@ def score_scan_topology(
             )
             scores.append(sc)
     return float(np.mean(scores)) if scores else 0.0
+
+
+def resolve_auto_scan_order(
+    tiles: list[np.ndarray] | np.ndarray,
+    grid_shape: tuple[int, int],
+    tile_hw: tuple[int, int],
+    *,
+    overlap: float | tuple[float, float],
+    step_hw: tuple[float, float] | None,
+    modality: str,
+    max_shift_px: float,
+    device: str = "cpu",
+    max_eval_dim: int = 512,
+) -> tuple[str, np.ndarray, dict[str, object]]:
+    """自动判别光栅/蛇形/逆顺螺旋扫描顺序：先快速降采样初筛，低分或近似打平时自动回退全分辨率复核。"""
+    from .grid_layout import build_nominal_grid_positions
+
+    candidates = (
+        ("raster", "snake", "spiral_ccw", "spiral_cw")
+        if (grid_shape[0] >= 3 or grid_shape[1] >= 3)
+        else ("raster", "snake")
+    )
+
+    def _eval_candidates(eval_dim: int) -> tuple[str, np.ndarray, dict[str, float]]:
+        best_order = "raster"
+        best_score = -1.0
+        best_xy: np.ndarray | None = None
+        cand_scores: dict[str, float] = {}
+        for cand in candidates:
+            pos_c = build_nominal_grid_positions(
+                grid_shape, tile_hw, overlap=overlap, scan_order=cand, step_hw=step_hw
+            )
+            sc_c = score_scan_topology(
+                tiles,
+                pos_c,
+                modality=modality,
+                max_shift_px=max_shift_px,
+                device=device,
+                max_eval_dim=eval_dim,
+            )
+            cand_scores[cand] = sc_c
+            if sc_c > best_score:
+                best_score = sc_c
+                best_order = cand
+                best_xy = pos_c
+        assert best_xy is not None
+        return best_order, best_xy, cand_scores
+
+    best_order, best_xy, cand_scores = _eval_candidates(max_eval_dim)
+    sorted_vals = sorted(cand_scores.values(), reverse=True)
+    top1 = sorted_vals[0] if sorted_vals else 0.0
+    top2 = sorted_vals[1] if len(sorted_vals) > 1 else 0.0
+    refined_full_res = False
+
+    # 当降采样后各候选得分普遍偏低或前两名接近/打平时（例如细纹理在 512px 下采样被抹平），
+    # 自动以全分辨率重新复核全部候选拓扑，避免误选顺序。
+    if max_eval_dim > 0 and max(tile_hw[0], tile_hw[1]) > max_eval_dim and (top1 < 0.25 or (top1 - top2) < 0.05):
+        best_order, best_xy, cand_scores = _eval_candidates(0)
+        refined_full_res = True
+
+    info: dict[str, object] = {
+        "resolved_scan_order": best_order,
+        "raster_score": cand_scores.get("raster", 0.0),
+        "snake_score": cand_scores.get("snake", 0.0),
+        "candidate_scores": cand_scores,
+        "full_res_rechecked": refined_full_res,
+    }
+    return best_order, best_xy, info
 
 
 def register_overlapping_tiles(
