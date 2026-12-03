@@ -448,13 +448,17 @@ def estimate_vignetting_from_overlaps(
     modality: str = "fluorescence",
     normalization: str = "peak",
     bounds: tuple[float, float] = (0.35, 1.25),
+    include_linear_tilt: bool = False,
 ) -> VignettingProfile:
-    """阶段 3.5 重叠区对数比值暗角精确求解器（完全消除细胞分布占据率偏差）。
+    """阶段 3.5 重叠区对数比值暗角精确求解器（完全消除生物样本宏观亮度与占据率偏差）。
 
     在已配准的任意相邻重叠区中，同一物理点 p 处的未知样本荧光 F(p) 在两视野比值中严格相消：
         log I_i(p) - log I_j(p) = d_ij + [Phi(u_i, v_i) - Phi(u_j, v_j)] @ c
-    通过加权 Schur 中心化消去每对视野的曝光差 d_ij 后，使用偶函数基底与 Huber IRLS 即可将
-    零背景稀疏样本上的 2.2x 暗角恢复至 <1% RMS，且在无暗角平坦共聚焦数据上保持 ~1.00。
+    1. 偶对称项 [r^2, u^2-v^2, 2uv, r^4] 通过逐对加权 Schur 中心化消去曝光差 d_ij 后以 Huber IRLS 求解，
+       对任意逐视野随机曝光跳变完全免疫。
+    2. 当 `include_linear_tilt=True` 且横/纵向重叠边数量充足（>= 4 对）时，在去除偶对称暗角后的
+       每对中位数残差上采用经验贝叶斯收缩估计光学光源偏心斜坡 (c_u, c_v)：系统性宽场灯源倾斜
+       跨所有边同号一致被完整保留，而随机逐视野曝光涨落自动收缩至 0。
     """
     planes = [_project_lateral(t) for t in tiles]
     n_tiles = len(planes)
@@ -484,6 +488,7 @@ def estimate_vignetting_from_overlaps(
     rows_coords: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
     rows_y: list[np.ndarray] = []
     rows_pair: list[np.ndarray] = []
+    pair_deltas: list[tuple[float, float]] = []
     pair_idx = 0
 
     for i in range(n_tiles):
@@ -512,6 +517,7 @@ def estimate_vignetting_from_overlaps(
             rows_coords.append((gi[fg], gj[fg], yj[fg], xj[fg]))
             rows_y.append(np.log(vi[fg] / vj[fg]))
             rows_pair.append(np.full(int(fg.sum()), pair_idx, dtype=np.int32))
+            pair_deltas.append((dy, dx))
             pair_idx += 1
 
     ones = np.ones((h, w), dtype=np.float32)
@@ -586,10 +592,42 @@ def estimate_vignetting_from_overlaps(
             coeffs[1] *= scale_a
             coeffs[2] *= scale_a
 
+    # 可选经验贝叶斯光源偏心斜坡估计：在去除偶对称暗角后的每对重叠边中位数残差上独立估计 (c_u, c_v)
+    c_u, c_v = 0.0, 0.0
+    if include_linear_tilt and not is_circular:
+        cu_samples: list[float] = []
+        cv_samples: list[float] = []
+        for p in range(pair_idx):
+            m = p_all == p
+            dy_p, dx_p = pair_deltas[p]
+            du_p = dy_p / rad
+            dv_p = dx_p / rad
+            pair_med = float(np.median(y_all[m] - phi_all[m] @ coeffs))
+            if abs(du_p) > 1.5 * abs(dv_p) and abs(du_p) > 0.15:
+                cu_samples.append(pair_med / du_p)
+            elif abs(dv_p) > 1.5 * abs(du_p) and abs(dv_p) > 0.15:
+                cv_samples.append(pair_med / dv_p)
+        if len(cu_samples) >= 4:
+            arr_u = np.asarray(cu_samples, dtype=np.float64)
+            mu = float(np.median(arr_u))
+            mad_u = float(np.median(np.abs(arr_u - mu))) * 1.4826
+            se_u = max(mad_u / np.sqrt(len(arr_u)), 0.005)
+            shrink_u = (mu * mu) / (mu * mu + (2.0 * se_u) ** 2)
+            c_u = float(np.clip(shrink_u * mu, -0.35, 0.35))
+        if len(cv_samples) >= 4:
+            arr_v = np.asarray(cv_samples, dtype=np.float64)
+            mv = float(np.median(arr_v))
+            mad_v = float(np.median(np.abs(arr_v - mv))) * 1.4826
+            se_v = max(mad_v / np.sqrt(len(arr_v)), 0.005)
+            shrink_v = (mv * mv) / (mv * mv + (2.0 * se_v) ** 2)
+            c_v = float(np.clip(shrink_v * mv, -0.35, 0.35))
+
     fy, fx = np.mgrid[0:64, 0:64].astype(np.float64)
     fy_full = fy * (h - 1.0) / 63.0
     fx_full = fx * (w - 1.0) / 63.0
-    log_s64 = (_feat(fy_full.ravel(), fx_full.ravel(), use_r4) @ coeffs).reshape(64, 64)
+    fu = (fy_full - yc) / rad
+    fv = (fx_full - xc) / rad
+    log_s64 = (_feat(fy_full.ravel(), fx_full.ravel(), use_r4) @ coeffs).reshape(64, 64) + c_u * fu + c_v * fv
     s64 = np.exp(np.clip(log_s64 - float(log_s64.max()), -2.0, 0.5)).astype(np.float32)
     raw_shading = cv2.resize(s64, (w, h), interpolation=cv2.INTER_CUBIC)
     ref = max(float(np.max(raw_shading) if normalization == "peak" else np.mean(raw_shading)), 1e-6)
@@ -608,11 +646,12 @@ def estimate_vignetting_from_overlaps(
         peak_to_corner=_peak_to_corner(shading),
         diagnostics={
             "source": "overlap_ratios",
-            "sparse_dark_bg": True,
+            "sparse_dark_bg": not include_linear_tilt,
             "overlap_pairs": int(pair_idx),
             "overlap_fg_pixels": int(y_all.size),
             "used_quartic": bool(use_r4),
             "dark_scalar": float(np.mean(df)),
+            "linear_tilt_uv": [float(c_u), float(c_v)],
             "poly_coeffs": [float(c) for c in coeffs],
         },
     )
@@ -625,17 +664,66 @@ def estimate_additive_bowl_from_overlaps(
     modality: str = "quantitative_phase",
     normalization: str = "mean",
 ) -> VignettingProfile:
-    """阶段 3.5 无标记定量相位/折射率重叠区差分偶基底加性碗面求解器。
+    """阶段 3.5 无标记定量相位/折射率加性光学碗面精修求解器。
 
-    利用相邻已配准视野的重叠区差分方程：
-        I_i(p) - I_j(p) = d_ij + [Phi_even(u_i, v_i) - Phi_even(u_j, v_j)] @ c
-    同一物理位置的真实生物折射率 n(p) 精确相消，仅保留偶对称项 [r^2, u^2 - v^2, 2uv, r^4]
-    （严格避免线性倾斜项 u, v 与常数偏置 d_ij 的规范简并），即使致密生物组织仅占据部分视野
-    也能无偏恢复真实光学缺锥碗面。
+    按拼图规模自适应选择物理最优的无偏估计器：
+    - 大网格多视野（`n_tiles >= 12`，如 4×4 ~ 8×6 全脑/整片 ODT 扫描）：采用中心反演偶对称
+      非参数二维中位数碗面 `0.5 * (M(u, v) + M(-u, -v))`。多视野中位数自动平均掉局部细胞，
+      中心反演严格消去样本宏观线性梯度，同时完整保留平底 + 高阶 `r^4/r^6`/矩形边卷曲特征，
+      避免窄重叠带纯二次抛物线向视野中心过度外推产生虚假亮斑。
+    - 中小网格（`n_tiles < 12`，如 2×2 / 3×3 类器官）：采用相邻重叠区差分偶基底求解器
+      `I_i(p) - I_j(p) = d_ij + [Phi_even(u_i, v_i) - Phi_even(u_j, v_j)] @ c`，
+      彻底避免大块生物组织偏向少数视野的中位数。
     """
     planes = [_project_lateral(t) for t in tiles]
     n_tiles = len(planes)
     h, w = planes[0].shape
+    ones = np.ones((h, w), dtype=np.float32)
+    zeros = np.zeros((h, w), dtype=np.float32)
+
+    # 大网格（>= 12 视野）：中心反演偶对称非参数平滑中位数碗面（精准刻画平底+高阶边卷曲）
+    if n_tiles >= 12:
+        ds_h = min(h, 128)
+        ds_w = min(w, 128)
+        ds_stack = np.stack(
+            [
+                cv2.resize(
+                    (p - float(np.median(p))).astype(np.float32),
+                    (ds_w, ds_h),
+                    interpolation=cv2.INTER_AREA,
+                )
+                for p in planes
+            ],
+            axis=0,
+        )
+        emp_ds = np.median(ds_stack, axis=0).astype(np.float32)
+        even_ds = 0.5 * (emp_ds + emp_ds[::-1, ::-1])
+        sigma_ds = max(1.5, float(min(ds_h, ds_w)) / 42.0)
+        smooth_ds = gaussian_filter(even_ds, sigma=sigma_ds, mode="nearest").astype(np.float32)
+        smooth_ds -= float(np.mean(smooth_ds))
+        bowl_full = (
+            cv2.resize(smooth_ds, (w, h), interpolation=cv2.INTER_CUBIC)
+            if (ds_h != h or ds_w != w)
+            else smooth_ds
+        )
+        bowl_full = (bowl_full - float(np.mean(bowl_full))).astype(np.float32)
+        return VignettingProfile(
+            shading=ones,
+            dark_offset=zeros,
+            additive_background=bowl_full,
+            correction_kind="additive",
+            mode="additive_centrosymmetric_median",
+            modality=modality,
+            normalization=normalization,
+            peak_to_corner=1.0,
+            diagnostics={
+                "source": "centrosymmetric_median",
+                "n_tiles": int(n_tiles),
+                "bowl_ptp": float(np.ptp(bowl_full)),
+                "bowl_std": float(np.std(bowl_full)),
+            },
+        )
+
     pos = np.asarray(positions_yx, dtype=np.float64)
     if pos.shape[1] == 3:
         pos = pos[:, 1:3]
@@ -682,8 +770,6 @@ def estimate_additive_bowl_from_overlaps(
             rows_pair.append(np.full(diff.size, pair_idx, dtype=np.int32))
             pair_idx += 1
 
-    ones = np.ones((h, w), dtype=np.float32)
-    zeros = np.zeros((h, w), dtype=np.float32)
     if pair_idx == 0:
         return VignettingProfile(
             shading=ones,

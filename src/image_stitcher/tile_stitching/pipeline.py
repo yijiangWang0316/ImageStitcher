@@ -260,14 +260,15 @@ def run_tile_stitching(
         clipped_links = pose.clipped_links
         pose_diag = pose.diagnostics
 
-        # 阶段 3.5：利用刚求解出的亚像素重叠几何，对暗背景稀疏荧光与无标记定量相位做样本无关平场/碗面精修
+        # 阶段 3.5：利用刚求解出的亚像素重叠几何，对荧光暗角与无标记定量相位加性碗面做样本无关精修
+        # （宽场连续背景大拼图开启经验贝叶斯线性灯源偏心斜坡估计，避免宏观组织亮度梯度污染平场）
         if (
             resolved_modality == MODALITY_FLUORESCENCE
-            and bool(vig_profile.diagnostics.get("sparse_dark_bg", False))
             and flat_field is None
             and vignetting_mode != "none"
             and sum(1 for lk in links if lk.valid) >= 2
         ):
+            is_sparse_bg = bool(vig_profile.diagnostics.get("sparse_dark_bg", False))
             vig_profile = estimate_vignetting_from_overlaps(
                 tile_list,
                 opt_positions,
@@ -276,6 +277,7 @@ def run_tile_stitching(
                 modality=resolved_modality,
                 normalization=shading_normalization,
                 bounds=shading_bounds,
+                include_linear_tilt=(not is_sparse_bg),
             )
             # 先释放旧副本再重新校正，避免两份大三维体同时驻留主内存
             del corrected_tiles
