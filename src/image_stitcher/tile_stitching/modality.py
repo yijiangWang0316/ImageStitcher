@@ -101,6 +101,30 @@ def get_modality_policy(modality: str) -> ModalityPolicy:
     return MODALITY_POLICIES[modality]
 
 
+def resolve_blend_mode(
+    blend_mode: str,
+    modality: str,
+    *,
+    n_tiles: int = 1,
+    is_sparse_bg: bool = False,
+) -> str:
+    """将 `blend_mode="auto"` 按成像模态与网格规模解析为具体融合策略。
+
+    显式指定的具体融合模式始终原样保留；仅在 `blend_mode="auto"` 时生效：
+    - 无标记定量相位 / 折射率（3D PGT / ODT）-> `poisson`（消除缺锥晕轮马赫带并保锐度）；
+    - 透射明场 -> `overlap_cosine`（按实际重叠宽度自适应余弦淡入淡出）；
+    - 荧光显微：
+      - 大规模连续背景宽场拼图（`n_tiles >= 12` 且非稀疏暗背景）-> `poisson`（抑制大组织宏观慢变残余条纹）；
+      - 共聚焦 / STED 稀疏暗背景或中小规模宽场拼图 -> `feather`（边界平滑、无零底振铃且耗时低）。
+    """
+    if blend_mode != "auto":
+        return blend_mode
+    policy = get_modality_policy(modality)
+    if modality == MODALITY_FLUORESCENCE and (not is_sparse_bg) and int(n_tiles) >= 12:
+        return "poisson"
+    return policy.recommended_blend_mode
+
+
 def _project_tile_for_modality(tile: np.ndarray) -> np.ndarray:
     """将 2D (Y, X) 或 3D (Z, Y, X) 视野投影为横向二维均值图，用于快速统计强度分布。"""
     arr = np.asarray(tile, dtype=np.float32)

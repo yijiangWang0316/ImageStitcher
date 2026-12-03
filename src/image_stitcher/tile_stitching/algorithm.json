@@ -204,9 +204,10 @@
       "type": "string",
       "default": "feather",
       "label": "接缝融合模式",
-      "description": "feather 为升余弦羽化，overlap_cosine 为重叠带自适应交叉淡入淡出，multiband 为多频段拉普拉斯金字塔融合，poisson 为幺正傅里叶亚像素移位 + 能量守恒 C2 梯度域屏蔽泊松无缝融合（消除无标记 3D PGT/定量相位缺锥晕轮马赫带、1-px 切缝线与噪声方差跳变），linear 为线性斜坡，overwrite 为硬覆盖。",
+      "description": "auto 按成像模态与网格规模自动选择最优融合模式；feather 为升余弦羽化，overlap_cosine 为重叠带自适应交叉淡入淡出，multiband 为多频段拉普拉斯金字塔融合，poisson 为幺正傅里叶亚像素移位 + 能量守恒 C2 梯度域屏蔽泊松无缝融合，linear 为线性斜坡，overwrite 为硬覆盖。",
       "exposure": "basic",
       "enum": [
+        "auto",
         "feather",
         "overlap_cosine",
         "linear",

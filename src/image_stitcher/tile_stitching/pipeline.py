@@ -36,6 +36,7 @@ from .modality import (
     MODALITY_QUANTITATIVE_PHASE,
     detect_imaging_modality,
     get_modality_policy,
+    resolve_blend_mode,
 )
 from .photometry_equalizer import apply_photometry, equalize_photometry
 from .pose_optimization import optimize_pose_graph
@@ -340,11 +341,17 @@ def run_tile_stitching(
         phot_mode_used = "none"
 
     # 阶段 5：GPU/CPU 2D/3D 亚像素接缝融合
+    resolved_blend_mode = resolve_blend_mode(
+        blend_mode,
+        resolved_modality,
+        n_tiles=n_tiles,
+        is_sparse_bg=bool(vig_profile.diagnostics.get("sparse_dark_bg", False)),
+    )
     canvas_float, weight_map = assemble_tiles_stitch(
         equalized_tiles,
         opt_positions,
         feather_fraction=feather_fraction,
-        mode=blend_mode,
+        mode=resolved_blend_mode,
         pyramid_levels=pyramid_levels,
         device=device,
     )
@@ -414,7 +421,8 @@ def run_tile_stitching(
             "gains": gains.copy(),
             "offsets": offsets.copy(),
             "photometry_mode": phot_mode_used,
-            "blend_mode": blend_mode,
+            "blend_mode": resolved_blend_mode,
+            "requested_blend_mode": blend_mode,
             "vignetting_mode": vig_profile.mode,
             "vignetting_kind": vig_profile.correction_kind,
             "shading": vig_profile.shading.copy(),

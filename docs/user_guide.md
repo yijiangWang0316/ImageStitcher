@@ -1,26 +1,27 @@
 # ImageStitcher 使用手册
 
-这份手册面向日常使用本工具处理显微镜数据的同学和工程师，直接告诉你：**手头的数据该配哪几个参数、命令怎么敲、跑完怎么判断好坏、遇到异常怎么排查。**
+这份手册面向日常使用本工具处理显微镜数据的同学和工程师，直接告诉你：**手头不管是什么模态、多大尺寸的数据，命令怎么敲、Python 怎么调、跑完怎么看结果、遇到异常怎么排查。**
 
 ---
 
-## 1. 按数据场景选参数（速查表）
+## 1. 默认自动策略（绝大多数时候不用背参数）
 
-绝大多数参数保持默认即可，日常真正需要留意的只有下面 4 个：
+从目录直接推理时，下面这些开关默认全部设为 `auto`，程序会自己根据图像内容和体积挑最稳的方案：
 
-| 你的数据场景 | `modality` | `scan_order` | `blend_mode` | 其他建议参数 |
+| 你的数据场景 | 模态自动识别 | 默认融合模式 (`--blend auto`) | 运行引擎 (`--streaming auto`) | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| **无标记 3D PGT / ODT（折射率体）** | `auto`（或 `quantitative_phase`） | `auto` | **`poisson`** | 若单视野边缘有断层重建卷绕伪影，加 `--border-crop 144` 或 `288` |
-| **宽场荧光（2D / 3D）** | `auto`（或 `fluorescence`） | `auto` | `feather` | 暗角严重时默认 `polynomial` 已够用；若有空场参考图可在 Python 中传 `flat_field` |
-| **共聚焦 / STED 荧光（黑底稀疏）** | `auto`（或 `fluorescence`） | `auto`（Abberior 常为 `spiral_ccw`） | `feather` 或 `multiband` | 无需手动关暗角，程序检测到零背景会自动用重叠区比值稳健精修 |
-| **透射明场（灰度 2D / 3D）** | `auto`（或 `brightfield`） | `auto` | `overlap_cosine` | 若有空白载玻片平场图，强烈建议在 Python 接口传入 `flat_field` |
-| **只剩一张拼好的旧图、满屏方格暗角** | 不适用 | 不适用 | 不适用 | 直接用 `--mode remove-seams` 盲消除 |
+| **2D 透射明场**（TIFF / PNG / JPG / BMP） | `brightfield` | `overlap_cosine` | 内存高速模式 | 彩色相机存出来的 3 通道灰度 PNG/TIFF 会自动转单通道灰度 |
+| **2D 荧光**（宽场 / 共聚焦） | `fluorescence` | 中小网格 `feather`；`>=12` 块连续宽场 `poisson` | 内存高速模式 | 自动区分连续漫反射背景与稀疏零背景 |
+| **3D 荧光**（小卷，如 3×3） | `fluorescence` | 共聚焦 `feather`；大宽场 `poisson` | 内存高速模式 | 自动做三维 XY+Z 配准与轴向对齐 |
+| **3D 荧光 / 3D PGT 大体栈**（如 8×6 × 46 层，> 1.5 GB） | 自动识别 | `poisson`（稀疏共聚焦仍为 `feather`） | **低内存磁盘流式 3D** | 自动找最清晰在焦 Z 块配准，再逐层写 ImageJ BigTIFF |
+| **无标记 3D PGT / ODT**（折射率体） | `quantitative_phase` | `poisson` | 按体积自动切换 | 保留原始 float32 RI 标尺；如需兼容旧软件可用 `--ri-uint16` |
+| **只剩一张拼好的旧图、满屏暗角方格** | 不适用 | 不适用 | 单图模式 | 用 `--mode remove-seams` 盲消除 |
 
 ---
 
-## 2. 命令行用法
+## 2. 命令行用法（直接复制改路径就能跑）
 
-在仓库根目录执行 `inference.py`（无需额外配置环境变量）：
+在仓库根目录用 `python inference.py` 运行（如果已 `pip install -e .`，也可直接敲 `image-stitcher` 或 `python -m image_stitcher`）。
 
 ### 2.1 检查环境与显卡状态
 
@@ -28,40 +29,83 @@
 python inference.py --check
 ```
 
-正常情况下会输出 Python / PyTorch 版本、识别到的 GPU 型号，以及 `tile_stitching` 和 `mosaic_seam_removal` 两个已注册模块。
+正常会打印 Python / PyTorch 版本、GPU 型号，以及已注册的两个算法模块。不传 `--device` 时默认是 `auto`：有 NVIDIA 显卡就自动用 `cuda:0`，没有显卡就自动切 `cpu`。
 
-### 2.2 拼接一个目录里的 2D / 3D TIFF 视野
+### 2.2 场景一：普通文件夹（没有 `stitch_context.json`）
 
-```bash
-# 示例 1：拼接无标记 3D PGT 目录（如果目录内有 stitch_context.json，会自动读取行列、重叠率与裁边）
-python inference.py "D:\data\NC\3D PGT" "D:\out\nc_poisson.tif" \
-  --scan-order auto \
-  --blend poisson \
-  --device cuda:0
-
-# 示例 2：手动指定 3x3 网格、20% 重叠率的共聚焦荧光数据
-python inference.py "D:\data\confocal_3x3" "D:\out\confocal_stitched.tif" \
-  --rows 3 --cols 3 --overlap 0.20 \
-  --scan-order auto \
-  --blend feather \
-  --device cuda:0
-```
-
-程序会自动按文件名里的数字自然排序（比如 `tile_2.tif` 排在 `tile_10.tif` 前面）。跑完后除了输出主 TIFF 文件，还会在同目录生成一个同名的 `.stitch_report.json`，记录本次耗时、配准指标和每个视野的最终坐标。
-
-### 2.3 对单张已拼接大图做盲去缝
+适合 2D 明场、2D 荧光、3D 荧光或从其他显微镜导出的纯图像文件夹：
 
 ```bash
-python inference.py --mode remove-seams "D:\data\old_mosaic.png" "D:\out\healed.png" --device cuda:0
+# 最简写法：只要目录里放着一组视野图（TIFF 或 PNG/JPG/BMP），直接传目录就行
+# 若网格不是近似正方形，或重叠率不是默认 15%，补上 --rows / --cols / --overlap
+python inference.py "D:\data\2d_brightfield_3x4" --rows 3 --cols 4 --overlap 0.20
+
+# 指定输出文件位置（不指定时默认输出到 <输入目录>/ImageStitcher_output/）
+python inference.py "D:\data\confocal_3x3" -o "D:\out\confocal_stitched.tif" \
+  --rows 3 --cols 3 --overlap 0.20
 ```
 
-支持 `.tif` / `.tiff` / `.png` / `.jpg`。默认自动剥掉查看器留下的纯黑外框并检测单视野周期。
+### 2.3 场景二：仪器采集目录（带 `stitch_context.json`，含单通道或双模态）
+
+当目录（或上级目录）里带有仪器保存的 `stitch_context.json` 时，行列数、标称重叠率、预裁边宽度和 Z 层间距都会自动读取：
+
+```bash
+# 方式 A：直接指定单个通道子目录
+python inference.py "D:\data\BRAIN stitch\3D PGT" -o "D:\out\brain_pgt.tif"
+
+# 方式 B：直接传采集根目录，并用 --channel 指定其中一个通道
+python inference.py "D:\data\BRAIN stitch" --channel "488nm" -o "D:\out\brain_488nm.tif"
+
+# 方式 C：一次把根目录下全部通道逐一拼完（结果统一保存到输出目录）
+python inference.py "D:\data\BRAIN stitch" --channel all -o "D:\out\brain_all"
+
+# 如希望 3D PGT 按 (RI - 1.0) * 65535 导出 uint16（兼容常见 ODT 查看软件），加上 --ri-uint16
+# 注：--channel all --ri-uint16 只会对浮点定量相位通道生效，不会误伤荧光通道
+python inference.py "D:\data\BRAIN stitch" --channel all --ri-uint16 -o "D:\out\brain_all"
+```
+
+### 2.4 场景三：几十 GB 的大 3D 拼图控制内存
+
+默认 `--streaming auto` 且 `--ram-budget-gb 1.5`：只要展开后的 float32 体栈体积超过 `1.5 GB`，程序会自动启用**低内存磁盘流式 3D 引擎**：
+1. 快速扫描若干代表视野，自动挑出最清晰的一段连续在焦 Z 块（默认 11 层，可用 `--max-reg-slices` 调整），**不会写死层号**；
+2. 仅把这 11 层载入内存，完成模态识别、3D XY+Z 配准、全局位姿平差和重叠区平场/碗面精修；
+3. 释放配准块，用 2 层滑动缓存逐层从磁盘读取、融合并直接写入 ImageJ 兼容 TIFF（超过 `3 GB` 自动切 `BigTIFF`）。
+
+如果你想手动干预（例如小卷也想测流式，或大内存机器想强行全载入内存）：
+
+```bash
+# 强制走低内存磁盘流式（并把配准在焦块调成 15 层）
+python inference.py "D:\data\big_3d_stack" --streaming always --max-reg-slices 15
+
+# 强制走内存模式
+python inference.py "D:\data\small_3d_stack" --streaming never
+```
+
+### 2.5 场景四：对单张已拼接大图做盲去缝
+
+```bash
+python inference.py --mode remove-seams "D:\data\old_mosaic.png" -o "D:\out\healed.png"
+```
+
+支持 `.tif` / `.tiff` / `.png` / `.jpg` / `.bmp`。省略 `-o` 时会自动在原图同目录生成 `*_healed.png`。
 
 ---
 
 ## 3. Python 代码调用
 
-### 3.1 基础拼接（传入数组列表）
+### 3.1 最常用：直接拼一个目录（小图 / 30 GB 大图通用）
+
+```python
+from image_stitcher import stitch_directory
+
+# 不传输出路径时，自动写入 <目录>/ImageStitcher_output/，并生成预览 PNG 与 JSON 报告
+res = stitch_directory("D:/data/sample_tiles", overlap=0.20)
+print(res["summary_text"])
+```
+
+对于小图（内存模式），拼接好的数组直接就在 `res["outputs"]["image"]` 里；对于超大 3D 磁盘流式模式，主结果已直接落盘到 `res["summary"]["output_tif"]`（`res["outputs"]["image"]` 为 `None`，避免撑爆内存）。
+
+### 3.2 数组级调用（数据已经在内存里）
 
 ```python
 import tifffile
@@ -75,37 +119,37 @@ res = stitch_tiles(
     overlap=0.25,
     scan_order="auto",
     modality="auto",
-    border_crop_px=0,       # 3D PGT / ODT 可按需填 144 或 288
-    blend_mode="poisson",   # 荧光常用 "feather"，无标记推荐 "poisson"
+    border_crop_px=0,       # 3D PGT / ODT 若四边有断层卷绕伪影可填 134 / 144 / 288
+    blend_mode="auto",      # 按模态自动选型，也可显式填 "feather" / "poisson" / "overlap_cosine"
     crop_to_valid=True,     # 自动裁掉载物台微倾留下的边缘小三角缺口
     device="cuda:0",
 )
 
 stitched = res["outputs"]["image"]
 tifffile.imwrite("stitched.tif", stitched, imagej=(stitched.ndim == 3))
-print("配准汇总指标：", res["scalars"])
 ```
 
-### 3.2 多通道共聚焦怎么保证通道严格对齐？
+### 3.3 多通道共聚焦怎么保证通道严格对齐？
 
-如果同一组视野拍了红/蓝两个荧光通道，想让两通道一个像素都不错位，先用结构更清晰的主通道跑一遍完整拼接，然后把算出来的 `positions` 直接喂给第二通道并关闭重复配准：
+如果同一组视野拍了两个荧光通道，先用结构更清晰的主通道跑一遍完整拼接，再把求出的 `positions` 直接传给副通道并设 `register=False`（`stitch_tiles` 和 `stitch_directory` 都支持 `positions` + `register=False`）：
 
 ```python
-# 1. 主通道（如 SiR）做完整配准与拼接
-res_ch1 = stitch_tiles(
-    tiles_ch1, grid_shape=(3, 3), overlap=0.20, scan_order="auto", blend_mode="feather", device="cuda:0"
-)
+# 1. 主通道完整配准与拼接
+res_ch1 = stitch_directory("D:/data/ch1_SiR", "D:/out/ch1.tif", grid_shape=(3, 3), overlap=0.20)
 solved_positions = res_ch1["diagnostics"]["positions"]
 
-# 2. 副通道（如 DAPI）直接复用主通道坐标，只做本通道自己的平场、光度均衡与融合
-res_ch2 = stitch_tiles(
-    tiles_ch2, positions=solved_positions, register=False, blend_mode="feather", device="cuda:0"
+# 2. 副通道直接复用主通道坐标，只做本通道的平场、光度均衡与融合
+res_ch2 = stitch_directory(
+    "D:/data/ch2_DAPI",
+    "D:/out/ch2.tif",
+    positions=solved_positions,
+    register=False,
 )
 ```
 
-### 3.3 带空场/暗场参考帧的手动平场校准
+### 3.4 带空场 / 暗场参考帧的手动平场校准
 
-如果实验时顺手拍了空白平场图（`flat_field`）或盖镜头暗场图（`dark_field`），直接传进去会比盲估更准：
+如果实验时顺手拍了空白平场图（`flat_field`）或盖镜头暗场图（`dark_field`），直接传给 `stitch_tiles` 会比盲估更稳：
 
 ```python
 res = stitch_tiles(
@@ -121,32 +165,34 @@ res = stitch_tiles(
 
 ---
 
-## 4. 怎么看输出报告判断拼得好不好？
+## 4. 跑完后怎么看结果好不好？
 
-无论是命令行生成的 `.stitch_report.json`，还是 Python 返回的 `res["scalars"]` 与 `res["diagnostics"]`，重点盯住下面 5 个数就够了：
+每次目录拼接结束后，除了主输出 `.tif`，默认还会生成两份顺手的小文件：
+- **`*_preview.png`**：自动对比度拉伸、长边不超过 `2048 px` 的 8 位快速预览图（3D 数据取在焦中央层），双击就能先一眼确认有没有错位或拼缝，不用先去 Fiji 里苦等打开几 GB 的 BigTIFF（不需要可加 `--no-preview`）；
+- **`*.stitch_report.json`**：完整的配准指标、每个视野坐标与自检记录（不需要可加 `--no-report`）。
 
-| 指标字段 | 含义 | 健康参考范围 |
+同时终端会直接打印一段人话汇总，重点盯住 **“配准自检”** 这一行即可：
+
+| 指标 | 含义 | 健康参考范围 |
 | :--- | :--- | :--- |
-| `registered_pairs` | 成功通过双重校验的相邻重叠边数量 | 2×2 网格满配是 `4` 对，3×3 满配是 `12` 对；除非角落纯黑无细胞，否则应尽量接近满配 |
-| `mean_rbncc` | 所有有效边的平均正则化互相关 | `> 0.40` 非常稳；稀疏共聚焦 `0.30~0.55` 属正常；若 `< 0.15` 需排查扫描顺序或重叠率 |
-| `loop_residual_rms_xy` | 全局闭环平面残差（像素） | 理想 `< 0.5 px`，大视野共聚焦 `< 1.2 px`；若突然飙到 `> 3 px` 说明某条边错配或存在旋转畸变 |
-| `loop_residual_rms_z` | 三维轴向闭环残差（层） | 理想 `< 0.25 层` |
-| `diagnostics["modality"]` | 实际识别并生效的成像模态 | 确认是不是你的真实模态（如无标记 RI 应显示 `quantitative_phase`） |
+| `状态 [OK / WARN]` | 自动质检总评 | `OK` 表示配准连通、相关度与闭环误差均正常；出现 `WARN` 时下方会直接给出排查提示 |
+| `有效边` | 通过双重校验的相邻重叠边数量 | 2×2 满配 `4`、3×3 满配 `12`、8×6 满配 `82`；纯黑无样本的角落少几条属正常 |
+| `连通分量` | 有效边把全部视野连成了几块 | 理想只有一个主分量（如 `[48]`）；允许个别纯黑角单飞（如 `[47, 1]`）；若裂成 `[16, 8, 8, ...]` 说明错位或重叠率不对 |
+| `平均相关 (mean_rbncc)` | 有效重叠边的平均归一化互相关 | `> 0.40` 非常稳；稀疏共聚焦 `0.30~0.55` 属正常；若 `< 0.18` 需核对顺序或重叠率 |
+| `闭环误差 XY / Z` | 全局弹簧网络闭环残差 | 平面理想 `< 0.5 px`（大视野 `< 1.2 px`），轴向理想 `< 0.25 层` |
 
 ---
 
 ## 5. 常见问题与排查
 
-1. **拼出来明显错位、像打乱了拼图一样**
-   - 九成原因是扫描顺序（光栅 / 蛇形 / 螺旋）或标称重叠率 `overlap` 填错了。
-   - **解决**：把 `scan_order` 设为 `"auto"`，并核对 `overlap`（注意有的仪器参数 `useRepeatRate=0.6` 代表步进占 60%，对应的实际重叠率是 `1 - 0.6 = 0.40`）。
+1. **拼出来明显错位、像打乱了拼图**
+   - 九成原因是网格行列数（`--rows` / `--cols`）或标称重叠率 `--overlap` 填错了。
+   - **解决**：保持 `--scan-order auto`，核对真实行列和重叠率（注意部分仪器参数 `useRepeatRate=0.75` 代表步进占 75%，对应重叠率是 `1 - 0.75 = 0.25`）。
 2. **边缘有一圈细黑边或四个角缺了一小块**
-   - 载物台存在微小机械斜角或纠偏平移时，外接矩形四周必然出现极窄的未覆盖三角区。
-   - **解决**：加上 `--crop-to-valid`（CLI 默认开启）即可自动裁出 100% 满覆盖的最大内接矩形。
-3. **无标记 3D PGT 拼接后，细胞没重影，但纯水背景上隐约有一条竖带**
-   - 这是单个断层视野自带的缺锥晕轮（局部相位漂移）在像素域加权叠加产生的视觉马赫带。
-   - **解决**：把 `--blend` 切换为 `poisson`；如果单视野原始四边自带断层卷绕黑圈，再配合 `--border-crop 144` 或 `288`。
-4. **载物台抖动特别大，超出默认 24 像素导致配准没锁住**
-   - **解决**：把 `--max-shift` 调大到 `48` 或 `64`（注意不要超过重叠带宽度的 70%）。
-5. **电脑没有独立显卡或显存被其他任务占满了**
-   - **解决**：把 `--device` 改成 `cpu` 即可无差别运行，算法结果与 GPU 完全一致。
+   - 载物台存在微小机械斜角时，外接画布四周会出现窄三角空白。命令行默认已开启有效内接矩形裁切；如果反而想保留全画布，可加 `--no-crop-valid`。
+3. **无标记 3D PGT 拼接后，细胞清晰，但纯水背景隐约有竖带**
+   - 确认实际融合模式是 `poisson`（`--blend auto` 对定量相位已默认启用）；如果单视野原始四边自带断层重建卷绕黑圈，再加 `--border-crop 134` 或 `144`。
+4. **载物台机械漂移特别大，部分相邻边没锁住**
+   - 程序默认会按重叠带宽在 `24~64 px` 之间自动缩放搜索半径；若设备漂移更大，可手动调大 `--max-shift 96`（注意不要超过重叠带宽度的 70%）。
+5. **电脑没有独立显卡或显存被占满**
+   - 传 `--device cpu` 即可无缝切换，算法结果与 GPU 版本完全一致。

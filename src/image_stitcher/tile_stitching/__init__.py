@@ -24,6 +24,7 @@ from .modality import (
     ModalityPolicy,
     detect_imaging_modality,
     get_modality_policy,
+    resolve_blend_mode,
 )
 from .photometry_equalizer import PhotometryResult, apply_photometry, equalize_photometry
 from .pipeline import run_tile_stitching
@@ -35,8 +36,17 @@ from .registration_3d import (
     score_scan_topology,
 )
 from .seam_blending import SUPPORTED_BLEND_MODES, assemble_tiles_stitch, build_raised_cosine_weights
+from .streaming_pipeline import (
+    LazyZTileReader,
+    TileStackInfo,
+    connected_component_sizes,
+    inspect_tiff_stack,
+    run_streaming_3d_stitching,
+    select_focus_z_slab,
+)
 
 __all__ = [
+    "LazyZTileReader",
     "MODALITY_AUTO",
     "MODALITY_BRIGHTFIELD",
     "MODALITY_FLUORESCENCE",
@@ -49,6 +59,7 @@ __all__ = [
     "SUPPORTED_BLEND_MODES",
     "SUPPORTED_MODALITIES",
     "SUPPORTED_SCAN_ORDERS",
+    "TileStackInfo",
     "VignettingProfile",
     "apply_photometry",
     "apply_vignetting_correction",
@@ -57,6 +68,7 @@ __all__ = [
     "build_raised_cosine_weights",
     "compute_penalty_and_clip",
     "compute_vignetting_factor",
+    "connected_component_sizes",
     "detect_imaging_modality",
     "equalize_photometry",
     "estimate_additive_bowl_from_overlaps",
@@ -65,9 +77,13 @@ __all__ = [
     "generate_spiral_grid_order",
     "get_modality_policy",
     "infer_grid_shape",
+    "inspect_tiff_stack",
     "optimize_pose_graph",
     "register_overlapping_tiles",
     "register_pair_3d_rbncc",
+    "resolve_blend_mode",
+    "run_streaming_3d_stitching",
     "run_tile_stitching",
     "score_scan_topology",
+    "select_focus_z_slab",
 ]

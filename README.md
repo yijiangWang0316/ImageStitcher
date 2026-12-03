@@ -56,46 +56,53 @@
 python inference.py --check
 ```
 
-### 第二步：命令行直接拼接
+### 第二步：一条命令直接拼接（推荐）
 
-**拼接一个文件夹里的 2D / 3D TIFF 视野：**
+最简单的用法只需要把**图块文件夹**传进去，程序会自动完成文件自然排序、识别成像模态（荧光 / 无标记定量相位 / 明场）、判别扫描顺序、选定融合模式，并按体积自动决定走**内存高速模式**还是**低内存 3D 磁盘流式 BigTIFF 模式**：
 
 ```bash
-# 无标记 3D PGT / 定量相位推荐使用 --blend poisson
-python inference.py /path/to/tiles_dir /path/to/stitched.tif \
-  --scan-order auto \
-  --modality auto \
-  --blend poisson \
-  --device cuda:0
+# 1. 最简用法：不传任何参数，结果、快速预览 PNG 与诊断报告默认保存在 <输入目录>/ImageStitcher_output/
+python inference.py "D:\data\sample_tiles"
+
+# 2. 手动指定输出路径（支持 2D/3D TIFF 与 2D PNG/JPG/BMP 目录）
+python inference.py "D:\data\sample_tiles" -o "D:\out\stitched.tif"
+
+# 3. 仪器采集的多通道根目录（含 stitch_context.json 与多个子文件夹，如 3D PGT / 488nm）
+python inference.py "D:\data\BRAIN stitch" --channel all
 ```
 
-如果目录（或上级目录）里带有设备导出的 `stitch_context.json`，程序会自动读取行列数、重叠率和裁边像素；没有的话可以通过 `--rows`、`--cols`、`--overlap`、`--border-crop` 手动指定。
+> - 目录（或上级目录）里带有设备导出的 `stitch_context.json` 时，程序会自动读取网格行列、标称重叠率、预裁边像素和 Z 层间距；
+> - 没有任何元数据文件也没关系，用 `--rows`、`--cols`、`--overlap`、`--border-crop` 可以随时按需覆写；
+> - 超过内存预算（默认 `1.5 GB`）的 3D 大体栈（例如 48 个视野 × 46 层、展开 30+ GB）会自动切到低内存磁盘流式引擎，先自动寻找最清晰在焦 Z 块做 3D 配准，再逐层流式融合写盘，不会把电脑内存撑爆。
 
 **修复单张已经拼好、带网格暗角的大图：**
 
 ```bash
-python inference.py --mode remove-seams /path/to/mosaic.png /path/to/clean.png --device cuda:0
+python inference.py --mode remove-seams "D:\data\old_mosaic.png" -o "D:\out\clean.png"
 ```
 
 ### 第三步：在 Python 脚本里调用
 
 ```python
-from image_stitcher import stitch_tiles, remove_mosaic_seams
+from image_stitcher import stitch_directory, stitch_tiles, remove_mosaic_seams
 
-# 1. 多视野拼接（支持 2D 或 3D numpy 数组列表）
+# 1. 推荐：直接拼一个目录（2D/3D、小图/30 GB 大图统一这一行，自动输出 TIFF + 预览 PNG + 报告）
+res = stitch_directory("D:/data/sample_tiles")
+print(res["summary_text"])
+
+# 2. 进阶：已在内存里准备好 2D/3D NumPy 数组列表时，直接调用底层函数
 result = stitch_tiles(
     tiles,
     grid_shape=(2, 2),
     overlap=0.25,
     scan_order="auto",
     modality="auto",
-    blend_mode="poisson",   # 荧光常用 "feather"，无标记 3D 定量相位推荐 "poisson"
+    blend_mode="auto",      # 按模态自动选融合模式，也可显式指定 "feather" / "poisson" / "overlap_cosine"
     device="cuda:0",
 )
 stitched = result["outputs"]["image"]
-print(result["scalars"])
 
-# 2. 单图盲去缝
+# 3. 单图盲去缝
 healed = remove_mosaic_seams(mosaic_img, device="cuda:0")
 clean_img = healed["outputs"]["image"]
 ```
@@ -106,27 +113,30 @@ clean_img = healed["outputs"]["image"]
 
 ```text
 ImageStitcher/
-├── inference.py                         # 命令行主入口
+├── inference.py                         # 命令行主入口（也可 python -m image_stitcher 运行）
 ├── pyproject.toml                       # 依赖、pytest 与 ruff 配置
 ├── src/image_stitcher/
+│   ├── __main__.py                      # 支持 python -m image_stitcher 直接启动 CLI
 │   ├── catalog.py                       # 算法注册发现与线程安全运行包装
-│   ├── cli.py                           # 命令行参数解析与 TIFF 文件夹批处理
+│   ├── dataset_io.py                    # 目录发现、stitch_context.json 解析、自动内存/流式调度与预览导出
+│   ├── cli.py                           # 命令行参数解析与人话版中文运行汇总
 │   ├── manifest.py                      # 参数范围与输入输出数组校验
 │   ├── tile_stitching/                  # 多视野 2D/3D 拼接核心代码
-│   │   ├── modality.py                  # 三类模态定义、自动判别与物理策略表
+│   │   ├── modality.py                  # 三类模态定义、自动判别、融合策略解析与物理策略表
 │   │   ├── grid_layout.py               # 光栅/蛇形/螺旋坐标生成与无黑边裁切
-│   │   ├── flatfield_correction.py      # 暗角/平场校正与重叠区碗面精修
+│   │   ├── flatfield_correction.py      # 暗角/平场校正与重叠区碗面/偏心斜坡精修
 │   │   ├── registration_3d.py           # 2D/3D 配准与快速自动拓扑判别
 │   │   ├── pose_optimization.py         # 2D/3D Huber 弹簧网络全局平差
 │   │   ├── photometry_equalizer.py      # 乘性增益与三维逐层加性基线均衡
 │   │   ├── seam_blending.py             # 羽化、多频段与能量守恒屏蔽泊松融合
-│   │   └── pipeline.py                  # 主流程串联编排
+│   │   ├── pipeline.py                  # 2D/小体积 3D 内存高速主流程编排
+│   │   └── streaming_pipeline.py        # 超大 3D 体栈低内存磁盘 Z 流式拼接与 BigTIFF 写盘引擎
 │   └── mosaic_seam_removal/             # 单图盲去暗角与十字接缝代码
 │       ├── grid_detector.py             # 黑边剥离与周期网格节距检测
 │       ├── shading_solver.py            # 共享暗角补偿、分块均衡与调和消缝
 │       └── pipeline.py                  # 单图去缝主流程
 ├── docs/                                # 使用手册、架构、算法原理与实测报告
-├── tests/                               # 单元测试与文档链接检查
+├── tests/                               # 单元测试、目录流式端到端测试与文档链接检查
 └── tmp/                                 # 本地临时输出区（已被 .gitignore 忽略）
 ```
 

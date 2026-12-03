@@ -13,7 +13,8 @@
 
 | 文件 | 负责什么 |
 | :--- | :--- |
-| `inference.py` & `cli.py` | 命令行入口与文件夹级 TIFF 批处理（支持自动读 `stitch_context.json`、自然排序、写出 ImageJ 兼容 TIFF 与 `.stitch_report.json`） |
+| `inference.py`、`__main__.py` & `cli.py` | 命令行入口（支持 `python inference.py` / `python -m image_stitcher` / `image-stitcher`）、多通道批处理与人话版终端自检汇总 |
+| `dataset_io.py` | 目录级图块自动发现与自然排序、`stitch_context.json` 解析、按体积自动调度内存高速 / 磁盘流式引擎、快速预览 PNG 与 JSON 报告导出 |
 | `catalog.py` | 扫描发现包内算法清单，提供线程安全的 `Algorithm` 生命周期封装（`init / run / release`）及高层函数 `stitch_tiles` / `remove_mosaic_seams` |
 | `manifest.py` | 运行前后的硬校验：参数类型与范围检查、数组维度/位深/字节序校验、NaN/Inf 拦截以及异常信息路径脱敏 |
 
@@ -21,14 +22,15 @@
 
 | 阶段 | 文件 | 负责什么 |
 | :---: | :--- | :--- |
-| **策略中心** | `modality.py` | 定义 `fluorescence` / `quantitative_phase` / `brightfield` 三类模态、自动判别规则，以及 `ModalityPolicy` 策略表 |
+| **策略中心** | `modality.py` | 定义 `fluorescence` / `quantitative_phase` / `brightfield` 三类模态、自动判别规则、`resolve_blend_mode` 自动融合解析与 `ModalityPolicy` 策略表 |
 | **阶段 0** | `grid_layout.py` | 计算光栅、蛇形、逆/顺时针中心螺旋的标称坐标，处理图块解包、输出位深回写与最大无黑边内接矩形裁切 |
-| **阶段 1 & 3.5** | `flatfield_correction.py` | 阶段 1 平场/暗角/加性碗面初校正，以及阶段 3.5 基于重叠区比值（暗背景共聚焦）与重叠区差分（无标记定量相位）的样本无关精修 |
+| **阶段 1 & 3.5** | `flatfield_correction.py` | 阶段 1 平场/暗角/加性碗面初校正，以及阶段 3.5 重叠区比值暗角（含连续宽场经验贝叶斯线性灯源斜坡）与加性碗面（大网格中心反演非参数中值碗面）样本无关精修 |
 | **阶段 2** | `registration_3d.py` | 快速粗 FFT-NCC 拓扑评分（供 `scan_order="auto"`），以及全分辨率 2D/3D DoG-FFT-NCC + Immerkaer 噪声 + Legendre 亚像素 RBNCC 精配准 |
 | **阶段 3** | `pose_optimization.py` | 2D / 3D 各向异性四级多尺度 Huber IRLS 弹簧网络全局平差（空视野由载物台弱弹簧拉住不漂移） |
 | **阶段 4** | `photometry_equalizer.py` | 荧光/明场乘性对数增益图拉普拉斯求解；无标记 3D 数据 Z 轴平滑逐层加性基线均衡（支持内部就地更新省内存） |
-| **阶段 5** | `seam_blending.py` | 升余弦羽化、自适应重叠淡入淡出、归一化卷积多频段金字塔，以及单遍合流 Z-chunk 能量守恒 C² 屏蔽泊松融合 |
-| **总编排** | `pipeline.py` | 按顺序把阶段 0 到阶段 5 串起来，管理中间大数组释放并返回统一的 `outputs / scalars / diagnostics` |
+| **阶段 5** | `seam_blending.py` | 升余弦羽化、自适应重叠淡入淡出、归一化卷积多频段金字塔，以及单遍合流 Z-chunk（超大图自动切 `O(1)` 显存余弦底图）能量守恒 C² 屏蔽泊松融合 |
+| **内存总编排** | `pipeline.py` | 2D 与小体积 3D 的内存高速主流程，串联阶段 0 到阶段 5 并返回统一的 `outputs / scalars / diagnostics` |
+| **流式大卷引擎** | `streaming_pipeline.py` | 超大 3D 体栈（展开 > 1.5 GB）低内存磁盘 Z 流式引擎：自适应在焦 Z 块检测、复用阶段 0~3.5 核心算子标定、2 层滑动缓存逐层融合直写 ImageJ TIFF / BigTIFF |
 
 ### 单图盲去缝模块（`src/image_stitcher/mosaic_seam_removal/`）
 
