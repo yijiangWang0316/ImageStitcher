@@ -178,9 +178,15 @@ def detect_imaging_modality(tiles: list[np.ndarray] | np.ndarray) -> tuple[str, 
     if v_min < -1e-4:
         return MODALITY_QUANTITATIVE_PHASE, stats
 
-    # 规则 2：透射明场（高亮背景 + 暗吸收样本导致强负偏态；必须在无符号浮点规则前判定，
-    # 避免归一化到 [0, 1] 的 float32 明场被误判为围绕非零基线起伏的定量相位）
-    if v_max > 0.0 and p50 > 0.35 * v_max and lower_tail > 1.6 * max(upper_tail, 1e-6):
+    # 规则 2：透射明场（高亮背景 + 暗吸收样本导致强负偏态，且 1% 分位相对背景至少有 5% 真实光吸收跌落；
+    # 既保证归一化 [0, 1] float32 明场不被误判，又防止 3D PGT / ODT 围绕 1.333 的 <1% 缺锥暗晕被误判为明场）
+    rel_lower_tail = lower_tail / max(abs(p50), 1e-6)
+    if (
+        v_max > 0.0
+        and p50 > 0.35 * v_max
+        and lower_tail > 1.6 * max(upper_tail, 1e-6)
+        and rel_lower_tail >= 0.05
+    ):
         return MODALITY_BRIGHTFIELD, stats
 
     # 规则 1b：非负浮点数据围绕非零介质基线（如水折射率 1.333）窄幅起伏

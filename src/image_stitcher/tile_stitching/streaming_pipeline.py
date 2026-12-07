@@ -965,13 +965,20 @@ def run_streaming_3d_stitching(
                     corr_list.append(apply_vignetting_correction(plane_k, vig_profile))
                 return corr_list, tw_list
 
-            # 3 层滑动缓存，使 additive_per_slice 在单遍磁盘读取下仍具备对称 Tikhonov Z 平滑
+            # 3 层滑动缓存 + 单层前瞻复用，使 additive_per_slice 既具备对称 Tikhonov Z 平滑，
+            # 又避免 z+1 层被重复插值与平场校正两次（结果完全比特一致）。
             raw_add_phot_cache: dict[int, PhotometryResult] = {}
+            prefetched_slice: dict[int, tuple[list[np.ndarray], list[float]]] = {}
 
             def _get_raw_additive_phot(z_idx: int, preloaded_corr: list[np.ndarray] | None = None) -> PhotometryResult:
                 if z_idx in raw_add_phot_cache:
                     return raw_add_phot_cache[z_idx]
-                corr_src = preloaded_corr if preloaded_corr is not None else _load_corrected_slice(z_idx)[0]
+                if preloaded_corr is not None:
+                    corr_src = preloaded_corr
+                else:
+                    if z_idx not in prefetched_slice:
+                        prefetched_slice[z_idx] = _load_corrected_slice(z_idx)
+                    corr_src = prefetched_slice[z_idx][0]
                 res_p = equalize_photometry(
                     corr_src, pos_xy_shifted, links=links, mode="additive", modality=resolved_modality
                 )
@@ -980,7 +987,7 @@ def run_streaming_3d_stitching(
 
             with tifffile.TiffWriter(str(tmp_path), bigtiff=use_bigtiff) as tw:
                 for z_out in range(z_dim):
-                    corr_z, tile_weights_z = _load_corrected_slice(z_out)
+                    corr_z, tile_weights_z = prefetched_slice.pop(z_out, None) or _load_corrected_slice(z_out)
 
                     if resolved_phot_mode == "none":
                         eq_z = corr_z

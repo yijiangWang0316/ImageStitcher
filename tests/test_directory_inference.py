@@ -583,3 +583,25 @@ def test_multichannel_cli_preserves_leading_underscore_and_excludes_custom_outpu
     found = [d.name for d in list_channel_directories(tmp_path)]
     assert "拼接成果" not in found
     assert set(found) == {"_GFP", "GFP"}
+
+
+def test_discover_auto_unwraps_single_nested_timestamp_wrapper_dir(tmp_path: Path) -> None:
+    """验证外层包装目录仅含唯一时间戳采集子目录（内含 stitch_context.json 与通道目录）时自动穿透发现。"""
+    inner = tmp_path / "outer_export" / "2026-12-02_13-54-17_stitch"
+    ch = inner / "3D PGT"
+    ch.mkdir(parents=True)
+    (inner / "manifest").mkdir()
+    (inner / "stitch").mkdir()
+    tifffile.imwrite(str(inner / "stitch" / "3D PGT-stitched.tif"), np.zeros((32, 32), dtype=np.uint16))
+    (inner / "stitch_context.json").write_text(
+        json.dumps({"nameList": ["3D PGT"], "stitchParams": {"posRows": 2, "posCols": 2, "useRepeatRate": 0.8}}),
+        encoding="utf-8",
+    )
+    for k in range(4):
+        tifffile.imwrite(str(ch / f"3D PGT-{k}-RI.tif"), np.full((32, 32), 1.333, dtype=np.float32))
+
+    resolved_dir, files, ctx = discover_tile_files(tmp_path / "outer_export")
+    assert resolved_dir == ch
+    assert len(files) == 4
+    assert ctx.grid_shape == (2, 2)
+    assert ctx.overlap == pytest.approx(0.20)

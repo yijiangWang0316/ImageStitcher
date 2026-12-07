@@ -905,9 +905,16 @@ def estimate_additive_bowl_from_overlaps(
         res_med = _center_by_pair(y_all - alpha_star * x_med_all)
         loss_med = _huber_overlap_loss(res_med)
 
-        # 仅当重叠标定后的非参数碗面真正显著改善重叠一致性，且优于/持平多项式模型时采纳；
-        # 周期性无碗面样本上 alpha_star ≈ 0 且 loss_med >= loss_zero，自动安全退回零/多项式。
-        if alpha_star >= 0.15 and loss_med < 0.98 * loss_zero and loss_med <= 1.05 * loss_poly:
+        med_gain = loss_zero - loss_med
+        poly_gain = loss_zero - loss_poly
+        # 当标定后的非参数中值碗面通过严格重叠验证（alpha* >= 0.15 且重叠失配下降 >= 2%）：
+        # 若窄重叠已迫使多项式退化为纯二次抛物线（not use_r4），抛物线无法刻画 ODT 的“平底+陡边”
+        # 且极易向未观测的视野中心严重过冲（导致外框发暗与水底中心亮斑）；此时只要中值碗面
+        # 能覆盖多项式重叠收益的 35% 以上（或直接优于/持平多项式），即优先采纳无过冲的标定中值碗面。
+        med_preferred = (loss_med <= 1.05 * loss_poly) or (
+            (not use_r4) and poly_gain > 0.0 and med_gain >= 0.35 * poly_gain
+        )
+        if alpha_star >= 0.15 and loss_med < 0.98 * loss_zero and med_preferred:
             bowl_cal = (alpha_star * bowl_med_raw).astype(np.float32)
             bowl_cal -= float(np.mean(bowl_cal))
             return VignettingProfile(

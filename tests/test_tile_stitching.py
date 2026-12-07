@@ -542,6 +542,24 @@ def test_large_grid_bowl_preserves_periodic_sample_and_recovers_real_bowl() -> N
     bowl_err = float(np.sqrt(np.mean((prof_bowl.additive_background - true_bowl) ** 2)))
     assert bowl_err < 0.35 * float(np.std(true_bowl)), f"大网格真实高阶碗面恢复误差过大: {bowl_err:.3e}"
 
+    # 3. 窄重叠（12%）平底+陡峭边缘卷曲 ODT 碗面：不得退化为向视野中心严重过冲的纯二次抛物线
+    hn, wn = 160, 160
+    nom_narrow = build_nominal_grid_positions((4, 4), (hn, wn), overlap=0.12, scan_order="raster")
+    ny, nx = np.mgrid[0:hn, 0:wn].astype(np.float32)
+    un = (ny - (hn - 1) * 0.5) / (hn * 0.5)
+    vn = (nx - (wn - 1) * 0.5) / (wn * 0.5)
+    canvas_big = (1.333 + rng.normal(0.0, 0.00025, size=(660, 660))).astype(np.float32)
+    edge_dist = np.maximum(np.abs(un), np.abs(vn))
+    rim_bowl = (0.0018 * np.clip((edge_dist - 0.78) / 0.22, 0.0, 1.0) ** 2).astype(np.float32)
+    rim_bowl -= float(np.mean(rim_bowl))
+    narrow_tiles = [
+        (map_coordinates(canvas_big, [ny + py, nx + px], order=1, mode="nearest") + rim_bowl).astype(np.float32)
+        for py, px in nom_narrow
+    ]
+    prof_rim = estimate_additive_bowl_from_overlaps(narrow_tiles, nom_narrow)
+    assert prof_rim.mode == "additive_centrosymmetric_median_calibrated"
+    assert float(np.ptp(prof_rim.additive_background)) < 2.0 * float(np.ptp(rim_bowl))
+
 
 def test_linear_tilt_rejects_monotonic_exposure_drift_and_recovers_real_tilt() -> None:
     """验证重叠与块内双不变量线性斜坡估计：拒绝曝光漂移假斜坡，同时恢复真实灯源倾斜。"""
@@ -622,6 +640,17 @@ def test_poisson_eigenvalue_precision_on_16384px_and_float32_brightfield() -> No
     mod_u16, _ = detect_imaging_modality([np.rint(bf_f32 * 65535.0).astype(np.uint16)] * 2)
     assert mod_f32 == MODALITY_BRIGHTFIELD
     assert mod_u16 == MODALITY_BRIGHTFIELD
+
+    # 真实 3D PGT / ODT 围绕水折射率 1.333 的窄幅缺锥暗晕（lower_tail > 1.6 * upper_tail 但相对跌落 < 1%）
+    # 无论原始 float32 还是 (RI-1)*65535 量化 uint16，都必须识别为 quantitative_phase 而非明场
+    ri_tile = np.full((96, 96), 1.3330, dtype=np.float32) + rng.normal(0.0, 0.0008, size=(96, 96)).astype(np.float32)
+    ri_tile[10:25, 10:25] -= 0.0055  # 模拟 <0.5% 的 ODT 缺锥暗晕（强负偏态但非吸光明场）
+    ri_tile[50:60, 50:60] += 0.0028
+    mod_ri_f32, _ = detect_imaging_modality([ri_tile, ri_tile])
+    ri_u16 = np.clip(np.rint((ri_tile - 1.0) * 65535.0), 0, 65535).astype(np.uint16)
+    mod_ri_u16, _ = detect_imaging_modality([ri_u16, ri_u16])
+    assert mod_ri_f32 == MODALITY_QUANTITATIVE_PHASE
+    assert mod_ri_u16 == MODALITY_QUANTITATIVE_PHASE
 
 
 def test_scan_order_auto_rechecks_full_res_when_downsampled_scores_tie() -> None:

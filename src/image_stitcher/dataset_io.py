@@ -216,16 +216,50 @@ def _looks_like_output_directory(directory: Path, *, pattern: str = "auto") -> b
     return bool(files) and all(_is_output_artifact_name(p) for p in files)
 
 
+def _unwrap_single_wrapper_dir(
+    in_path: Path,
+    *,
+    pattern: str = "auto",
+    exclude_dirs: Sequence[str | Path] | None = None,
+    max_depth: int = 2,
+) -> Path:
+    """若外层目录不含图块和 `stitch_context.json`，且仅含唯一非输出子目录（如时间戳目录），自动向下穿透。"""
+    excluded = {Path(d).resolve() for d in (exclude_dirs or ())}
+    cur = in_path
+    for _ in range(max_depth):
+        if (cur / "stitch_context.json").is_file():
+            return cur
+        if len(_list_matching_files(cur, pattern=pattern)) >= 2:
+            return cur
+        subdirs = []
+        for sub in sorted(cur.iterdir(), key=natural_sort_key):
+            if not sub.is_dir():
+                continue
+            if sub.resolve() in excluded:
+                continue
+            low = sub.name.lower()
+            if any(low.startswith(pref) for pref in _IGNORED_SUBDIR_PREFIXES):
+                continue
+            if _looks_like_output_directory(sub, pattern=pattern):
+                continue
+            subdirs.append(sub)
+        if len(subdirs) != 1:
+            return cur
+        cur = subdirs[0]
+    return cur
+
+
 def list_channel_directories(
     input_dir: str | Path,
     *,
     pattern: str = "auto",
     exclude_dirs: Sequence[str | Path] | None = None,
 ) -> list[Path]:
-    """列出多通道采集根目录下所有包含至少 2 个原始视野文件的通道子目录（自动跳过输出目录）。"""
+    """列出多通道采集根目录下所有包含至少 2 个原始视野文件的通道子目录（自动跳过输出目录并穿透单层包装目录）。"""
     in_path = Path(input_dir)
     if not in_path.is_dir():
         return []
+    in_path = _unwrap_single_wrapper_dir(in_path, pattern=pattern, exclude_dirs=exclude_dirs)
     excluded = {Path(d).resolve() for d in (exclude_dirs or ())}
     ctx = load_stitch_context(in_path)
     ordered_dirs: list[Path] = []
@@ -275,28 +309,32 @@ def discover_tile_files(
     if not in_path.is_dir():
         raise FileNotFoundError(f"输入目录不存在：{in_path}")
 
+    search_root = _unwrap_single_wrapper_dir(in_path, pattern=pattern, exclude_dirs=exclude_dirs)
+
     if channel:
-        target = in_path / channel
+        target = search_root / channel
         if not target.is_dir():
-            for sub in in_path.iterdir():
+            for sub in search_root.iterdir():
                 if sub.is_dir() and sub.name.lower() == channel.lower():
                     target = sub
                     break
         if not target.is_dir():
-            avail = [d.name for d in list_channel_directories(in_path, pattern=pattern, exclude_dirs=exclude_dirs)]
+            avail = [
+                d.name for d in list_channel_directories(search_root, pattern=pattern, exclude_dirs=exclude_dirs)
+            ]
             raise FileNotFoundError(
-                f"在 {in_path} 下未找到通道子目录 {channel!r}；检测到的可用通道：{avail}"
+                f"在 {search_root} 下未找到通道子目录 {channel!r}；检测到的可用通道：{avail}"
             )
         files = _list_matching_files(target, pattern=pattern)
         if len(files) < 2:
             raise FileNotFoundError(f"通道目录 {target} 下至少需要 2 个视野文件，实际找到 {len(files)} 个")
         return target, files, load_stitch_context(target)
 
-    files = _list_matching_files(in_path, pattern=pattern)
+    files = _list_matching_files(search_root, pattern=pattern)
     if len(files) >= 2:
-        return in_path, files, load_stitch_context(in_path)
+        return search_root, files, load_stitch_context(search_root)
 
-    channel_dirs = list_channel_directories(in_path, pattern=pattern, exclude_dirs=exclude_dirs)
+    channel_dirs = list_channel_directories(search_root, pattern=pattern, exclude_dirs=exclude_dirs)
     if len(channel_dirs) == 1:
         sub = channel_dirs[0]
         sub_files = _list_matching_files(sub, pattern=pattern)
@@ -304,7 +342,7 @@ def discover_tile_files(
     if len(channel_dirs) > 1:
         names = [d.name for d in channel_dirs]
         raise ValueError(
-            f"检测到 {in_path} 下包含多个通道子目录：{names}。"
+            f"检测到 {search_root} 下包含多个通道子目录：{names}。"
             f"请直接传入对应子目录，或指定 channel={names[0]!r}"
             f"（命令行可用 --channel \"{names[0]}\" 或 --channel all 逐一拼接）。"
         )
