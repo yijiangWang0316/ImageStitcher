@@ -647,6 +647,14 @@ def format_stitch_summary(summary: dict[str, Any]) -> str:
         ),
         f"结果文件   : {summary['output_tif']}（{shape_str} {summary['output_dtype']}，{size_str}）",
     ]
+    riesz_info = (summary.get("diagnostics") or {}).get("periodic_riesz_dewrap") or {}
+    if riesz_info.get("enabled"):
+        lf_b = float(riesz_info.get("overlap_lf_rms_before", 0.0))
+        lf_a = float(riesz_info.get("overlap_lf_rms_after", 0.0))
+        lines.insert(
+            -1,
+            f"去卷绕精修 : 已启用精确 2D Riesz 边界去卷绕（重叠低频 RMS {lf_b:.4g} -> {lf_a:.4g}）",
+        )
     if summary.get("preview_png"):
         lines.append(f"快速预览   : {summary['preview_png']}")
     if summary.get("report_json"):

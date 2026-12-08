@@ -684,3 +684,192 @@ def test_scan_order_auto_rechecks_full_res_when_downsampled_scores_tie() -> None
     )
     assert info["full_res_rechecked"] is True
     assert order == "snake", f"全分辨率复核未能选出正确蛇形拓扑: {info}"
+
+
+def _make_dpc_boundary_wrap_error(h: int, w: int, amp_y: float, amp_x: float, na_frac: float = 0.44) -> np.ndarray:
+    """按精确 2D 周期 FFT DPC/Riesz 逆滤波公式生成由对边阶跃引起的边界卷绕误差场。"""
+    yy = np.arange(h, dtype=np.float64)[:, None]
+    xx = np.arange(w, dtype=np.float64)[None, :]
+    fx = amp_y * (1.0 + 0.6 * np.cos(2.0 * np.pi * xx[0] / w) - 0.35 * np.sin(4.0 * np.pi * xx[0] / w))
+    fy = amp_x * (1.0 - 0.5 * np.cos(2.0 * np.pi * yy[:, 0] / h) + 0.3 * np.sin(2.0 * np.pi * yy[:, 0] / h))
+    dy_jump = ((yy + 0.5) / h - 0.5) * fx[None, :]
+    dx_jump = fy[:, None] * ((xx + 0.5) / w - 0.5)
+
+    ky = np.fft.fftfreq(h)[:, None]
+    kx = np.fft.rfftfreq(w)[None, :]
+    kr = np.sqrt(ky * ky + kx * kx)
+    na = (kr < na_frac).astype(np.float64)
+    hy_inv = np.where(kr > 0.0, 1j * ky / np.maximum(kr, 1e-12), 0.0) * na
+    hx_inv = np.where(kr > 0.0, 1j * kx / np.maximum(kr, 1e-12), 0.0) * na
+    err = np.fft.irfft2(hy_inv * np.fft.rfft2(dy_jump) + hx_inv * np.fft.rfft2(dx_jump), s=(h, w))
+    return err.astype(np.float32)
+
+
+def test_periodic_riesz_dewrap_exact_recovery_and_rectangular_isotropy() -> None:
+    """验证 2D Riesz 边界去卷绕在方/矩形视野上精确抵消周期卷绕误差、严守均值且 CPU/CUDA 一致。"""
+    from image_stitcher.tile_stitching import PeriodicRieszDewrapPlan
+
+    for h, w in [(256, 256), (192, 288)]:
+        err_tb = _make_dpc_boundary_wrap_error(h, w, amp_y=0.008, amp_x=0.0)
+        err_both = _make_dpc_boundary_wrap_error(h, w, amp_y=0.008, amp_x=-0.005)
+        plane = np.float32(1.333) + err_both
+
+        plan_cpu = PeriodicRieszDewrapPlan(h, w, device="cpu")
+        clean_tb = plan_cpu.dewrap_plane(np.float32(1.333) + err_tb)
+        clean_both = plan_cpu.dewrap_plane(plane)
+
+        raw_rms_tb = float(np.std(err_tb[16:-16, 16:-16]))
+        res_rms_tb = float(np.std((clean_tb - 1.333)[16:-16, 16:-16]))
+        assert res_rms_tb < 0.12 * raw_rms_tb, f"({h},{w}) 单轴卷绕误差未充分抵消: {raw_rms_tb:.4e} -> {res_rms_tb:.4e}"
+
+        raw_rms_both = float(np.std(err_both[16:-16, 16:-16]))
+        res_rms_both = float(np.std((clean_both - 1.333)[16:-16, 16:-16]))
+        assert res_rms_both < 0.15 * raw_rms_both, (
+            f"({h},{w}) 双轴卷绕误差未充分抵消: {raw_rms_both:.4e} -> {res_rms_both:.4e}"
+        )
+        assert abs(float(np.mean(clean_both)) - float(np.mean(plane))) < 1e-6
+
+        if torch.cuda.is_available():
+            plan_gpu = PeriodicRieszDewrapPlan(h, w, device="cuda")
+            clean_gpu = plan_gpu.dewrap_plane(plane)
+            np.testing.assert_allclose(clean_gpu, clean_both, atol=2e-6, rtol=0.0)
+
+
+def test_periodic_riesz_dewrap_rejects_smooth_periodic_ramp_and_quadratic_bowl() -> None:
+    """验证门控 1 严格拒识周期余弦、线性坡度、光滑二次光学碗面与已预裁边图块，且强行调用也几乎零损伤。"""
+    from image_stitcher.tile_stitching import PeriodicRieszDewrapPlan, detect_periodic_riesz_boundary_artifact
+
+    n = 256
+    yy = np.linspace(0.0, 2.0 * np.pi, n, endpoint=False)[:, None]
+    xx = np.linspace(0.0, 2.0 * np.pi, n, endpoint=False)[None, :]
+    cos_plane = (1.333 + 0.002 * np.cos(yy) * np.cos(xx)).astype(np.float32)
+
+    u = np.linspace(-1.0, 1.0, n)[:, None]
+    v = np.linspace(-1.0, 1.0, n)[None, :]
+    ramp_plane = (1.333 + 0.003 * u - 0.002 * v).astype(np.float32)
+    r2_bowl = (1.333 + 0.0025 * (u * u + v * v)).astype(np.float32)
+
+    wrap_full = (1.333 + _make_dpc_boundary_wrap_error(n, n, amp_y=0.008, amp_x=-0.006)).astype(np.float32)
+    wrap_precrop = wrap_full[24:-24, 24:-24].copy()
+
+    hit_wrap, info_wrap = detect_periodic_riesz_boundary_artifact([wrap_full, wrap_full])
+    assert hit_wrap is True, f"真实周期 Riesz 边界脉冲应被检出: {info_wrap}"
+
+    for label, sample in [
+        ("periodic_cos", cos_plane),
+        ("linear_ramp", ramp_plane),
+        ("r2_bowl", r2_bowl),
+        ("precrop_wrap", wrap_precrop),
+    ]:
+        hit, info = detect_periodic_riesz_boundary_artifact([sample, sample])
+        assert hit is False, f"{label} 不应触发周期 Riesz 边界门控: {info}"
+
+    # 即使强行执行去卷绕，光滑周期余弦（n=256 时 >98%，n=1920 时 >99.99%）与宏观线性坡度也必须严格保真
+    plan = PeriodicRieszDewrapPlan(n, n, device="cpu")
+    cos_out = plan.dewrap_plane(cos_plane)
+    assert float(np.ptp(cos_out)) / float(np.ptp(cos_plane)) > 0.98
+    ramp_out = plan.dewrap_plane(ramp_plane)
+    assert float(np.max(np.abs(ramp_out - ramp_plane))) < 5e-6
+
+
+def test_periodic_riesz_dewrap_pipeline_and_streaming_parity(tmp_path) -> None:
+    """验证 2D/3D 内存路径与磁盘流式路径均自动触发周期 Riesz 去卷绕、不改写原数组且结果一致。"""
+    import tifffile
+
+    from image_stitcher.tile_stitching import run_streaming_3d_stitching, run_tile_stitching
+
+    rng = np.random.default_rng(123)
+    ht_raw, wt_raw, crop, step = 192, 192, 16, 128
+    z_dim = 5
+    ch = ht_raw + step
+    cw = wt_raw + step
+    gy, gx = np.mgrid[0:ch, 0:cw].astype(np.float32)
+    base_2d = (
+        1.3330
+        + 0.0015 * np.exp(-(((gy - 160.0) / 48.0) ** 2 + ((gx - 150.0) / 52.0) ** 2))
+        + 0.0005 * np.sin(gy * 0.14) * np.cos(gx * 0.12)
+    ).astype(np.float32)
+
+    # 给 4 个视野注入正负各异的强周期 FFT Riesz 边界卷绕误差（模拟厚组织 DRG 各块反号暗框）
+    amps = [(0.014, 0.009), (-0.012, 0.011), (-0.010, -0.013), (0.013, -0.008)]
+    raw_pos = np.array([[0.0, 0.0], [0.0, float(step)], [float(step), 0.0], [float(step), float(step)]])
+    tiles_3d: list[np.ndarray] = []
+    snapshots: list[np.ndarray] = []
+    tif_paths = []
+    for k, ((py, px), (ay, ax)) in enumerate(zip(raw_pos, amps, strict=True)):
+        err_k = _make_dpc_boundary_wrap_error(ht_raw, wt_raw, amp_y=ay, amp_x=ax)
+        patch = base_2d[int(py) : int(py) + ht_raw, int(px) : int(px) + wt_raw]
+        vol = np.stack(
+            [
+                (patch + err_k * (1.0 + 0.05 * z) + rng.normal(0.0, 4e-5, (ht_raw, wt_raw))).astype(np.float32)
+                for z in range(z_dim)
+            ],
+            axis=0,
+        )
+        tiles_3d.append(vol)
+        snapshots.append(vol.copy())
+        p = tmp_path / f"pgt_tile_{k}.tif"
+        tifffile.imwrite(str(p), vol, photometric="minisblack", metadata={"axes": "ZYX"})
+        tif_paths.append(p)
+
+    # 内存路径（显式精确坐标，开启裁边）
+    res_mem = run_tile_stitching(
+        tiles_3d,
+        positions=raw_pos,
+        modality=MODALITY_QUANTITATIVE_PHASE,
+        border_crop_px=crop,
+        register=False,
+        align_z=False,
+        photometry_mode="additive",
+        blend_mode="overlap_cosine",
+        crop_to_valid=True,
+        device="cpu",
+    )
+    # 严禁就地篡改调用方原始数组
+    for orig, snap in zip(tiles_3d, snapshots, strict=True):
+        np.testing.assert_array_equal(orig, snap)
+
+    diag_mem = res_mem["diagnostics"]["periodic_riesz_dewrap"]
+    assert diag_mem["enabled"] is True, f"内存路径未触发周期 Riesz 去卷绕: {diag_mem}"
+    assert diag_mem["overlap_lf_rms_after"] < 0.25 * diag_mem["overlap_lf_rms_before"]
+
+    # 流式 3D 路径应给出一致的去卷绕判定与像素结果
+    out_tif = tmp_path / "stitched_stream.tif"
+    res_str = run_streaming_3d_stitching(
+        tif_paths,
+        out_tif,
+        positions=raw_pos,
+        modality=MODALITY_QUANTITATIVE_PHASE,
+        border_crop_px=crop,
+        register=False,
+        align_z=False,
+        photometry_mode="additive",
+        blend_mode="overlap_cosine",
+        crop_to_valid=True,
+        device="cpu",
+    )
+    diag_str = res_str["diagnostics"]["periodic_riesz_dewrap"]
+    assert diag_str["enabled"] is True, f"流式路径未触发周期 Riesz 去卷绕: {diag_str}"
+    vol_mem = res_mem["outputs"]["image"]
+    vol_str = tifffile.imread(str(out_tif))
+    assert vol_mem.shape == vol_str.shape
+    np.testing.assert_allclose(vol_str, vol_mem, atol=2e-5, rtol=0.0)
+
+    # 对比真值拼图：去卷绕后显著优于关闭去卷绕（vignetting_mode="none"）
+    res_off = run_tile_stitching(
+        tiles_3d,
+        positions=raw_pos,
+        modality=MODALITY_QUANTITATIVE_PHASE,
+        border_crop_px=crop,
+        vignetting_mode="none",
+        register=False,
+        align_z=False,
+        photometry_mode="additive",
+        blend_mode="overlap_cosine",
+        crop_to_valid=True,
+        device="cpu",
+    )
+    gt_crop = base_2d[crop : crop + vol_mem.shape[1], crop : crop + vol_mem.shape[2]]
+    rmse_on = float(np.std(vol_mem[1] - gt_crop))
+    rmse_off = float(np.std(res_off["outputs"]["image"][1] - gt_crop))
+    assert rmse_on < 0.35 * rmse_off, f"去卷绕后相对真值 RMSE 未显著下降: off={rmse_off:.4e}, on={rmse_on:.4e}"

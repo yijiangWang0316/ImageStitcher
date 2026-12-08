@@ -52,6 +52,7 @@ from .modality import (
     get_modality_policy,
     resolve_blend_mode,
 )
+from .periodic_dewrap import PeriodicRieszDewrapPlan, evaluate_and_build_periodic_riesz_plan
 from .photometry_equalizer import PhotometryResult, apply_photometry, equalize_photometry
 from .pose_optimization import optimize_pose_graph
 from .registration_3d import PairRegistration, register_overlapping_tiles, resolve_auto_scan_order
@@ -304,11 +305,13 @@ class LazyZTileReader:
         z_dim: int,
         border_crop_px: int = 0,
         cache_slices: int = 2,
+        plane_transform: Callable[[np.ndarray], np.ndarray] | None = None,
     ) -> None:
         self._paths = [Path(p) for p in paths]
         self._z_dim = int(z_dim)
         self._crop = int(border_crop_px)
         self._cache_slices = max(1, int(cache_slices))
+        self._plane_transform = plane_transform
         self._accessors: list[_SingleTileZAccessor] = []
         self._cache: list[dict[int, np.ndarray]] = [{} for _ in self._paths]
         try:
@@ -332,6 +335,9 @@ class LazyZTileReader:
             return cache[z_clamped]
 
         arr = self._accessors[tile_idx].read_plane_raw(z_clamped)
+        if self._plane_transform is not None:
+            # 线性裁边前预处理（如周期 FFT Riesz 边界去卷绕）：每张磁盘页仅变换一次，随后立即裁边缓存
+            arr = self._plane_transform(arr)
         c = self._crop
         if c > 0:
             arr = arr[c:-c, c:-c]
@@ -837,21 +843,55 @@ def run_streaming_3d_stitching(
     out_crop_h, out_crop_w = int(y1 - y0), int(x1 - x0)
 
     # 阶段 3.5：通过惰性读取器仅加载中央 5 层并按 Z 位姿对齐，低内存完成样本无关重叠区精修
+    # （定量相位模态先读取未裁边均值平面以检测并验证周期 FFT Riesz 边界脉冲；其它模态直接裁边读取）
     n_avg = min(5, slab_depth)
     mid_start = reg_z_start + (slab_depth - n_avg) // 2
-    z_aligned_means: list[np.ndarray] = [np.zeros((ht, wt), dtype=np.float32) for _ in range(n_tiles)]
-    with LazyZTileReader(paths, z_dim=z_dim, border_crop_px=crop, cache_slices=2) as s35_reader:
+    can_check_riesz = bool(
+        resolved_modality == MODALITY_QUANTITATIVE_PHASE
+        and vig_profile.correction_kind == "additive"
+        and flat_field is None
+        and vignetting_mode != "none"
+        and n_tiles >= 2
+        and ((register and len(valid_links) >= 2) or (not register and positions is not None))
+    )
+    s35_crop = 0 if can_check_riesz else crop
+    s35_h, s35_w = (raw_h, raw_w) if can_check_riesz else (ht, wt)
+    s35_means: list[np.ndarray] = [np.zeros((s35_h, s35_w), dtype=np.float32) for _ in range(n_tiles)]
+    with LazyZTileReader(paths, z_dim=z_dim, border_crop_px=s35_crop, cache_slices=2) as s35_reader:
         for z_out in range(mid_start, mid_start + n_avg):
             for k in range(n_tiles):
                 z_src = float(z_out) - (float(pos_z_centered[k]) if align_z else 0.0)
                 plane_k, _ = s35_reader.get_interpolated_slice(k, z_src)
-                z_aligned_means[k] += plane_k
+                s35_means[k] += plane_k
     for k in range(n_tiles):
-        z_aligned_means[k] /= float(n_avg)
+        s35_means[k] /= float(n_avg)
+
+    riesz_plan: PeriodicRieszDewrapPlan | None = None
+    riesz_diag: dict[str, Any] = {"enabled": False, "reason": "not_applicable"}
+    if can_check_riesz:
+        riesz_plan, dewrapped_means, riesz_diag = evaluate_and_build_periodic_riesz_plan(
+            s35_means, opt_positions, border_crop_px=crop, device=device
+        )
+        if riesz_plan is not None and dewrapped_means is not None:
+            z_aligned_means = dewrapped_means
+            z_tb_lr = riesz_diag.get("impulse_z_tb_lr", [0.0, 0.0])
+            lf_b = float(riesz_diag.get("overlap_lf_rms_before", 0.0))
+            lf_a = float(riesz_diag.get("overlap_lf_rms_after", 0.0))
+            _emit(
+                f"检测到周期 FFT 相位重建边界脉冲（{z_tb_lr[0]:.1f}σ / {z_tb_lr[1]:.1f}σ），"
+                f"已启用精确 2D Riesz 边界去卷绕（重叠低频 RMS：{lf_b:.4g} -> {lf_a:.4g}）"
+            )
+        else:
+            z_aligned_means = [
+                np.ascontiguousarray(m[crop:-crop, crop:-crop]) if crop > 0 else m for m in s35_means
+            ]
+        del s35_means
+    else:
+        z_aligned_means = s35_means
 
     is_sparse_bg = bool(vig_profile.diagnostics.get("sparse_dark_bg", False))
-    if register and flat_field is None and vignetting_mode != "none" and len(valid_links) >= 2:
-        if resolved_modality == MODALITY_FLUORESCENCE:
+    if flat_field is None and vignetting_mode != "none":
+        if register and len(valid_links) >= 2 and resolved_modality == MODALITY_FLUORESCENCE:
             vig_profile = estimate_vignetting_from_overlaps(
                 z_aligned_means,
                 opt_positions,
@@ -862,7 +902,11 @@ def run_streaming_3d_stitching(
                 bounds=shading_bounds,
                 include_linear_tilt=(not is_sparse_bg),
             )
-        elif resolved_modality == MODALITY_QUANTITATIVE_PHASE and vig_profile.correction_kind == "additive":
+        elif (
+            resolved_modality == MODALITY_QUANTITATIVE_PHASE
+            and vig_profile.correction_kind == "additive"
+            and ((register and len(valid_links) >= 2) or riesz_plan is not None)
+        ):
             vig_profile = estimate_additive_bowl_from_overlaps(
                 z_aligned_means,
                 opt_positions,
@@ -949,7 +993,11 @@ def run_streaming_3d_stitching(
 
     try:
         with LazyZTileReader(
-            paths, z_dim=z_dim, border_crop_px=crop, cache_slices=reader_cache_slices
+            paths,
+            z_dim=z_dim,
+            border_crop_px=crop,
+            cache_slices=reader_cache_slices,
+            plane_transform=(riesz_plan.dewrap_plane if riesz_plan is not None else None),
         ) as reader:
 
             def _load_corrected_slice(z_idx: int) -> tuple[list[np.ndarray], list[float]]:
@@ -1153,6 +1201,7 @@ def run_streaming_3d_stitching(
                 "stream_blend_write": round(t_stream, 3),
                 "total": round(t_total, 3),
             },
+            "periodic_riesz_dewrap": riesz_diag,
             "vignetting": vig_profile.diagnostics,
             "pose_graph": pose_diag,
             "links": [

@@ -26,6 +26,11 @@ from .modality import (
     get_modality_policy,
     resolve_blend_mode,
 )
+from .periodic_dewrap import (
+    PeriodicRieszDewrapPlan,
+    detect_periodic_riesz_boundary_artifact,
+    evaluate_and_build_periodic_riesz_plan,
+)
 from .photometry_equalizer import PhotometryResult, apply_photometry, equalize_photometry
 from .pipeline import run_tile_stitching
 from .pose_optimization import PoseGraphResult, compute_penalty_and_clip, optimize_pose_graph
@@ -55,6 +60,7 @@ __all__ = [
     "MODALITY_QUANTITATIVE_PHASE",
     "ModalityPolicy",
     "PairRegistration",
+    "PeriodicRieszDewrapPlan",
     "PhotometryResult",
     "PoseGraphResult",
     "SUPPORTED_BLEND_MODES",
@@ -71,10 +77,12 @@ __all__ = [
     "compute_vignetting_factor",
     "connected_component_sizes",
     "detect_imaging_modality",
+    "detect_periodic_riesz_boundary_artifact",
     "equalize_photometry",
     "estimate_additive_bowl_from_overlaps",
     "estimate_vignetting",
     "estimate_vignetting_from_overlaps",
+    "evaluate_and_build_periodic_riesz_plan",
     "generate_spiral_grid_order",
     "get_modality_policy",
     "infer_grid_shape",

@@ -38,10 +38,49 @@ from .modality import (
     get_modality_policy,
     resolve_blend_mode,
 )
+from .periodic_dewrap import evaluate_and_build_periodic_riesz_plan
 from .photometry_equalizer import apply_photometry, equalize_photometry
 from .pose_optimization import optimize_pose_graph
 from .registration_3d import register_overlapping_tiles, resolve_auto_scan_order, score_scan_topology
 from .seam_blending import assemble_tiles_stitch
+
+
+def _compute_z_aligned_raw_means(
+    raw_tiles: Sequence[np.ndarray],
+    opt_positions: np.ndarray,
+    *,
+    is_3d: bool,
+    align_z: bool,
+    max_slices: int = 5,
+) -> list[np.ndarray]:
+    """提取未裁边视野中央最多 `max_slices` 层的 Z 对齐均值平面（与流式路径严格同构）。"""
+    if not is_3d:
+        return [np.asarray(t, dtype=np.float32) for t in raw_tiles]
+
+    n_tiles = len(raw_tiles)
+    z_dim = raw_tiles[0].shape[0]
+    n_avg = min(int(max_slices), z_dim)
+    mid_start = (z_dim - n_avg) // 2
+    if align_z and opt_positions.shape[1] == 3:
+        pos_z_c = opt_positions[:, 0] - float(np.median(opt_positions[:, 0]))
+    else:
+        pos_z_c = np.zeros(n_tiles, dtype=np.float64)
+
+    means: list[np.ndarray] = []
+    for k, vol in enumerate(raw_tiles):
+        acc = np.zeros((vol.shape[1], vol.shape[2]), dtype=np.float32)
+        for z_out in range(mid_start, mid_start + n_avg):
+            z_src = float(np.clip(float(z_out) - float(pos_z_c[k]), 0.0, float(z_dim - 1)))
+            z0 = int(np.floor(z_src))
+            z1 = min(z0 + 1, z_dim - 1)
+            wz = z_src - float(z0)
+            if wz < 1e-4 or z1 == z0:
+                acc += np.asarray(vol[z0], dtype=np.float32)
+            else:
+                acc += (1.0 - wz) * np.asarray(vol[z0], dtype=np.float32) + wz * np.asarray(vol[z1], dtype=np.float32)
+        acc /= float(n_avg)
+        means.append(acc)
+    return means
 
 
 def run_tile_stitching(
@@ -240,8 +279,9 @@ def run_tile_stitching(
         clipped_links = pose.clipped_links
         pose_diag = pose.diagnostics
 
-        # 阶段 3.5：利用刚求解出的亚像素重叠几何，对荧光暗角与无标记定量相位加性碗面做样本无关精修
+        # 阶段 3.5：利用刚求解出的亚像素重叠几何，对荧光暗角与无标记定量相位做样本无关精修
         # （宽场连续背景大拼图开启经验贝叶斯线性灯源偏心斜坡估计，避免宏观组织亮度梯度污染平场）
+        riesz_diag: dict[str, Any] = {"enabled": False, "reason": "not_applicable"}
         if (
             resolved_modality == MODALITY_FLUORESCENCE
             and flat_field is None
@@ -269,15 +309,29 @@ def run_tile_stitching(
             and vignetting_mode != "none"
             and sum(1 for lk in links if lk.valid) >= 2
         ):
+            raw_means = _compute_z_aligned_raw_means(raw_tiles, opt_positions, is_3d=is_3d, align_z=align_z)
+            riesz_plan, dewrapped_means, riesz_diag = evaluate_and_build_periodic_riesz_plan(
+                raw_means, opt_positions, border_crop_px=crop, device=device
+            )
+            del raw_means
+            if riesz_plan is not None and dewrapped_means is not None:
+                del corrected_tiles
+                tile_list = [
+                    riesz_plan.dewrap_volume_and_crop(t, border_crop_px=crop) for t in raw_tiles
+                ]
+                bowl_src = dewrapped_means
+            else:
+                bowl_src = tile_list
+                del corrected_tiles
             vig_profile = estimate_additive_bowl_from_overlaps(
-                tile_list,
+                bowl_src,
                 opt_positions,
                 modality=resolved_modality,
                 normalization=shading_normalization,
             )
-            del corrected_tiles
             corrected_tiles = [apply_vignetting_correction(t, vig_profile) for t in tile_list]
     else:
+        riesz_diag = {"enabled": False, "reason": "not_applicable"}
         links = (
             register_overlapping_tiles(
                 corrected_tiles,
@@ -297,6 +351,32 @@ def run_tile_stitching(
         loop_rms = loop_rms_xy = loop_rms_z = 0.0
         clipped_links = 0
         pose_diag = {"num_links": len(links), "valid_links": sum(1 for lk in links if lk.valid)}
+
+        if (
+            positions is not None
+            and n_tiles >= 2
+            and resolved_modality == MODALITY_QUANTITATIVE_PHASE
+            and vig_profile.correction_kind == "additive"
+            and flat_field is None
+            and vignetting_mode != "none"
+        ):
+            raw_means = _compute_z_aligned_raw_means(raw_tiles, opt_positions, is_3d=is_3d, align_z=align_z)
+            riesz_plan, dewrapped_means, riesz_diag = evaluate_and_build_periodic_riesz_plan(
+                raw_means, opt_positions, border_crop_px=crop, device=device
+            )
+            del raw_means
+            if riesz_plan is not None and dewrapped_means is not None:
+                del corrected_tiles
+                tile_list = [
+                    riesz_plan.dewrap_volume_and_crop(t, border_crop_px=crop) for t in raw_tiles
+                ]
+                vig_profile = estimate_additive_bowl_from_overlaps(
+                    dewrapped_means,
+                    opt_positions,
+                    modality=resolved_modality,
+                    normalization=shading_normalization,
+                )
+                corrected_tiles = [apply_vignetting_correction(t, vig_profile) for t in tile_list]
 
     # 阶段 4：模态感知全局光度增益或加性逐层基线均衡（就地修改内部副本，绝不修改调用方原数组且省去整卷内存拷贝）
     if equalize_exposure and n_tiles > 1:
@@ -416,6 +496,7 @@ def run_tile_stitching(
             "num_candidate_links": int(len(links)),
             "registered_pairs": int(len(valid_links)),
             "valid_bbox": valid_bbox,
+            "periodic_riesz_dewrap": riesz_diag,
             "vignetting": vig_profile.diagnostics,
             "pose_graph": pose_diag,
             "links": [

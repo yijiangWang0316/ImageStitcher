@@ -907,14 +907,14 @@ def estimate_additive_bowl_from_overlaps(
 
         med_gain = loss_zero - loss_med
         poly_gain = loss_zero - loss_poly
-        # 当标定后的非参数中值碗面通过严格重叠验证（alpha* >= 0.15 且重叠失配下降 >= 2%）：
-        # 若窄重叠已迫使多项式退化为纯二次抛物线（not use_r4），抛物线无法刻画 ODT 的“平底+陡边”
-        # 且极易向未观测的视野中心严重过冲（导致外框发暗与水底中心亮斑）；此时只要中值碗面
-        # 能覆盖多项式重叠收益的 35% 以上（或直接优于/持平多项式），即优先采纳无过冲的标定中值碗面。
+        # 非参数中值碗面与偶基底多项式碗面采用完全对称的最小显著收益门槛（0.4%），
+        # 避免在周期 Riesz 去卷绕已消除大部分伪影后，中值碗面因略低于 2% 门槛被拒、
+        # 反而回退到 0% 门槛的纯二次抛物线造成中心过冲；无碗面图像 alpha* -> 0 且收益为 0，绝不误扣。
+        min_rel_gain = 0.004
         med_preferred = (loss_med <= 1.05 * loss_poly) or (
             (not use_r4) and poly_gain > 0.0 and med_gain >= 0.35 * poly_gain
         )
-        if alpha_star >= 0.15 and loss_med < 0.98 * loss_zero and med_preferred:
+        if alpha_star >= 0.15 and loss_med < (1.0 - min_rel_gain) * loss_zero and med_preferred:
             bowl_cal = (alpha_star * bowl_med_raw).astype(np.float32)
             bowl_cal -= float(np.mean(bowl_cal))
             return VignettingProfile(
@@ -939,8 +939,8 @@ def estimate_additive_bowl_from_overlaps(
                 },
             )
 
-    # 若连重叠多项式都无法改善重叠失配（例如完全平坦无碗面图像），返回零碗面保护真实样本
-    if loss_poly >= loss_zero:
+    # 若重叠多项式也无法带来显著的重叠失配下降（例如平坦无碗面或纯散粒噪声），返回零碗面保护真实样本
+    if loss_poly >= (1.0 - 0.004) * loss_zero:
         bowl_full = zeros
     else:
         bowl_full = bowl_poly
