@@ -13,7 +13,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 
@@ -135,15 +137,32 @@ def _project_tile_for_modality(tile: np.ndarray) -> np.ndarray:
     raise ValueError(f"输入视野维度必须为 2D (Y, X) 或 3D (Z, Y, X)，当前为 {arr.shape}")
 
 
-def detect_imaging_modality(tiles: list[np.ndarray] | np.ndarray) -> tuple[str, dict[str, float]]:
-    """根据多视野像素值分布的符号、中位数基线与偏态特征自动判别成像模态。
+def detect_imaging_modality(
+    tiles: Sequence[np.ndarray] | np.ndarray,
+    *,
+    encoding_hint: str = "auto",
+) -> tuple[str, dict[str, Any]]:
+    """根据多视野像素值分布的符号、中位数基线与偏态特征自动判别成像模态（支持 `encoding_hint` 编码提示）。
+
+    参数：
+    - `encoding_hint`: `"auto"`（默认，仅依像素与位深推断）或 `"ri_uint16"`（明确声明输入为
+      `(RI - 1.0) * 65535` 线性偏移量化折射率，统一换算回物理折射率分母避免编码依赖）。
 
     判别顺序严格按物理特征区分度从强到弱排列：
-    1. 存在明显负值（< -1e-4），或浮点值围绕非零基线窄幅波动（如折射率 1.333 ± 0.01）-> `quantitative_phase`；
-    2. 中位数偏高且下尾远长于上尾（亮背景里分布着暗细胞）-> `brightfield`；
-    3. 16 位整数高直流偏置 + 窄对称波动（常见于量化编码的相位/折射率 TIFF）-> `quantitative_phase`；
-    4. 其余非负、背景低、前景亮的分布 -> `fluorescence`。
+    1. 显式 `ri_uint16` 编码提示或存在明显负值（< -1e-4）-> `quantitative_phase`；
+    2. 物理浮点折射率标尺（`1.05 <= p50 <= 2.0`，严格高于 `[0, 1]` 归一化明场）且围绕介质基线窄幅起伏
+       -> `quantitative_phase`；
+    3. `uint16` 偏移折射率带（`16384 <= p50 <= 32768`）且存在双侧相位起伏（`upper_tail >= 0.15 * lower_tail`）
+       时，采用与原始浮点等价的分母 `p50 + 65535` 校验下尾与离散度，确保 `(RI - 1) * 65535` 编码一致性；
+    4. 亮背景 + 暗吸收负偏态（含低对比度 `>= 1.5%` 下尾明场）-> `brightfield`；
+    5. 其余非负浮点窄幅基线或高基座整数对称分布 -> `quantitative_phase`；
+    6. 其余非负暗背景亮前景分布 -> `fluorescence`。
+
+    `stats["confidence"]` 标明 `"high"` 或 `"low"`；低置信度时建议优先通过采集元数据或显式 `--modality` 指定。
     """
+    if encoding_hint not in {"auto", "ri_uint16"}:
+        raise ValueError(f"不支持的 encoding_hint={encoding_hint!r}，可选 'auto' 或 'ri_uint16'")
+
     planes = [_project_tile_for_modality(t) for t in tiles]
     # 确定性等距抽样至约 128x128，确保大视野也能在毫秒内完成判别
     samples = []
@@ -151,7 +170,10 @@ def detect_imaging_modality(tiles: list[np.ndarray] | np.ndarray) -> tuple[str, 
         step_y = max(1, p.shape[0] // 128)
         step_x = max(1, p.shape[1] // 128)
         samples.append(p[::step_y, ::step_x].ravel())
-    vals = np.concatenate(samples).astype(np.float64)
+    raw_vals = np.concatenate(samples).astype(np.float64)
+    vals = raw_vals[np.isfinite(raw_vals)]
+    if vals.size == 0:
+        return MODALITY_FLUORESCENCE, {"confidence": "low", "reason": "no_finite_pixels"}
 
     v_min = float(np.min(vals))
     v_max = float(np.max(vals))
@@ -160,9 +182,13 @@ def detect_imaging_modality(tiles: list[np.ndarray] | np.ndarray) -> tuple[str, 
     rel_std = std / max(abs(p50), 1e-6)
     upper_tail = max(p99 - p50, 0.0)
     lower_tail = max(p50 - p1, 0.0)
+    rel_lower_tail = lower_tail / max(abs(p50), 1e-6)
 
     first_dtype = np.asarray(tiles[0]).dtype
-    stats = {
+    is_float = first_dtype.kind == "f"
+    is_u16 = first_dtype == np.dtype(np.uint16)
+
+    stats: dict[str, Any] = {
         "min": v_min,
         "p1": p1,
         "p10": p10,
@@ -172,28 +198,51 @@ def detect_imaging_modality(tiles: list[np.ndarray] | np.ndarray) -> tuple[str, 
         "max": v_max,
         "std": std,
         "rel_std": rel_std,
+        "rel_lower_tail": rel_lower_tail,
+        "encoding_hint": encoding_hint,
+        "confidence": "high",
     }
+
+    if encoding_hint == "ri_uint16":
+        stats["source"] = "encoding_hint"
+        return MODALITY_QUANTITATIVE_PHASE, stats
 
     # 规则 1a：存在明显负值（有符号相位/光程差），直接判为无标记定量相位
     if v_min < -1e-4:
         return MODALITY_QUANTITATIVE_PHASE, stats
 
-    # 规则 2：透射明场（高亮背景 + 暗吸收样本导致强负偏态，且 1% 分位相对背景至少有 5% 真实光吸收跌落；
-    # 既保证归一化 [0, 1] float32 明场不被误判，又防止 3D PGT / ODT 围绕 1.333 的 <1% 缺锥暗晕被误判为明场）
-    rel_lower_tail = lower_tail / max(abs(p50), 1e-6)
+    # 规则 1b：物理浮点折射率标尺（水基线约 1.333，p50 严格高于归一化 [0, 1] 明场上界 1.05）
+    if is_float and 1.05 <= p50 <= 2.0 and v_max <= 3.0 and rel_std < 0.08 and rel_lower_tail < 0.08:
+        if lower_tail > 1.6 * max(upper_tail, 1e-6) and rel_lower_tail >= 0.02:
+            stats["confidence"] = "low"
+        return MODALITY_QUANTITATIVE_PHASE, stats
+
+    # 规则 1c：uint16 偏移编码折射率 (RI - 1.0) * 65535（典型介质基线 p50 ∈ [16384, 32768]）
+    # 存在双侧相位起伏时换算回物理分母 (p50 + 65535)，消除减一量化带来的 4× 比例失真
+    if is_u16 and 16384.0 <= p50 <= 32768.0 and v_max < 55000.0:
+        ri_denom = p50 + 65535.0
+        ri_rel_std = std / ri_denom
+        ri_rel_lower = lower_tail / ri_denom
+        is_two_sided = upper_tail >= 0.15 * max(lower_tail, 1e-6)
+        if is_two_sided and ri_rel_std < 0.08 and ri_rel_lower < 0.08 and upper_tail < 1.8 * max(lower_tail, 1e-6):
+            if lower_tail > 1.6 * max(upper_tail, 1e-6):
+                stats["confidence"] = "low"
+            return MODALITY_QUANTITATIVE_PHASE, stats
+
+    # 规则 2：透射明场（高亮背景 + 暗吸收负偏态，覆盖低对比度 >= 1.5% 下尾明场）
     if (
         v_max > 0.0
         and p50 > 0.35 * v_max
         and lower_tail > 1.6 * max(upper_tail, 1e-6)
-        and rel_lower_tail >= 0.05
+        and rel_lower_tail >= 0.015
     ):
+        if rel_lower_tail < 0.05:
+            stats["confidence"] = "low"
         return MODALITY_BRIGHTFIELD, stats
 
-    # 规则 1b：非负浮点数据围绕非零介质基线（如水折射率 1.333）窄幅起伏
-    if first_dtype.kind == "f" and abs(p50) > 0.1 and rel_std < 0.08:
+    # 规则 3：其余非负浮点窄幅基线或高直流偏置整数对称分布
+    if is_float and abs(p50) > 0.1 and rel_std < 0.08:
         return MODALITY_QUANTITATIVE_PHASE, stats
-
-    # 规则 3：整数偏移编码的定量相位/折射率（高直流基座 + 极窄对称方差）
     if p50 > 1000.0 and rel_std < 0.04 and upper_tail < 1.8 * max(lower_tail, 1e-6):
         return MODALITY_QUANTITATIVE_PHASE, stats
 

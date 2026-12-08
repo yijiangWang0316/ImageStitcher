@@ -605,3 +605,109 @@ def test_discover_auto_unwraps_single_nested_timestamp_wrapper_dir(tmp_path: Pat
     assert len(files) == 4
     assert ctx.grid_shape == (2, 2)
     assert ctx.overlap == pytest.approx(0.20)
+
+
+def test_p0_direct_streaming_api_refuses_to_overwrite_input_tile(tmp_path: Path) -> None:
+    """[P0 回归] 直接调用 `run_streaming_3d_stitching` 时，输出指向原片或其路径别名/硬链接必须拒绝。"""
+    import os
+
+    from image_stitcher.tile_stitching import run_streaming_3d_stitching
+
+    in_dir = tmp_path / "tiles_3d"
+    in_dir.mkdir()
+    paths: list[Path] = []
+    for k in range(2):
+        p = in_dir / f"Tile_{k}.tif"
+        tifffile.imwrite(
+            str(p),
+            np.full((4, 48, 48), 100 + 50 * k, dtype=np.uint16),
+            photometric="minisblack",
+            metadata={"axes": "ZYX"},
+        )
+        paths.append(p)
+
+    orig_bytes = paths[0].read_bytes()
+    pos = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 36.0]], dtype=np.float64)
+
+    # 1. 直接指向 tile_paths[0]
+    with pytest.raises(ValueError, match="覆盖原片"):
+        run_streaming_3d_stitching(paths, paths[0], positions=pos, register=False, device="cpu")
+    assert paths[0].read_bytes() == orig_bytes
+
+    # 2. 规范化相对段（`in_dir/../tiles_3d/Tile_0.tif`）与大小写别名
+    alias_path = in_dir / ".." / "tiles_3d" / "tile_0.tif"
+    if os.name == "nt":
+        with pytest.raises(ValueError, match="覆盖原片"):
+            run_streaming_3d_stitching(paths, alias_path, positions=pos, register=False, device="cpu")
+        assert paths[0].read_bytes() == orig_bytes
+
+    # 3. 同文件硬链接别名（os.path.samefile）
+    hardlink = tmp_path / "alias_hardlink.tif"
+    try:
+        os.link(str(paths[0]), str(hardlink))
+    except OSError:
+        hardlink = None
+    if hardlink is not None:
+        with pytest.raises(ValueError, match="覆盖原片"):
+            run_streaming_3d_stitching(paths, hardlink, positions=pos, register=False, device="cpu")
+        assert paths[0].read_bytes() == orig_bytes
+
+
+def test_single_channel_leaf_dir_preserved_and_context_modality_priority(tmp_path: Path) -> None:
+    """[P1 回归] 无元数据单通道 `root/488nm/` 不得被误解包吞掉；`stitch_context.json` 模态优先于像素阈值。"""
+    from image_stitcher.dataset_io import infer_modality_from_context
+
+    # 1. 仅含单个图块叶子通道 `488nm` 且无 stitch_context.json
+    root = tmp_path / "single_ch_root"
+    ch_dir = root / "488nm"
+    ch_dir.mkdir(parents=True)
+    for k in range(2):
+        tifffile.imwrite(str(ch_dir / f"fov_{k}.tif"), np.full((48, 48), 100 + 20 * k, dtype=np.uint16))
+
+    ch_list = [d.name for d in list_channel_directories(root)]
+    assert ch_list == ["488nm"], f"单通道目录被误解包导致列表为空: {ch_list}"
+
+    r_exp, f_exp, _ = discover_tile_files(root, channel="488nm")
+    assert r_exp == ch_dir and len(f_exp) == 2
+
+    r_auto, f_auto, _ = discover_tile_files(root)
+    assert r_auto == ch_dir and len(f_auto) == 2
+
+    rc = cli_main([str(root), "--channel", "all", "--overlap", "0.2", "--device", "cpu", "--quiet"])
+    assert rc == 0
+    assert (root / "ImageStitcher_output" / "488nm_stitched.tif").is_file()
+
+    # 2. 元数据模态优先：即使明场像素对比度极低（下尾 ~2%），上下文 `BFKey` / `nameList` 也应优先定性
+    bf_root = tmp_path / "ctx_bf_root"
+    bf_ch = bf_root / "BF"
+    bf_ch.mkdir(parents=True)
+    (bf_root / "stitch_context.json").write_text(
+        json.dumps(
+            {
+                "nameList": ["BF"],
+                "keyList": ["BF"],
+                "BFKey": "BF",
+                "stitchParams": {"posRows": 1, "posCols": 2, "useRepeatRate": 0.8},
+            }
+        ),
+        encoding="utf-8",
+    )
+    rng = np.random.default_rng(19)
+    for k in range(2):
+        # 极低对比度 float32 落在 [1.28, 1.35] 看似 RI，但 stitch_context.json 明确声明 BF
+        img = np.full((48, 48), 1.333, dtype=np.float32)
+        img[10:20, 10:20] = 1.320
+        img += rng.normal(0.0, 5e-4, img.shape).astype(np.float32)
+        tifffile.imwrite(str(bf_ch / f"BF-{k}.tif"), img)
+    ctx = load_stitch_context(bf_root)
+    assert infer_modality_from_context(ctx, bf_ch) == MODALITY_BRIGHTFIELD
+    res = stitch_directory(
+        bf_root,
+        tmp_path / "ctx_bf_out.tif",
+        register=False,
+        photometry_mode="none",
+        vignetting_mode="none",
+        device="cpu",
+        save_preview=False,
+    )
+    assert res["summary"]["modality"] == MODALITY_BRIGHTFIELD

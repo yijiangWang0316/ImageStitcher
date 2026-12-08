@@ -873,3 +873,350 @@ def test_periodic_riesz_dewrap_pipeline_and_streaming_parity(tmp_path) -> None:
     rmse_on = float(np.std(vol_mem[1] - gt_crop))
     rmse_off = float(np.std(res_off["outputs"]["image"][1] - gt_crop))
     assert rmse_on < 0.35 * rmse_off, f"去卷绕后相对真值 RMSE 未显著下降: off={rmse_off:.4e}, on={rmse_on:.4e}"
+
+
+def test_codex_repro_a_and_b_bowl_identifiability_guards() -> None:
+    """[P1-A/B 回归] 复现 Codex A（11% 窄重叠二次碗面回退）与 B（周期==步距+亚像素漂移误扣），两者均须输出零碗面。"""
+    from image_stitcher.tile_stitching import estimate_additive_bowl_from_overlaps, run_tile_stitching
+
+    opts = dict(modality=MODALITY_QUANTITATIVE_PHASE, device="cpu", blend_mode="feather", equalize_exposure=False)
+
+    # A: 5×5，原块 232×332，裁边 16 px（~11% 重叠），无真实碗面；旧版会以 0.614% 收益回退扣除 0.992 mRIU 二次碗面
+    pos_a = np.array([(178 * r, 267 * c) for r in range(5) for c in range(5)], dtype=float)
+    yy, xx = np.mgrid[:944, :1400]
+    world = 1.333 + 0.00085 * np.sin(0.14 * yy) * np.cos(0.12 * xx)
+    world += 0.00255 * np.exp(-(((yy - 0.45 * 944) / (0.23 * 944)) ** 2) - (((xx - 0.55 * 1400) / (0.20 * 1400)) ** 2))
+    rng = np.random.default_rng(5)
+    tiles_a = []
+    for y, x in pos_a.astype(int):
+        ay, ax = 0.0935 * rng.uniform(0.55, 1.2, 2) * rng.choice([-1.0, 1.0], 2)
+        err_a = _make_dpc_boundary_wrap_error(232, 332, ay, ax, 0.35)
+        tiles_a.append(world[y : y + 232, x : x + 332].astype(np.float32) + err_a)
+    diag_a = run_tile_stitching(tiles_a, positions=pos_a, border_crop_px=16, register=False, align_z=False, **opts)[
+        "diagnostics"
+    ]
+    assert diag_a["periodic_riesz_dewrap"]["enabled"] is True
+    assert diag_a["periodic_riesz_dewrap"]["overlap_lf_huber_ratio"] < 0.05
+    assert float(diag_a["vignetting"]["bowl_ptp"]) == 0.0, (
+        f"窄重叠无真碗面样本不应回退扣除二次碗面: ptp={1000 * diag_a['vignetting']['bowl_ptp']:.3f} mRIU"
+    )
+
+    # 对照：窄重叠下存在**真实强二次光学碗面**（~2.0 mRIU）时仍应准确检出并恢复
+    u = np.linspace(-1.0, 1.0, 200, dtype=np.float32)[:, None]
+    v = np.linspace(-1.0, 1.0, 300, dtype=np.float32)[None, :]
+    true_bowl = (0.0012 * (u * u + v * v)).astype(np.float32)
+    true_bowl -= float(np.mean(true_bowl))
+    pos_r = np.array([(176 * r, 264 * c) for r in range(3) for c in range(3)], dtype=float)
+    tiles_r = [world[int(y) : int(y) + 200, int(x) : int(x) + 300].astype(np.float32) + true_bowl for y, x in pos_r]
+    prof_r = estimate_additive_bowl_from_overlaps(tiles_r, pos_r, modality=MODALITY_QUANTITATIVE_PHASE)
+    assert float(np.ptp(prof_r.additive_background)) > 0.70 * float(np.ptp(true_bowl))
+
+    # B: 3×4，视野 96×96，周期 == 步距 == 72 px，register=True 引入亚像素偏差；旧版误扣 1.210 mRIU
+    y_b, x_b = np.mgrid[:96, :96].astype(np.float64)
+    p = 2.0 * np.pi / 72.0
+    mod_b = np.cos(p * y_b + 1.1) * np.cos(p * x_b + 1.1) + 0.3 * np.cos(2.0 * p * x_b + 1.1)
+    tile_b = (1.333 + 0.00122 * mod_b).astype(np.float32)
+    pos_b = np.array([(72 * r, 72 * c) for r in range(3) for c in range(4)], dtype=float)
+    tiles_b = [tile_b.copy() for _ in pos_b]
+    res_b = run_tile_stitching(tiles_b, positions=pos_b, register=True, **opts)
+    diag_b = res_b["diagnostics"]
+    assert float(diag_b["vignetting"]["bowl_ptp"]) == 0.0, (
+        f"周期==步距样本在亚像素偏差下被误扣碗面: ptp={1000 * diag_b['vignetting']['bowl_ptp']:.3f} mRIU"
+    )
+    assert float(np.ptp(res_b["outputs"]["image"])) > 0.90 * float(np.ptp(tile_b))
+
+
+def test_periodic_riesz_per_axis_gate_one_sided_rejection_and_11px_overlap() -> None:
+    """[P1/P2 回归] 逐轴独立门控保护真实左边界细丝、拒识单侧边脉冲，并支持 96 px 视野 11 px 重叠验证。"""
+    from image_stitcher.tile_stitching import (
+        detect_periodic_riesz_boundary_artifact,
+        evaluate_and_build_periodic_riesz_plan,
+    )
+
+    h, w, step = 192, 192, 144
+    pos = np.array([[0.0, 0.0], [0.0, float(step)], [float(step), 0.0], [float(step), float(step)]], dtype=float)
+    yy, xx = np.mgrid[: h + step, : w + step].astype(np.float32)
+    world = (1.333 + 0.0003 * np.sin(0.11 * yy) * np.cos(0.13 * xx)).astype(np.float32)
+    # 在整幅画布最左外边界（未重叠区 x=0..2）放一条真实 4.0 mRIU 细丝
+    world[:, 0] += 0.0040
+    world[:, 1] += 0.0025
+
+    # 仅注入上下（TB）周期卷绕误差，绝不注入左右（LR）卷绕
+    amps_y = [0.014, -0.013, -0.011, 0.012]
+    tiles = [
+        (
+            world[int(py) : int(py) + h, int(px) : int(px) + w]
+            + _make_dpc_boundary_wrap_error(h, w, amp_y=ay, amp_x=0.0)
+        ).astype(np.float32)
+        for (py, px), ay in zip(pos, amps_y, strict=True)
+    ]
+    plan, cleaned, diag = evaluate_and_build_periodic_riesz_plan(tiles, pos, border_crop_px=0, device="cpu")
+    assert plan is not None and cleaned is not None
+    assert diag["active_axes_tb_lr"] == [True, False], f"单轴 TB 卷绕误启用了 LR 轴: {diag}"
+    # 验证最左外边界真实细丝（相对真值 4.0 mRIU）峰值未被削弱（旧版由 4.00 降至 1.78 mRIU）
+    true_fil = float(np.median(world[32 : h - 32, 0] - 1.333))
+    clean_fil = float(np.median(cleaned[0][32:-32, 0] - 1.333))
+    assert clean_fil > 0.90 * true_fil, (
+        f"左边界真实细丝被误削弱: true={true_fil * 1000:.2f} -> {clean_fil * 1000:.2f} mRIU"
+    )
+
+    # 单侧脉冲（仅 y=0 处非零，y=H-1 干净）必须被双侧同号门控 1 拒绝
+    one_sided = np.full((192, 192), 1.333, dtype=np.float32)
+    one_sided[0, :] += 0.010
+    one_sided[1, :] += 0.004
+    hit_one, info_one = detect_periodic_riesz_boundary_artifact([one_sided, one_sided])
+    assert hit_one is False, f"单侧脉冲不应通过门控 1: {info_one}"
+
+    # 96×96 图块 + 11 px 重叠（step=85）：门控 2 不得判为 no_overlaps
+    pos_96 = np.array([[0.0, 0.0], [0.0, 85.0], [85.0, 0.0], [85.0, 85.0]], dtype=float)
+    tiles_96 = [
+        (1.333 + _make_dpc_boundary_wrap_error(96, 96, amp_y=0.015 * s, amp_x=-0.012 * s)).astype(np.float32)
+        for s in (1.0, -1.0, -0.8, 1.1)
+    ]
+    _, _, diag_96 = evaluate_and_build_periodic_riesz_plan(tiles_96, pos_96, border_crop_px=0, device="cpu")
+    assert diag_96.get("overlap_pairs", 0) >= 2
+    assert diag_96["enabled"] is True
+
+
+def test_periodic_riesz_per_z_slice_alternating_clean_outer_and_sparse_parity(tmp_path) -> None:
+    """[P1 回归] 逐 Z 层门控：反号卷绕不抵消、干净端层零修改、24 层局部卷绕内存与流式判定一致。"""
+    import tifffile
+
+    from image_stitcher.tile_stitching import run_streaming_3d_stitching, run_tile_stitching
+
+    h, w, step, crop = 128, 128, 96, 8
+    pos = np.array([[0.0, 0.0], [0.0, float(step)], [float(step), 0.0], [float(step), float(step)]], dtype=float)
+    yy, xx = np.mgrid[: h + step, : w + step].astype(np.float32)
+    base_2d = (1.333 + 0.0004 * np.sin(0.15 * yy) * np.cos(0.13 * xx)).astype(np.float32)
+    base_errs = [
+        _make_dpc_boundary_wrap_error(h, w, amp_y=ay, amp_x=ax)
+        for ay, ax in [(0.012, 0.010), (-0.011, 0.009), (-0.010, -0.012), (0.013, -0.008)]
+    ]
+
+    def _run_both(tag: str, z_scales: list[float]) -> tuple[dict, dict, np.ndarray, np.ndarray, list[np.ndarray]]:
+        d = tmp_path / tag
+        d.mkdir()
+        vols: list[np.ndarray] = []
+        paths = []
+        for k, (py, px) in enumerate(pos.astype(int)):
+            patch = base_2d[py : py + h, px : px + w]
+            vol = np.stack([(patch + sc * base_errs[k]).astype(np.float32) for sc in z_scales], axis=0)
+            vols.append(vol)
+            p = d / f"t_{k}.tif"
+            tifffile.imwrite(str(p), vol, photometric="minisblack", metadata={"axes": "ZYX"})
+            paths.append(p)
+        common = dict(
+            positions=pos,
+            modality=MODALITY_QUANTITATIVE_PHASE,
+            border_crop_px=crop,
+            register=False,
+            align_z=False,
+            equalize_exposure=False,
+            blend_mode="feather",
+            crop_to_valid=False,
+            device="cpu",
+        )
+        rm = run_tile_stitching(vols, **common)
+        out_p = d / "stream.tif"
+        rs = run_streaming_3d_stitching(paths, out_p, **common)
+        return rm["diagnostics"], rs["diagnostics"], rm["outputs"]["image"], tifffile.imread(str(out_p)), vols
+
+    # (a) 反号卷绕 [-1, 1, -2, 2, 0]（Z 均值严格为 0）：两条路径都必须启用 0..3 层、跳过第 4 层
+    dm_a, ds_a, vm_a, vs_a, _ = _run_both("alt", [-1.0, 1.0, -2.0, 2.0, 0.0])
+    assert dm_a["periodic_riesz_dewrap"]["enabled_z_ranges"] == [[0, 3]]
+    assert ds_a["periodic_riesz_dewrap"]["enabled_z_ranges"] == [[0, 3]]
+    np.testing.assert_allclose(vs_a, vm_a, atol=2e-5, rtol=0.0)
+
+    # (b) 中间 5 层有卷绕、首尾层干净：两条路径首尾层必须保持零修改
+    dm_b, ds_b, vm_b, vs_b, vols_b = _run_both("outer_clean", [0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0])
+    assert dm_b["periodic_riesz_dewrap"]["enabled_z_ranges"] == [[1, 5]]
+    assert ds_b["periodic_riesz_dewrap"]["enabled_z_ranges"] == [[1, 5]]
+    ref_clean = run_tile_stitching(
+        vols_b,
+        positions=pos,
+        modality=MODALITY_QUANTITATIVE_PHASE,
+        border_crop_px=crop,
+        vignetting_mode="none",
+        register=False,
+        align_z=False,
+        equalize_exposure=False,
+        blend_mode="feather",
+        crop_to_valid=False,
+        device="cpu",
+    )["outputs"]["image"]
+    np.testing.assert_allclose(vm_b[0], ref_clean[0], atol=1e-6, rtol=0.0)
+    np.testing.assert_allclose(vm_b[-1], ref_clean[-1], atol=1e-6, rtol=0.0)
+    np.testing.assert_allclose(vs_b[0], ref_clean[0], atol=1e-6, rtol=0.0)
+    np.testing.assert_allclose(vs_b[-1], ref_clean[-1], atol=1e-6, rtol=0.0)
+
+    # (c) 24 层仅 Z=3 存在卷绕：内存与流式路径必须同样仅在第 3 层启用
+    scales_24 = [0.0] * 24
+    scales_24[3] = 1.5
+    dm_c, ds_c, _, _, _ = _run_both("sparse24", scales_24)
+    assert dm_c["periodic_riesz_dewrap"]["enabled_z_ranges"] == [[3, 3]]
+    assert ds_c["periodic_riesz_dewrap"]["enabled_z_ranges"] == [[3, 3]]
+
+
+def test_z_boundary_no_zero_pixels_and_cross_engine_parity_all_modes(tmp_path) -> None:
+    """[P1 回归] ΔZ=2、ΔX=48.49 恒值双视野：overlap_cosine/multiband/poisson 首末层零归零像元且跨引擎一致。"""
+    import tifffile
+
+    from image_stitcher.tile_stitching import run_streaming_3d_stitching, run_tile_stitching
+
+    vol0 = np.full((5, 96, 96), 100.0, dtype=np.float32)
+    vol1 = np.full((5, 96, 96), 900.0, dtype=np.float32)
+    p0 = tmp_path / "c0.tif"
+    p1 = tmp_path / "c1.tif"
+    tifffile.imwrite(str(p0), vol0, photometric="minisblack", metadata={"axes": "ZYX"})
+    tifffile.imwrite(str(p1), vol1, photometric="minisblack", metadata={"axes": "ZYX"})
+
+    pos = np.array([[0.0, 0.0, 0.0], [2.0, 0.0, 48.49]], dtype=np.float64)
+    for mode in ("overlap_cosine", "multiband", "poisson"):
+        common = dict(
+            positions=pos,
+            modality="brightfield",
+            vignetting_mode="none",
+            photometry_mode="none",
+            equalize_exposure=False,
+            register=False,
+            align_z=True,
+            blend_mode=mode,
+            fill_mode="zero",
+            crop_to_valid=False,
+            device="cpu",
+        )
+        vol_mem = run_tile_stitching([vol0, vol1], **common)["outputs"]["image"]
+        out_p = tmp_path / f"st_{mode}.tif"
+        run_streaming_3d_stitching([p0, p1], out_p, **common)
+        vol_str = tifffile.imread(str(out_p))
+
+        assert vol_mem.shape == vol_str.shape
+        # 首末层不得出现因 1e-3 * 1e-4 <= 1e-7 除法阈值导致的 0 像元（旧版出现 96 / 78 个零像元）
+        assert int(np.count_nonzero(vol_mem[0] <= 1.0)) == 0, f"{mode} mem z=0 出现归零像元"
+        assert int(np.count_nonzero(vol_mem[-1] <= 1.0)) == 0, f"{mode} mem z=-1 出现归零像元"
+        assert int(np.count_nonzero(vol_str[0] <= 1.0)) == 0, f"{mode} stream z=0 出现归零像元"
+        assert int(np.count_nonzero(vol_str[-1] <= 1.0)) == 0, f"{mode} stream z=-1 出现归零像元"
+
+        # 内存与流式引擎对 Z 有效性权重（1.0 vs 1e-3）必须完全一致（旧版泊松首层 501.7 vs 320.7）
+        np.testing.assert_allclose(vol_str, vol_mem, atol=0.1, rtol=0.0)
+        # z=0 时 tile 1 越界（z_src=-1），重叠区应以在界内的 tile 0（100.0）为主
+        assert float(np.mean(vol_mem[0, 24:72, 56:88])) < 350.0
+
+
+def test_modality_low_contrast_brightfield_and_ri_encoding_invariance() -> None:
+    """[P1 回归] 4.9% 低对比度明场（float32/uint16）判为明场；3.5% 下尾 RI 及其 (RI-1)*65535 编码均判为定量相位。"""
+    from image_stitcher.tile_stitching import MODALITY_BRIGHTFIELD, detect_imaging_modality
+
+    # 1. 4.9% 低对比度明场（float32 [0,1] 与 uint16）
+    bf_f32 = np.full((100, 100), 0.80, dtype=np.float32)
+    bf_f32[:10, :20] = 0.80 * (1.0 - 0.049)  # 2% 像素构成 4.9% 暗下尾，无亮上尾
+    m_f32, s_f32 = detect_imaging_modality([bf_f32])
+    assert m_f32 == MODALITY_BRIGHTFIELD, f"4.9% float32 明场误判: {m_f32}, {s_f32}"
+    assert s_f32["confidence"] == "low"
+
+    bf_u16 = np.rint(bf_f32 * 50000.0).astype(np.uint16)
+    m_u16, s_u16 = detect_imaging_modality([bf_u16])
+    assert m_u16 == MODALITY_BRIGHTFIELD, f"4.9% uint16 明场误判: {m_u16}, {s_u16}"
+    assert s_u16["confidence"] == "low"
+
+    # 2. 同一物理 RI 样本（3.5% 浮点下尾 + 双侧上下尾），经 (RI - 1.0) * 65535 量化前后必须同判 quantitative_phase
+    ri_f32 = np.full((100, 100), 1.333, dtype=np.float32)
+    ri_f32[:5, :20] = 1.333 * (1.0 - 0.035)  # 1.286 RIU 暗下尾（1% 像素）
+    ri_f32[5:10, :20] = 1.333 * (1.0 + 0.020)  # 1.360 RIU 亮上尾（细胞核/脂滴）
+    ri_u16 = np.clip(np.rint((ri_f32 - 1.0) * 65535.0), 0, 65535).astype(np.uint16)
+
+    m_ri_f, s_ri_f = detect_imaging_modality([ri_f32])
+    m_ri_u, s_ri_u = detect_imaging_modality([ri_u16])
+    m_ri_hint, _ = detect_imaging_modality([ri_u16], encoding_hint="ri_uint16")
+    assert m_ri_f == MODALITY_QUANTITATIVE_PHASE, f"float32 RI 误判: {m_ri_f}, {s_ri_f}"
+    assert m_ri_u == MODALITY_QUANTITATIVE_PHASE, f"uint16 编码 RI 误判: {m_ri_u}, {s_ri_u}"
+    assert m_ri_hint == MODALITY_QUANTITATIVE_PHASE
+
+
+def test_nan_isolation_decoupled_explicit_bowl_and_auto_chunk_z(tmp_path) -> None:
+    """[P1/P2 回归] 单点 NaN 严格隔离、显式坐标下无卷绕真碗面独立精修、自适应 chunk_z 严控显存。"""
+    import tifffile
+
+    from image_stitcher.tile_stitching import (
+        PeriodicRieszDewrapPlan,
+        estimate_additive_bowl_from_overlaps,
+        evaluate_and_build_periodic_riesz_plan,
+        run_streaming_3d_stitching,
+        run_tile_stitching,
+    )
+    from image_stitcher.tile_stitching.periodic_dewrap import _auto_chunk_z
+
+    # 1. 单点 NaN 在 dewrap_batch_tensor 中绝不扩散到整幅 55,296 像元或同批正常切片
+    plan = PeriodicRieszDewrapPlan(192, 288, device="cpu")
+    clean_p = (1.333 + _make_dpc_boundary_wrap_error(192, 288, 0.008, -0.006)).astype(np.float32)
+    bad_p = clean_p.copy()
+    bad_p[90, 140] = np.nan
+    out_batch = plan.dewrap_batch_tensor(torch.from_numpy(np.stack([bad_p, clean_p], axis=0))).numpy()
+    assert int(np.isnan(out_batch[0]).sum()) == 1
+    assert np.all(np.isfinite(out_batch[1]))
+
+    # 2. 重叠区含单个 NaN 时 Gate 2 返回有限评分并记录 nonfinite_overlap_samples；碗面求解全有限
+    pos = np.array([[0.0, 0.0], [0.0, 200.0], [140.0, 0.0], [140.0, 200.0]], dtype=float)
+    t_list = [clean_p.copy() for _ in range(4)]
+    t_list[0][100, 220] = np.nan
+    _, _, diag_nan = evaluate_and_build_periodic_riesz_plan(t_list, pos, border_crop_px=0, device="cpu")
+    assert np.isfinite(diag_nan.get("overlap_lf_huber_ratio", 0.0))
+    assert diag_nan.get("nonfinite_overlap_samples", 0) >= 1
+    bowl_nan = estimate_additive_bowl_from_overlaps(t_list, pos, modality=MODALITY_QUANTITATIVE_PHASE)
+    assert np.all(np.isfinite(bowl_nan.additive_background))
+
+    # 3. register=False + 显式 positions，无周期卷绕的光滑真碗面在两条路径均应执行阶段 3.5 精修
+    h_b, w_b, step_b = 128, 128, 92
+    u = np.linspace(-1.0, 1.0, h_b, dtype=np.float32)[:, None]
+    v = np.linspace(-1.0, 1.0, w_b, dtype=np.float32)[None, :]
+    true_bowl = (0.0018 * (u * u + v * v)).astype(np.float32)
+    true_bowl -= float(np.mean(true_bowl))
+    pos_b = np.array([[0.0, 0.0], [0.0, float(step_b)], [float(step_b), 0.0], [float(step_b), float(step_b)]])
+    gy, gx = np.mgrid[: h_b + step_b, : w_b + step_b].astype(np.float32)
+    world_b = (1.333 + 0.0004 * np.sin(0.14 * gy) * np.cos(0.12 * gx)).astype(np.float32)
+    vols_b: list[np.ndarray] = []
+    paths_b = []
+    for k, (py, px) in enumerate(pos_b.astype(int)):
+        pl = (world_b[py : py + h_b, px : px + w_b] + true_bowl).astype(np.float32)
+        vol = np.repeat(pl[None, :, :], 3, axis=0)
+        vols_b.append(vol)
+        p = tmp_path / f"bowl_{k}.tif"
+        tifffile.imwrite(str(p), vol, photometric="minisblack", metadata={"axes": "ZYX"})
+        paths_b.append(p)
+    rm = run_tile_stitching(
+        vols_b,
+        positions=pos_b,
+        modality=MODALITY_QUANTITATIVE_PHASE,
+        register=False,
+        align_z=False,
+        equalize_exposure=False,
+        device="cpu",
+    )
+    rs = run_streaming_3d_stitching(
+        paths_b,
+        tmp_path / "bowl_stream.tif",
+        positions=pos_b,
+        modality=MODALITY_QUANTITATIVE_PHASE,
+        register=False,
+        align_z=False,
+        equalize_exposure=False,
+        device="cpu",
+    )
+    assert rm["diagnostics"]["periodic_riesz_dewrap"]["enabled"] is False
+    assert rs["diagnostics"]["periodic_riesz_dewrap"]["enabled"] is False
+    assert float(rm["diagnostics"]["vignetting"]["bowl_ptp"]) > 0.70 * float(np.ptp(true_bowl))
+    assert float(rs["diagnostics"]["vignetting"]["bowl_ptp"]) > 0.70 * float(np.ptp(true_bowl))
+
+    # 4. 1920×1920 默认自适应分块深度应为 1，严控 RTX 显存峰值增量（<< 400 MiB，旧版 chunk_z=8 为 1352 MiB）
+    assert _auto_chunk_z(1920, 1920) == 1
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+        base_mem = torch.cuda.memory_allocated()
+        plan_big = PeriodicRieszDewrapPlan(1920, 1920, device="cuda")
+        dummy = np.full((3, 1920, 1920), 1.333, dtype=np.float32)
+        _ = plan_big.dewrap_volume_and_crop(dummy, border_crop_px=96)
+        peak_delta_mib = (torch.cuda.max_memory_allocated() - base_mem) / (1024.0 * 1024.0)
+        del plan_big
+        torch.cuda.empty_cache()
+        assert peak_delta_mib < 400.0, f"1920×1920 默认去卷绕显存峰值过高: {peak_delta_mib:.1f} MiB"

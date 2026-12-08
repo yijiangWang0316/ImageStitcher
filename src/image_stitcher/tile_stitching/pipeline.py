@@ -38,49 +38,35 @@ from .modality import (
     get_modality_policy,
     resolve_blend_mode,
 )
-from .periodic_dewrap import evaluate_and_build_periodic_riesz_plan
+from .periodic_dewrap import (
+    PeriodicRieszDewrapPlan,
+    aggregate_per_slice_riesz_diagnostics,
+    evaluate_and_build_periodic_riesz_plan,
+    evaluate_slice_periodic_riesz,
+)
 from .photometry_equalizer import apply_photometry, equalize_photometry
 from .pose_optimization import optimize_pose_graph
 from .registration_3d import register_overlapping_tiles, resolve_auto_scan_order, score_scan_topology
 from .seam_blending import assemble_tiles_stitch
+from .streaming_pipeline import select_focus_z_slab_from_volumes
 
 
-def _compute_z_aligned_raw_means(
-    raw_tiles: Sequence[np.ndarray],
-    opt_positions: np.ndarray,
-    *,
-    is_3d: bool,
-    align_z: bool,
-    max_slices: int = 5,
-) -> list[np.ndarray]:
-    """提取未裁边视野中央最多 `max_slices` 层的 Z 对齐均值平面（与流式路径严格同构）。"""
-    if not is_3d:
-        return [np.asarray(t, dtype=np.float32) for t in raw_tiles]
+def _interp_volume_slice(vol: np.ndarray, z_src: float) -> tuple[np.ndarray, bool]:
+    """按连续实数层坐标 `z_src` 线性插值抽取 3D 体栈单层，返回 `(plane_f32, in_bounds)`。
 
-    n_tiles = len(raw_tiles)
-    z_dim = raw_tiles[0].shape[0]
-    n_avg = min(int(max_slices), z_dim)
-    mid_start = (z_dim - n_avg) // 2
-    if align_z and opt_positions.shape[1] == 3:
-        pos_z_c = opt_positions[:, 0] - float(np.median(opt_positions[:, 0]))
-    else:
-        pos_z_c = np.zeros(n_tiles, dtype=np.float64)
-
-    means: list[np.ndarray] = []
-    for k, vol in enumerate(raw_tiles):
-        acc = np.zeros((vol.shape[1], vol.shape[2]), dtype=np.float32)
-        for z_out in range(mid_start, mid_start + n_avg):
-            z_src = float(np.clip(float(z_out) - float(pos_z_c[k]), 0.0, float(z_dim - 1)))
-            z0 = int(np.floor(z_src))
-            z1 = min(z0 + 1, z_dim - 1)
-            wz = z_src - float(z0)
-            if wz < 1e-4 or z1 == z0:
-                acc += np.asarray(vol[z0], dtype=np.float32)
-            else:
-                acc += (1.0 - wz) * np.asarray(vol[z0], dtype=np.float32) + wz * np.asarray(vol[z1], dtype=np.float32)
-        acc /= float(n_avg)
-        means.append(acc)
-    return means
+    边界有效性规则 `-0.5 <= z_src <= (z_dim - 1) + 0.5` 与 `LazyZTileReader.get_interpolated_slice` 严格一致。
+    """
+    z_dim = int(vol.shape[0])
+    in_bounds = (-0.5 <= float(z_src)) and (float(z_src) <= float(z_dim - 1) + 0.5)
+    z_clamped = float(np.clip(z_src, 0.0, float(z_dim - 1)))
+    z0 = int(np.floor(z_clamped))
+    z1 = min(z0 + 1, z_dim - 1)
+    wz = z_clamped - float(z0)
+    if wz < 1e-4 or z1 == z0:
+        return np.asarray(vol[z0], dtype=np.float32), in_bounds
+    p0 = np.asarray(vol[z0], dtype=np.float32)
+    p1 = np.asarray(vol[z1], dtype=np.float32)
+    return ((1.0 - wz) * p0 + wz * p1).astype(np.float32), in_bounds
 
 
 def run_tile_stitching(
@@ -278,60 +264,7 @@ def run_tile_stitching(
         loop_rms_z = pose.loop_residual_rms_z
         clipped_links = pose.clipped_links
         pose_diag = pose.diagnostics
-
-        # 阶段 3.5：利用刚求解出的亚像素重叠几何，对荧光暗角与无标记定量相位做样本无关精修
-        # （宽场连续背景大拼图开启经验贝叶斯线性灯源偏心斜坡估计，避免宏观组织亮度梯度污染平场）
-        riesz_diag: dict[str, Any] = {"enabled": False, "reason": "not_applicable"}
-        if (
-            resolved_modality == MODALITY_FLUORESCENCE
-            and flat_field is None
-            and vignetting_mode != "none"
-            and sum(1 for lk in links if lk.valid) >= 2
-        ):
-            is_sparse_bg = bool(vig_profile.diagnostics.get("sparse_dark_bg", False))
-            vig_profile = estimate_vignetting_from_overlaps(
-                tile_list,
-                opt_positions,
-                dark_offset=vig_profile.dark_offset,
-                mode=vig_profile.mode,
-                modality=resolved_modality,
-                normalization=shading_normalization,
-                bounds=shading_bounds,
-                include_linear_tilt=(not is_sparse_bg),
-            )
-            # 先释放旧副本再重新校正，避免两份大三维体同时驻留主内存
-            del corrected_tiles
-            corrected_tiles = [apply_vignetting_correction(t, vig_profile) for t in tile_list]
-        elif (
-            resolved_modality == MODALITY_QUANTITATIVE_PHASE
-            and vig_profile.correction_kind == "additive"
-            and flat_field is None
-            and vignetting_mode != "none"
-            and sum(1 for lk in links if lk.valid) >= 2
-        ):
-            raw_means = _compute_z_aligned_raw_means(raw_tiles, opt_positions, is_3d=is_3d, align_z=align_z)
-            riesz_plan, dewrapped_means, riesz_diag = evaluate_and_build_periodic_riesz_plan(
-                raw_means, opt_positions, border_crop_px=crop, device=device
-            )
-            del raw_means
-            if riesz_plan is not None and dewrapped_means is not None:
-                del corrected_tiles
-                tile_list = [
-                    riesz_plan.dewrap_volume_and_crop(t, border_crop_px=crop) for t in raw_tiles
-                ]
-                bowl_src = dewrapped_means
-            else:
-                bowl_src = tile_list
-                del corrected_tiles
-            vig_profile = estimate_additive_bowl_from_overlaps(
-                bowl_src,
-                opt_positions,
-                modality=resolved_modality,
-                normalization=shading_normalization,
-            )
-            corrected_tiles = [apply_vignetting_correction(t, vig_profile) for t in tile_list]
     else:
-        riesz_diag = {"enabled": False, "reason": "not_applicable"}
         links = (
             register_overlapping_tiles(
                 corrected_tiles,
@@ -352,37 +285,181 @@ def run_tile_stitching(
         clipped_links = 0
         pose_diag = {"num_links": len(links), "valid_links": sum(1 for lk in links if lk.valid)}
 
-        if (
-            positions is not None
-            and n_tiles >= 2
-            and resolved_modality == MODALITY_QUANTITATIVE_PHASE
-            and vig_profile.correction_kind == "additive"
-            and flat_field is None
-            and vignetting_mode != "none"
-        ):
-            raw_means = _compute_z_aligned_raw_means(raw_tiles, opt_positions, is_3d=is_3d, align_z=align_z)
-            riesz_plan, dewrapped_means, riesz_diag = evaluate_and_build_periodic_riesz_plan(
-                raw_means, opt_positions, border_crop_px=crop, device=device
+    # 阶段 3.5：利用精确亚像素重叠几何，对荧光暗角与无标记定量相位做样本无关精修
+    # - 荧光宽场连续背景大拼图开启经验贝叶斯线性灯源偏心斜坡估计；
+    # - 定量相位（有效配准边 >= 2 或 register=False 且传入显式 positions）执行逐轴、逐 Z 层 2D Riesz 门控，
+    #   并在已拥有的去卷绕缓冲区内就地扣除重叠精修碗面（与去卷绕启用状态彻底解耦，绝不修改调用方原数组）。
+    riesz_diag: dict[str, Any] = {"enabled": False, "active_axes_tb_lr": [False, False], "reason": "not_applicable"}
+    valid_link_count = sum(1 for lk in links if lk.valid)
+    has_trusted_phase_geom = bool((register and valid_link_count >= 2) or ((not register) and (positions is not None)))
+    pre_z_aligned = False
+    tile_weights_per_z: np.ndarray | None = None
+
+    if (
+        resolved_modality == MODALITY_FLUORESCENCE
+        and flat_field is None
+        and vignetting_mode != "none"
+        and register
+        and valid_link_count >= 2
+    ):
+        is_sparse_bg = bool(vig_profile.diagnostics.get("sparse_dark_bg", False))
+        vig_profile = estimate_vignetting_from_overlaps(
+            tile_list,
+            opt_positions,
+            dark_offset=vig_profile.dark_offset,
+            mode=vig_profile.mode,
+            modality=resolved_modality,
+            normalization=shading_normalization,
+            bounds=shading_bounds,
+            include_linear_tilt=(not is_sparse_bg),
+        )
+        # 先释放旧副本再重新校正，避免两份大三维体同时驻留主内存
+        del corrected_tiles
+        corrected_tiles = [apply_vignetting_correction(t, vig_profile) for t in tile_list]
+    elif (
+        resolved_modality == MODALITY_QUANTITATIVE_PHASE
+        and vig_profile.correction_kind == "additive"
+        and flat_field is None
+        and vignetting_mode != "none"
+        and n_tiles >= 2
+        and has_trusted_phase_geom
+    ):
+        del corrected_tiles
+        if not is_3d:
+            riesz_plan, dewrapped_2d, riesz_diag = evaluate_and_build_periodic_riesz_plan(
+                raw_tiles, opt_positions, border_crop_px=crop, device=device
             )
-            del raw_means
-            if riesz_plan is not None and dewrapped_means is not None:
-                del corrected_tiles
-                tile_list = [
-                    riesz_plan.dewrap_volume_and_crop(t, border_crop_px=crop) for t in raw_tiles
-                ]
+            if riesz_plan is not None and dewrapped_2d is not None:
                 vig_profile = estimate_additive_bowl_from_overlaps(
-                    dewrapped_means,
+                    dewrapped_2d,
+                    opt_positions,
+                    modality=resolved_modality,
+                    normalization=shading_normalization,
+                )
+                corrected_tiles = [
+                    apply_vignetting_correction(p, vig_profile, inplace=True) for p in dewrapped_2d
+                ]
+            else:
+                vig_profile = estimate_additive_bowl_from_overlaps(
+                    tile_list,
                     opt_positions,
                     modality=resolved_modality,
                     normalization=shading_normalization,
                 )
                 corrected_tiles = [apply_vignetting_correction(t, vig_profile) for t in tile_list]
+        else:
+            z_dim = int(raw_tiles[0].shape[0])
+            slab_start, slab_end, _ = select_focus_z_slab_from_volumes(
+                raw_tiles, border_crop_px=crop, max_reg_slices=11
+            )
+            slab_depth = max(1, slab_end - slab_start)
+            n_avg = min(5, slab_depth)
+            mid_start = slab_start + (slab_depth - n_avg) // 2
+            mid_end = mid_start + n_avg
+
+            if align_z and opt_positions.shape[1] == 3:
+                pos_z_c = opt_positions[:, 0] - float(np.median(opt_positions[:, 0]))
+            else:
+                pos_z_c = np.zeros(n_tiles, dtype=np.float64)
+            has_z_shift_eff = bool(np.max(np.abs(pos_z_c)) >= 1e-4)
+
+            z_aligned_means = [np.zeros(tile_hw, dtype=np.float32) for _ in range(n_tiles)]
+            owned_tiles: list[np.ndarray] | None = None
+            if min(raw_h, raw_w) >= 64:
+                shared_plan = PeriodicRieszDewrapPlan(raw_h, raw_w, device=device)
+                slice_records: list[tuple[int, dict[str, Any]]] = []
+                tw_z_mat = np.ones((z_dim, n_tiles), dtype=np.float32) if has_z_shift_eff else None
+
+                for z_out in range(z_dim):
+                    raw_z: list[np.ndarray] = []
+                    for k in range(n_tiles):
+                        if has_z_shift_eff:
+                            pk, in_b = _interp_volume_slice(raw_tiles[k], float(z_out) - float(pos_z_c[k]))
+                            assert tw_z_mat is not None
+                            tw_z_mat[z_out, k] = 1.0 if in_b else 1e-3
+                        else:
+                            pk = np.asarray(raw_tiles[k][z_out], dtype=np.float32)
+                        raw_z.append(pk)
+
+                    use_tb, use_lr, cleaned_c, s_diag = evaluate_slice_periodic_riesz(
+                        raw_z, opt_positions, border_crop_px=crop, plan=shared_plan
+                    )
+                    slice_records.append((z_out, s_diag))
+
+                    if (use_tb or use_lr) and cleaned_c is not None:
+                        if owned_tiles is None:
+                            # 仅在确实有 Z 层启用去卷绕时才惰性分配整卷缓冲，干净体栈零额外拷贝
+                            owned_tiles = [
+                                np.empty((z_dim, tile_hw[0], tile_hw[1]), dtype=np.float32) for _ in range(n_tiles)
+                            ]
+                            for zp in range(z_out):
+                                for k in range(n_tiles):
+                                    if has_z_shift_eff:
+                                        prev_p, _ = _interp_volume_slice(raw_tiles[k], float(zp) - float(pos_z_c[k]))
+                                        owned_tiles[k][zp] = prev_p[crop:-crop, crop:-crop] if crop > 0 else prev_p
+                                    else:
+                                        owned_tiles[k][zp] = np.asarray(tile_list[k][zp], dtype=np.float32)
+                        for k in range(n_tiles):
+                            owned_tiles[k][z_out] = cleaned_c[k]
+                        if mid_start <= z_out < mid_end:
+                            for k in range(n_tiles):
+                                z_aligned_means[k] += cleaned_c[k]
+                    else:
+                        if owned_tiles is not None:
+                            for k in range(n_tiles):
+                                owned_tiles[k][z_out] = raw_z[k][crop:-crop, crop:-crop] if crop > 0 else raw_z[k]
+                        if mid_start <= z_out < mid_end:
+                            for k in range(n_tiles):
+                                z_aligned_means[k] += raw_z[k][crop:-crop, crop:-crop] if crop > 0 else raw_z[k]
+
+                riesz_diag = aggregate_per_slice_riesz_diagnostics(
+                    slice_records, total_z_slices=z_dim, band_px=shared_plan.band_px
+                )
+            else:
+                tw_z_mat = None
+                riesz_diag = {
+                    "enabled": False,
+                    "scope": "per_z_slice",
+                    "active_axes_tb_lr": [False, False],
+                    "reason": "tile_too_small",
+                }
+                for z_out in range(mid_start, mid_end):
+                    for k in range(n_tiles):
+                        if has_z_shift_eff:
+                            pk, _ = _interp_volume_slice(tile_list[k], float(z_out) - float(pos_z_c[k]))
+                        else:
+                            pk = np.asarray(tile_list[k][z_out], dtype=np.float32)
+                        z_aligned_means[k] += pk
+
+            for k in range(n_tiles):
+                z_aligned_means[k] /= float(n_avg)
+
+            vig_profile = estimate_additive_bowl_from_overlaps(
+                z_aligned_means,
+                opt_positions,
+                modality=resolved_modality,
+                normalization=shading_normalization,
+            )
+            del z_aligned_means
+
+            if owned_tiles is not None:
+                # 在独占的去卷绕三维缓冲区内就地扣除碗面，避免两份完整三维体同时驻留内存
+                corrected_tiles = [
+                    apply_vignetting_correction(vol, vig_profile, inplace=True) for vol in owned_tiles
+                ]
+                if has_z_shift_eff and tw_z_mat is not None:
+                    pre_z_aligned = True
+                    tile_weights_per_z = tw_z_mat
+            else:
+                corrected_tiles = [apply_vignetting_correction(t, vig_profile) for t in tile_list]
+
+    pos_for_stage45 = opt_positions[:, 1:3] if (pre_z_aligned and opt_positions.shape[1] == 3) else opt_positions
 
     # 阶段 4：模态感知全局光度增益或加性逐层基线均衡（就地修改内部副本，绝不修改调用方原数组且省去整卷内存拷贝）
     if equalize_exposure and n_tiles > 1:
         phot = equalize_photometry(
             corrected_tiles,
-            opt_positions,
+            pos_for_stage45,
             links,
             mode=photometry_mode,
             modality=resolved_modality,
@@ -408,10 +485,11 @@ def run_tile_stitching(
     )
     canvas_float, weight_map = assemble_tiles_stitch(
         equalized_tiles,
-        opt_positions,
+        pos_for_stage45,
         feather_fraction=feather_fraction,
         mode=resolved_blend_mode,
         pyramid_levels=pyramid_levels,
+        tile_weights_per_z=tile_weights_per_z,
         device=device,
     )
     del equalized_tiles, corrected_tiles

@@ -36,6 +36,7 @@ from .tile_stitching.streaming_pipeline import (
     TIFF_SUFFIXES,
     _format_imagej_description,
     _make_sibling_temp_path,
+    check_output_conflicts_with_inputs,
     classify_tiff_file,
     connected_component_sizes,
     inspect_tiff_stack,
@@ -153,6 +154,43 @@ def load_stitch_context(path: str | Path) -> StitchContext:
     )
 
 
+def infer_modality_from_context(ctx: StitchContext, tile_dir: Path) -> str | None:
+    """当 `stitch_context.json` 明确记录了当前通道的采集模态键时，优先返回对应模态。"""
+    if not ctx.raw:
+        return None
+    ch_name = tile_dir.name.strip().lower()
+    if not ch_name:
+        return None
+
+    name_list = [str(x).strip().lower() for x in (ctx.raw.get("nameList") or [])]
+    key_list = [str(x).strip().lower() for x in (ctx.raw.get("keyList") or [])]
+    bf_key = str(ctx.raw.get("BFKey") or "").strip().lower()
+
+    matched_key = ""
+    if ch_name in name_list:
+        idx = name_list.index(ch_name)
+        if idx < len(key_list):
+            matched_key = key_list[idx]
+
+    plan = ctx.raw.get("samplingPlan") or {}
+    for pair in (plan.get("flVec") or []):
+        if isinstance(pair, (list, tuple)) and pair and str(pair[0]).strip().lower() == ch_name:
+            return "fluorescence"
+    for pair in (plan.get("liveVec") or []):
+        if isinstance(pair, (list, tuple)) and len(pair) >= 2 and str(pair[0]).strip().lower() == ch_name:
+            matched_key = matched_key or str(pair[1]).strip().lower()
+
+    if bf_key and matched_key and matched_key == bf_key:
+        return "brightfield"
+    if any(tok in matched_key for tok in ("pgt", "odt", "qpi", "dpc", "phase", "ri_")):
+        return "quantitative_phase"
+    if any(tok in matched_key for tok in ("fl", "fluo", "gfp", "rfp", "dapi", "cy5", "405", "488", "561", "640")):
+        return "fluorescence"
+    if matched_key in {"bf", "brightfield"} or "brightfield" in matched_key:
+        return "brightfield"
+    return None
+
+
 def _is_output_artifact_name(path: Path) -> bool:
     """判断文件名是否属于本工具或常见拼接软件生成的产物名称（如 `*_stitched.tif` / `*_preview.png`）。"""
     stem_low = path.stem.lower()
@@ -223,16 +261,14 @@ def _unwrap_single_wrapper_dir(
     exclude_dirs: Sequence[str | Path] | None = None,
     max_depth: int = 2,
 ) -> Path:
-    """若外层目录不含图块和 `stitch_context.json`，且仅含唯一非输出子目录（如时间戳目录），自动向下穿透。"""
+    """若外层目录不含图块和 `stitch_context.json`，且仅含唯一非输出包装子目录（如时间戳目录），
+    向下穿透至采集根目录；严格停在通道叶子目录之外，避免吞掉 `root/488nm/` 这类单通道目录。
+    """
     excluded = {Path(d).resolve() for d in (exclude_dirs or ())}
-    cur = in_path
-    for _ in range(max_depth):
-        if (cur / "stitch_context.json").is_file():
-            return cur
-        if len(_list_matching_files(cur, pattern=pattern)) >= 2:
-            return cur
-        subdirs = []
-        for sub in sorted(cur.iterdir(), key=natural_sort_key):
+
+    def _candidate_subdirs(directory: Path) -> list[Path]:
+        out: list[Path] = []
+        for sub in sorted(directory.iterdir(), key=natural_sort_key):
             if not sub.is_dir():
                 continue
             if sub.resolve() in excluded:
@@ -242,10 +278,26 @@ def _unwrap_single_wrapper_dir(
                 continue
             if _looks_like_output_directory(sub, pattern=pattern):
                 continue
-            subdirs.append(sub)
+            out.append(sub)
+        return out
+
+    cur = in_path
+    for _ in range(max_depth):
+        if (cur / "stitch_context.json").is_file():
+            return cur
+        if len(_list_matching_files(cur, pattern=pattern)) >= 2:
+            return cur
+        subdirs = _candidate_subdirs(cur)
         if len(subdirs) != 1:
             return cur
-        cur = subdirs[0]
+        child = subdirs[0]
+        # 若唯一子目录本身直接含原始图块且无 stitch_context.json 与更深层子目录，则它是单通道叶子目录而非包装目录
+        child_has_ctx = (child / "stitch_context.json").is_file()
+        child_has_tiles = len(_list_matching_files(child, pattern=pattern)) >= 2
+        child_has_subdirs = bool(_candidate_subdirs(child))
+        if child_has_tiles and not child_has_ctx and not child_has_subdirs:
+            return cur
+        cur = child
     return cur
 
 
@@ -309,26 +361,37 @@ def discover_tile_files(
     if not in_path.is_dir():
         raise FileNotFoundError(f"输入目录不存在：{in_path}")
 
-    search_root = _unwrap_single_wrapper_dir(in_path, pattern=pattern, exclude_dirs=exclude_dirs)
-
     if channel:
-        target = search_root / channel
-        if not target.is_dir():
-            for sub in search_root.iterdir():
+        # 优先在原始输入目录下直接匹配显式通道，再尝试解包后的采集根目录
+        roots_to_try = [in_path]
+        unwrapped = _unwrap_single_wrapper_dir(in_path, pattern=pattern, exclude_dirs=exclude_dirs)
+        if unwrapped.resolve() != in_path.resolve():
+            roots_to_try.append(unwrapped)
+        target: Path | None = None
+        for root_cand in roots_to_try:
+            direct = root_cand / channel
+            if direct.is_dir():
+                target = direct
+                break
+            for sub in root_cand.iterdir():
                 if sub.is_dir() and sub.name.lower() == channel.lower():
                     target = sub
                     break
-        if not target.is_dir():
+            if target is not None:
+                break
+        if target is None:
             avail = [
-                d.name for d in list_channel_directories(search_root, pattern=pattern, exclude_dirs=exclude_dirs)
+                d.name for d in list_channel_directories(unwrapped, pattern=pattern, exclude_dirs=exclude_dirs)
             ]
             raise FileNotFoundError(
-                f"在 {search_root} 下未找到通道子目录 {channel!r}；检测到的可用通道：{avail}"
+                f"在 {unwrapped} 下未找到通道子目录 {channel!r}；检测到的可用通道：{avail}"
             )
         files = _list_matching_files(target, pattern=pattern)
         if len(files) < 2:
             raise FileNotFoundError(f"通道目录 {target} 下至少需要 2 个视野文件，实际找到 {len(files)} 个")
         return target, files, load_stitch_context(target)
+
+    search_root = _unwrap_single_wrapper_dir(in_path, pattern=pattern, exclude_dirs=exclude_dirs)
 
     files = _list_matching_files(search_root, pattern=pattern)
     if len(files) >= 2:
@@ -546,15 +609,8 @@ def _check_output_conflicts_with_inputs(
     tile_files: Sequence[Path],
     planned_outputs: Sequence[Path],
 ) -> None:
-    """严禁任何输出文件（主图、预览图、报告 JSON）覆盖原始输入视野文件。"""
-    raw_set = {os.path.normcase(str(p.resolve())) for p in tile_files}
-    for out_p in planned_outputs:
-        norm_out = os.path.normcase(str(out_p.resolve()))
-        if norm_out in raw_set:
-            raise ValueError(
-                f"拒绝执行：输出路径 {out_p} 与原始输入图块文件重合，写入会覆盖原片！"
-                "请修改输出文件名（例如 *_stitched.tif）或保存到独立输出目录。"
-            )
+    """复用流式引擎的统一路径冲突校验（兼容规范化路径、符号链接与同文件别名）。"""
+    check_output_conflicts_with_inputs(tile_files, planned_outputs)
 
 
 def _atomic_write_in_ram_output(
@@ -651,9 +707,12 @@ def format_stitch_summary(summary: dict[str, Any]) -> str:
     if riesz_info.get("enabled"):
         lf_b = float(riesz_info.get("overlap_lf_rms_before", 0.0))
         lf_a = float(riesz_info.get("overlap_lf_rms_after", 0.0))
+        scope_tag = ""
+        if riesz_info.get("scope") == "per_z_slice":
+            scope_tag = f"{int(riesz_info.get('enabled_z_count', 0))}/{int(riesz_info.get('total_z_slices', 0))} 层，"
         lines.insert(
             -1,
-            f"去卷绕精修 : 已启用精确 2D Riesz 边界去卷绕（重叠低频 RMS {lf_b:.4g} -> {lf_a:.4g}）",
+            f"去卷绕精修 : 已启用 2D Riesz 边界层去卷绕（{scope_tag}重叠低频 RMS {lf_b:.4g} -> {lf_a:.4g}）",
         )
     if summary.get("preview_png"):
         lines.append(f"快速预览   : {summary['preview_png']}")
@@ -750,6 +809,11 @@ def stitch_directory(
         resolved_overlap = 0.15
         overlap_source = "default_0.15"
     resolved_z_step = float(z_step_um) if z_step_um is not None else ctx.z_step_um
+    effective_modality = modality
+    if effective_modality == "auto":
+        ctx_mod = infer_modality_from_context(ctx, tile_dir)
+        if ctx_mod is not None:
+            effective_modality = ctx_mod
 
     # 检查输入文件类型与估算体积，自动决定内存高速路径还是低内存 3D 磁盘流式路径
     all_tiff = all(p.suffix.lower() in TIFF_SUFFIXES for p in tile_files)
@@ -786,7 +850,7 @@ def stitch_directory(
             grid_shape=resolved_grid,
             overlap=resolved_overlap,
             scan_order=scan_order,
-            modality=modality,
+            modality=effective_modality,
             border_crop_px=resolved_crop,
             vignetting_mode=vignetting_mode,
             photometry_mode=photometry_mode,
@@ -827,7 +891,7 @@ def stitch_directory(
             grid_shape=resolved_grid,
             overlap=resolved_overlap,
             scan_order=scan_order,
-            modality=modality,
+            modality=effective_modality,
             border_crop_px=resolved_crop,
             vignetting_mode=vignetting_mode,
             photometry_mode=photometry_mode,

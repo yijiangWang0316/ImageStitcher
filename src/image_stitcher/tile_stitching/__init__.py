@@ -28,8 +28,10 @@ from .modality import (
 )
 from .periodic_dewrap import (
     PeriodicRieszDewrapPlan,
+    aggregate_per_slice_riesz_diagnostics,
     detect_periodic_riesz_boundary_artifact,
     evaluate_and_build_periodic_riesz_plan,
+    evaluate_slice_periodic_riesz,
 )
 from .photometry_equalizer import PhotometryResult, apply_photometry, equalize_photometry
 from .pipeline import run_tile_stitching
@@ -45,10 +47,12 @@ from .seam_blending import SUPPORTED_BLEND_MODES, assemble_tiles_stitch, build_r
 from .streaming_pipeline import (
     LazyZTileReader,
     TileStackInfo,
+    check_output_conflicts_with_inputs,
     connected_component_sizes,
     inspect_tiff_stack,
     run_streaming_3d_stitching,
     select_focus_z_slab,
+    select_focus_z_slab_from_volumes,
 )
 
 __all__ = [
@@ -68,11 +72,13 @@ __all__ = [
     "SUPPORTED_SCAN_ORDERS",
     "TileStackInfo",
     "VignettingProfile",
+    "aggregate_per_slice_riesz_diagnostics",
     "apply_photometry",
     "apply_vignetting_correction",
     "assemble_tiles_stitch",
     "build_nominal_grid_positions",
     "build_raised_cosine_weights",
+    "check_output_conflicts_with_inputs",
     "compute_penalty_and_clip",
     "compute_vignetting_factor",
     "connected_component_sizes",
@@ -83,6 +89,7 @@ __all__ = [
     "estimate_vignetting",
     "estimate_vignetting_from_overlaps",
     "evaluate_and_build_periodic_riesz_plan",
+    "evaluate_slice_periodic_riesz",
     "generate_spiral_grid_order",
     "get_modality_policy",
     "infer_grid_shape",
@@ -96,4 +103,5 @@ __all__ = [
     "run_tile_stitching",
     "score_scan_topology",
     "select_focus_z_slab",
+    "select_focus_z_slab_from_volumes",
 ]

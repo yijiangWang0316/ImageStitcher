@@ -51,13 +51,28 @@ class VignettingProfile:
     diagnostics: dict[str, Any]
 
 
-def _project_lateral(tile: np.ndarray) -> np.ndarray:
+def _fill_nonfinite_with_median(plane: np.ndarray) -> np.ndarray:
+    """在背景/平场估计阶段将个别 NaN/Inf 替换为有限像元中位数，防止单点异常污染整幅拟合场。"""
+    if np.all(np.isfinite(plane)):
+        return plane
+    fin = np.isfinite(plane)
+    fill_val = float(np.median(plane[fin])) if bool(np.any(fin)) else 0.0
+    return np.where(fin, plane, np.float32(fill_val)).astype(np.float32)
+
+
+def _project_lateral(tile: np.ndarray, *, preserve_nonfinite: bool = False) -> np.ndarray:
     """将 2D `(Y, X)` 或 3D `(Z, Y, X)` 视野投影为横向二维平均平面用于光学场估计。"""
     arr = np.asarray(tile, dtype=np.float32)
     if arr.ndim == 3:
-        return arr.mean(axis=0, dtype=np.float32)
+        if np.all(np.isfinite(arr)):
+            return arr.mean(axis=0, dtype=np.float32)
+        fin = np.isfinite(arr)
+        cnt = fin.sum(axis=0)
+        safe_sum = np.where(fin, arr, np.float32(0.0)).sum(axis=0, dtype=np.float32)
+        proj = np.where(cnt > 0, safe_sum / np.maximum(cnt, 1), np.nan).astype(np.float32)
+        return proj if preserve_nonfinite else _fill_nonfinite_with_median(proj)
     if arr.ndim == 2:
-        return arr
+        return arr if preserve_nonfinite else _fill_nonfinite_with_median(arr)
     raise ValueError(f"输入视野维度必须为 2D (Y, X) 或 3D (Z, Y, X)，当前为 {arr.shape}")
 
 
@@ -460,7 +475,8 @@ def estimate_vignetting_from_overlaps(
        每对中位数残差上采用经验贝叶斯收缩估计光学光源偏心斜坡 (c_u, c_v)：系统性宽场灯源倾斜
        跨所有边同号一致被完整保留，而随机逐视野曝光涨落自动收缩至 0。
     """
-    planes = [_project_lateral(t) for t in tiles]
+    raw_planes = [_project_lateral(t, preserve_nonfinite=True) for t in tiles]
+    planes = [_fill_nonfinite_with_median(p) for p in raw_planes]
     n_tiles = len(planes)
     h, w = planes[0].shape
     lo_bound, hi_bound = float(bounds[0]), float(bounds[1])
@@ -723,7 +739,8 @@ def estimate_additive_bowl_from_overlaps(
       - 若样本本身无光学碗面（哪怕存在周期性纹理），重叠区 `I_i - I_j ≈ 0`，`alpha* -> 0`，绝不扣伤真实样本；
       - 若存在真实平底+高阶边缘卷曲的 ODT 碗面，`alpha* * bowl_med_raw` 显著压低重叠失配并避免抛物线中心过冲。
     """
-    planes = [_project_lateral(t) for t in tiles]
+    raw_planes = [_project_lateral(t, preserve_nonfinite=True) for t in tiles]
+    planes = [_fill_nonfinite_with_median(p) for p in raw_planes]
     n_tiles = len(planes)
     h, w = planes[0].shape
     ones = np.ones((h, w), dtype=np.float32)
@@ -745,12 +762,14 @@ def estimate_additive_bowl_from_overlaps(
         return np.column_stack([r2, u * u - v * v, 2.0 * u * v])
 
     rows_coords: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+    rows_pair_ij: list[tuple[int, int]] = []
+    rows_vi: list[np.ndarray] = []
     rows_y: list[np.ndarray] = []
     rows_pair: list[np.ndarray] = []
     pair_idx = 0
 
     for i in range(n_tiles):
-        ti = planes[i]
+        ti_raw = raw_planes[i]
         for j in range(i + 1, n_tiles):
             dy = float(pos[j, 0] - pos[i, 0])
             dx = float(pos[j, 1] - pos[i, 1])
@@ -758,21 +777,26 @@ def estimate_additive_bowl_from_overlaps(
             ox0, ox1 = max(0, int(np.ceil(dx))), min(w, int(np.floor(w + dx)))
             if (oy1 - oy0) < 16 or (ox1 - ox0) < 16 or (oy1 - oy0) * (ox1 - ox0) < int(0.03 * h * w):
                 continue
-            tj = planes[j]
+            tj_raw = raw_planes[j]
             sy = max(1, (oy1 - oy0) // 48)
             sx = max(1, (ox1 - ox0) // 48)
             yi = np.arange(oy0, oy1, sy, dtype=np.float64)
             xi = np.arange(ox0, ox1, sx, dtype=np.float64)
             gi, gj = np.meshgrid(yi, xi, indexing="ij")
             yj, xj = gi - dy, gj - dx
-            vi = map_coordinates(ti, [gi, gj], order=1, mode="nearest")
-            vj = map_coordinates(tj, [yj, xj], order=1, mode="nearest")
-            diff = (vi - vj).ravel()
-            if diff.size < 32:
+            vi = map_coordinates(ti_raw, [gi, gj], order=1, mode="nearest")
+            vj = map_coordinates(tj_raw, [yj, xj], order=1, mode="nearest")
+            diff_full = (vi - vj).ravel()
+            fin_mask = np.isfinite(diff_full)
+            if int(np.count_nonzero(fin_mask)) < 32:
                 continue
-            rows_coords.append((gi.ravel(), gj.ravel(), yj.ravel(), xj.ravel()))
-            rows_y.append(diff)
-            rows_pair.append(np.full(diff.size, pair_idx, dtype=np.int32))
+            rows_coords.append(
+                (gi.ravel()[fin_mask], gj.ravel()[fin_mask], yj.ravel()[fin_mask], xj.ravel()[fin_mask])
+            )
+            rows_pair_ij.append((i, j))
+            rows_vi.append(vi.ravel()[fin_mask])
+            rows_y.append(diff_full[fin_mask])
+            rows_pair.append(np.full(int(np.count_nonzero(fin_mask)), pair_idx, dtype=np.int32))
             pair_idx += 1
 
     if pair_idx == 0:
@@ -812,6 +836,91 @@ def estimate_additive_bowl_from_overlaps(
         return float(np.mean(np.where(a <= huber_delta, 0.5 * a * a, huber_delta * (a - 0.5 * huber_delta))))
 
     loss_zero = _huber_overlap_loss(y_zero_c)
+    if not np.isfinite(loss_zero) or loss_zero <= 1e-18:
+        return VignettingProfile(
+            shading=ones,
+            dark_offset=zeros,
+            additive_background=zeros,
+            correction_kind="additive",
+            mode="additive_polynomial_overlap",
+            modality=modality,
+            normalization=normalization,
+            peak_to_corner=1.0,
+            diagnostics={"source": "overlap_differences", "overlap_pairs": int(pair_idx), "bowl_ptp": 0.0},
+        )
+
+    def _check_bowl_identifiability(cand: np.ndarray) -> tuple[bool, float, float]:
+        """检验候选碗面的重叠可辨识度（防零空间退化）与 ±1~1.5 px 几何扰动稳定性。
+
+        对周期等于载物台步距的真实样本（`period == step`），精确坐标下 `cand(p_i) - cand(p_j) == 0`，
+        亚像素配准误差（如 0.7 px）会让 `x_cand` 退化为极小导数并与 `y_all` 同向共线；
+        此时：(1) 重叠观测能量比 `obs_ratio = rms(x_c) / std(cand)` 极低（~0.04 vs 真实碗面 0.45~1.06）；
+        (2) 对 `(yj, xj)` 施加 ±1.0 / ±1.5 px 扰动后标定幅值 `alpha` 立即塌缩或反号（<= 0 vs 真实碗面 ~0.99）。
+        """
+        cand_std = float(np.std(cand))
+        if not np.isfinite(cand_std) or cand_std <= 1e-12:
+            return False, 0.0, 0.0
+        x0 = _center_by_pair(
+            np.concatenate(
+                [
+                    map_coordinates(cand, [gi, gj], order=1, mode="nearest")
+                    - map_coordinates(cand, [yj, xj], order=1, mode="nearest")
+                    for gi, gj, yj, xj in rows_coords
+                ]
+            ).astype(np.float64)
+        )
+        den0 = float(np.sum(x0 * x0))
+        if not np.isfinite(den0) or den0 <= 1e-18:
+            return False, 0.0, 0.0
+        obs_ratio = float(np.sqrt(den0 / max(x0.size, 1))) / cand_std
+        a0 = float(np.sum(x0 * y_zero_c)) / den0
+        if not np.isfinite(a0) or a0 <= 0.0 or obs_ratio < 0.20:
+            return False, obs_ratio, 0.0
+
+        # 1) 候选场零空间扰动检验（拦截 period == step 的中值候选）
+        min_ratio = 1.0
+        for shift_px in (1.0, 1.5):
+            for ddy, ddx in ((shift_px, 0.0), (-shift_px, 0.0), (0.0, shift_px), (0.0, -shift_px)):
+                xp = _center_by_pair(
+                    np.concatenate(
+                        [
+                            map_coordinates(cand, [gi, gj], order=1, mode="nearest")
+                            - map_coordinates(cand, [yj + ddy, xj + ddx], order=1, mode="nearest")
+                            for gi, gj, yj, xj in rows_coords
+                        ]
+                    ).astype(np.float64)
+                )
+                dp = float(np.sum(xp * xp))
+                ap = float(np.sum(xp * y_zero_c)) / dp if dp > 1e-18 else 0.0
+                min_ratio = min(min_ratio, ap / a0)
+        if min_ratio < 0.65:
+            return False, obs_ratio, float(min_ratio)
+
+        # 2) 联合几何扰动检验：同步扰动候选场与观测视野 `planes[j]` 的相对坐标（±1.0 px），
+        #    拦截仅由系统性亚像素配准偏差激发的同周期样本微小残差被多项式碗面吸收（如 0.034 mRIU）。
+        min_joint_ratio = 1.0
+        for ddy, ddx in ((1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)):
+            xp = _center_by_pair(
+                np.concatenate(
+                    [
+                        map_coordinates(cand, [gi, gj], order=1, mode="nearest")
+                        - map_coordinates(cand, [yj + ddy, xj + ddx], order=1, mode="nearest")
+                        for gi, gj, yj, xj in rows_coords
+                    ]
+                ).astype(np.float64)
+            )
+            yp = _center_by_pair(
+                np.concatenate(
+                    [
+                        vi_p - map_coordinates(planes[j_idx], [yj + ddy, xj + ddx], order=1, mode="nearest")
+                        for (_, j_idx), vi_p, (_, _, yj, xj) in zip(rows_pair_ij, rows_vi, rows_coords, strict=True)
+                    ]
+                ).astype(np.float64)
+            )
+            dp = float(np.sum(xp * xp))
+            ap_j = float(np.sum(xp * yp)) / dp if dp > 1e-18 else 0.0
+            min_joint_ratio = min(min_joint_ratio, ap_j / a0)
+        return bool(min_joint_ratio >= 0.50), obs_ratio, float(min(min_ratio, min_joint_ratio))
 
     use_r4 = bool(y_all.size >= 1500 and pair_idx >= 3)
     phi_all = np.vstack([_feat(gi, gj, use_r4) - _feat(yj, xj, use_r4) for gi, gj, yj, xj in rows_coords])
@@ -907,14 +1016,23 @@ def estimate_additive_bowl_from_overlaps(
 
         med_gain = loss_zero - loss_med
         poly_gain = loss_zero - loss_poly
-        # 非参数中值碗面与偶基底多项式碗面采用完全对称的最小显著收益门槛（0.4%），
-        # 避免在周期 Riesz 去卷绕已消除大部分伪影后，中值碗面因略低于 2% 门槛被拒、
-        # 反而回退到 0% 门槛的纯二次抛物线造成中心过冲；无碗面图像 alpha* -> 0 且收益为 0，绝不误扣。
-        min_rel_gain = 0.004
+        # 大网格非参数中值碗面直接观测视野内部（零抛物线外推），采用 0.4% 最小显著收益门槛，
+        # 同时必须通过重叠可辨识度（obs >= 0.20）与 ±1~1.5 px 几何扰动稳定性检验（拦截同周期样本亚像素抖动误扣）。
+        min_med_rel_gain = 0.004
         med_preferred = (loss_med <= 1.05 * loss_poly) or (
             (not use_r4) and poly_gain > 0.0 and med_gain >= 0.35 * poly_gain
         )
-        if alpha_star >= 0.15 and loss_med < (1.0 - min_rel_gain) * loss_zero and med_preferred:
+        med_ok, med_obs, med_stab = (
+            _check_bowl_identifiability(bowl_med_raw)
+            if (
+                alpha_star >= 0.15
+                and np.isfinite(loss_med)
+                and loss_med < (1.0 - min_med_rel_gain) * loss_zero
+                and med_preferred
+            )
+            else (False, 0.0, 0.0)
+        )
+        if med_ok:
             bowl_cal = (alpha_star * bowl_med_raw).astype(np.float32)
             bowl_cal -= float(np.mean(bowl_cal))
             return VignettingProfile(
@@ -934,16 +1052,50 @@ def estimate_additive_bowl_from_overlaps(
                     "loss_zero": float(loss_zero),
                     "loss_poly": float(loss_poly),
                     "loss_median": float(loss_med),
+                    "obs_ratio": round(float(med_obs), 4),
+                    "pose_stability_ratio": round(float(med_stab), 4),
                     "bowl_ptp": float(np.ptp(bowl_cal)),
                     "bowl_std": float(np.std(bowl_cal)),
                 },
             )
 
-    # 若重叠多项式也无法带来显著的重叠失配下降（例如平坦无碗面或纯散粒噪声），返回零碗面保护真实样本
-    if loss_poly >= (1.0 - 0.004) * loss_zero:
+    # 多项式碗面校验：
+    # - 宽重叠（use_r4=True，四阶径向项良态可辨识）：与中值碗面采用对称的 0.4% 显著收益门槛；
+    # - 窄重叠（use_r4=False，高阶项不可辨识，纯二次 r^2 需向 ~85%~90% 未观测视野中心外推）：
+    #   要求重叠 Huber 损失至少显著下降 5.0%，避免去卷绕后微弱残差（0.6%~2.1%）被外推成 ~1 mRIU 枕状网格阴影。
+    min_poly_rel_gain = 0.004 if use_r4 else 0.05
+    rejected_reason: str | None = None
+    poly_obs = 0.0
+    poly_stab = 0.0
+    if not np.isfinite(loss_poly) or not np.all(np.isfinite(bowl_poly)):
         bowl_full = zeros
+        rejected_reason = "non_finite_poly"
+    elif loss_poly >= (1.0 - min_poly_rel_gain) * loss_zero:
+        bowl_full = zeros
+        rejected_reason = "narrow_overlap_weak_quadratic" if (not use_r4 and loss_poly < loss_zero) else "no_gain"
     else:
-        bowl_full = bowl_poly
+        poly_ok, poly_obs, poly_stab = _check_bowl_identifiability(bowl_poly)
+        if poly_ok:
+            bowl_full = bowl_poly
+        else:
+            bowl_full = zeros
+            rejected_reason = "unidentifiable_under_pose_perturbation"
+
+    poly_diag: dict[str, Any] = {
+        "source": "overlap_differences",
+        "overlap_pairs": int(pair_idx),
+        "overlap_pixels": int(y_all.size),
+        "used_quartic": bool(use_r4),
+        "loss_zero": float(loss_zero),
+        "loss_poly": float(loss_poly),
+        "obs_ratio": round(float(poly_obs), 4),
+        "pose_stability_ratio": round(float(poly_stab), 4),
+        "bowl_ptp": float(np.ptp(bowl_full)),
+        "bowl_std": float(np.std(bowl_full)),
+        "poly_coeffs": [float(c) for c in coeffs],
+    }
+    if rejected_reason is not None:
+        poly_diag["rejected_reason"] = rejected_reason
 
     return VignettingProfile(
         shading=ones,
@@ -954,15 +1106,7 @@ def estimate_additive_bowl_from_overlaps(
         modality=modality,
         normalization=normalization,
         peak_to_corner=1.0,
-        diagnostics={
-            "source": "overlap_differences",
-            "overlap_pairs": int(pair_idx),
-            "overlap_pixels": int(y_all.size),
-            "used_quartic": bool(use_r4),
-            "bowl_ptp": float(np.ptp(bowl_full)),
-            "bowl_std": float(np.std(bowl_full)),
-            "poly_coeffs": [float(c) for c in coeffs],
-        },
+        diagnostics=poly_diag,
     )
 
 
@@ -1257,16 +1401,33 @@ def compute_vignetting_factor(profile: VignettingProfile, eps: float = 1e-4) -> 
     return (1.0 / np.maximum(profile.shading, eps)).astype(np.float32)
 
 
-def apply_vignetting_correction(tile: np.ndarray, profile: VignettingProfile) -> np.ndarray:
-    """将估计得到的乘性平场或加性背景碗面校正应用到 2D `(Y, X)` 或 3D `(Z, Y, X)` 视野。"""
-    arr = np.asarray(tile, dtype=np.float32)
+def apply_vignetting_correction(
+    tile: np.ndarray, profile: VignettingProfile, *, inplace: bool = False
+) -> np.ndarray:
+    """将估计得到的乘性平场或加性背景碗面校正应用到 2D `(Y, X)` 或 3D `(Z, Y, X)` 视野。
+
+    当 `inplace=True` 且 `tile` 为调用方独占的可写 `float32` 数组时，直接就地修改以省去整卷内存拷贝。
+    """
+    can_inplace = bool(
+        inplace and isinstance(tile, np.ndarray) and tile.dtype == np.float32 and tile.flags.writeable
+    )
+    arr = tile if can_inplace else np.asarray(tile, dtype=np.float32)
     if profile.correction_kind == "none":
-        return arr.copy()
+        return arr if can_inplace else arr.copy()
     if profile.correction_kind == "additive":
+        bg = np.asarray(profile.additive_background, dtype=np.float32)
         if arr.ndim == 2:
-            return (arr - profile.additive_background).astype(np.float32)
+            if can_inplace:
+                if bool(np.any(bg != 0.0)):
+                    arr -= bg
+                return arr
+            return (arr - bg).astype(np.float32)
         if arr.ndim == 3:
-            return (arr - profile.additive_background[None, :, :]).astype(np.float32)
+            if can_inplace:
+                if bool(np.any(bg != 0.0)):
+                    arr -= bg[None, :, :]
+                return arr
+            return (arr - bg[None, :, :]).astype(np.float32)
         raise ValueError(f"输入视野维度必须为 2D 或 3D，当前为 {arr.shape}")
 
     inv_s = compute_vignetting_factor(profile)
