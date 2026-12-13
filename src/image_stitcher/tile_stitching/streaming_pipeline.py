@@ -998,8 +998,8 @@ def run_streaming_3d_stitching(
     refine_fluor = (
         flat_field is None
         and vignetting_mode != "none"
-        and register
-        and len(valid_links) >= 2
+        and n_tiles >= 2
+        and ((register and len(valid_links) >= 2) or (not register and positions is not None))
         and resolved_modality == MODALITY_FLUORESCENCE
     )
     global_phot = (

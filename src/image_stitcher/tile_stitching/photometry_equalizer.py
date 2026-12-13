@@ -44,6 +44,24 @@ def _extract_xy_positions(positions: np.ndarray) -> np.ndarray:
     return pos[:, 1:3] if pos.shape[1] == 3 else pos
 
 
+def _estimate_hf_noise_sigma(planes: list[np.ndarray]) -> float:
+    """用高频相邻像素差分 MAD 估计本底读出/散粒噪声标准差，防止纯空白暗背景噪声进入对数比值。"""
+    sigs: list[float] = []
+    step = max(1, len(planes) // 16)
+    for plane in planes[::step]:
+        sub = plane[::2, ::2]
+        if sub.shape[1] < 4:
+            continue
+        dh = np.abs(sub[:, 1:] - sub[:, :-1])
+        fin = dh[np.isfinite(dh)]
+        if fin.size < 64:
+            continue
+        nz = fin[fin > 0.0]
+        arr = nz if nz.size >= 64 else fin
+        sigs.append(float(np.median(arr)) * 1.4826 / float(np.sqrt(2.0)))
+    return float(np.median(sigs)) if sigs else 0.0
+
+
 def _solve_multiplicative_gains(
     planes: list[np.ndarray],
     pos_xy: np.ndarray,
@@ -67,14 +85,17 @@ def _solve_multiplicative_gains(
     h, w = planes[0].shape
     finite = [p[np.isfinite(p)] if not np.isfinite(p).all() else p for p in planes]
     tile_means = np.array([float(np.mean(p)) if p.size else 0.0 for p in finite], dtype=np.float64)
-    signal_floor = max(float(np.percentile(tile_means, 85.0)) * 0.05, 1e-6)
+    base_floor = max(float(np.percentile(tile_means, 85.0)) * 0.05, 1e-6)
     sat_ceiling = max(max((float(p.max()) for p in finite if p.size), default=0.0) * 0.995, 1e-5)
+    sigma_noise = _estimate_hf_noise_sigma(planes)
+    noise_floor = 5.0 * sigma_noise if (5.0 * sigma_noise < 0.25 * sat_ceiling) else 0.0
+    signal_floor = max(base_floor, noise_floor, 1e-6)
 
     lap = np.diag(np.full(n_tiles, reg_lambda, dtype=np.float64))
     rhs = np.zeros(n_tiles, dtype=np.float64)
     pair_records: list[tuple[int, int, float, float]] = []
 
-    active_tile_floor = max(float(np.median(tile_means)) * 0.18, signal_floor * 2.0)
+    active_tile_floor = max(float(np.median(tile_means)) * 0.18, base_floor * 2.0)
     candidate_pairs = [
         (lk.i, lk.j, max(lk.rbncc, 0.25))
         for lk in links

@@ -19,6 +19,7 @@ from scipy.ndimage import gaussian_filter, grey_closing, grey_opening, map_coord
 
 from .modality import (
     MODALITY_BRIGHTFIELD,
+    MODALITY_FLUORESCENCE,
     MODALITY_QUANTITATIVE_PHASE,
     SUPPORTED_MODALITIES,
     detect_imaging_modality,
@@ -454,6 +455,208 @@ def _estimate_sparse_fg_shading(
     )
 
 
+def _estimate_stationary_2d_dark_stray(
+    raw_planes: list[np.ndarray],
+    planes: list[np.ndarray],
+    pos_yx: np.ndarray,
+    base_dark: np.ndarray,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """从大网格（>= 12 视野）荧光数据中估计经重叠差分闭环验证的非对称 2D 静止杂散光/暗场偏移 D(y, x)。
+
+    物理根因（转盘共聚焦 / 宽场荧光）：
+        I_k(u) = g_k * S(u) * F(p) + D(u)
+    当仪器存在针孔盘激光背反射或分光镜静止杂散光晕（通常偏心、非中心对称）时，纯标量暗底与乘性平场无法消除
+    空白背景区上的重复棋盘格，反而在长条扫描中诱发光度均衡指数漂移。本函数用跨视野低分位（p15）提取候选
+    静止背景形态，但**严格在逐对去均值重叠差分上执行四重可辨识门控**（免疫逐视野曝光漂移、线性斜坡零空间
+    与同周期真实样本）：
+    1. 重叠观测能量比 `obs_ratio >= 0.20`；
+    2. 2-fold 留出重叠边交叉验证，两折均须满足 `alpha_fold in [0.25, 1.35]` 且留出 Huber 损失下降 >= 3%；
+    3. 全量 Huber IRLS 标定 `alpha in [0.30, 1.30]` 且总体重叠 Huber 损失下降 >= 5%；
+    4. ±1.0 px 候选场与联合几何扰动稳定性 `>= 0.50`。
+    """
+    n_tiles = len(planes)
+    h, w = planes[0].shape
+    if n_tiles < 12 or min(h, w) < 32:
+        return base_dark, {"enabled": False, "reason": "too_few_tiles"}
+
+    ds_h, ds_w = min(h, 192), min(w, 192)
+    stack = np.stack([cv2.resize(p, (ds_w, ds_h), interpolation=cv2.INTER_AREA) for p in planes], axis=0)
+    p15_ds = np.percentile(stack, 15.0, axis=0).astype(np.float32)
+    sigma_ds = max(1.5, float(min(ds_h, ds_w)) / 64.0)
+    smooth_ds = gaussian_filter(p15_ds, sigma=sigma_ds, mode="nearest").astype(np.float32)
+    p15_full = (
+        cv2.resize(smooth_ds, (w, h), interpolation=cv2.INTER_CUBIC) if (ds_h != h or ds_w != w) else smooth_ds
+    )
+    cand = (p15_full - float(np.mean(p15_full))).astype(np.float32)
+    cand_std = float(np.std(cand))
+    if not np.isfinite(cand_std) or cand_std <= 1e-6:
+        return base_dark, {"enabled": False, "reason": "flat_candidate"}
+
+    rows_coords: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+    rows_pair_ij: list[tuple[int, int]] = []
+    rows_vi: list[np.ndarray] = []
+    rows_y: list[np.ndarray] = []
+    rows_x: list[np.ndarray] = []
+    rows_p: list[np.ndarray] = []
+    pid = 0
+    for i in range(n_tiles):
+        ti_raw = raw_planes[i]
+        for j in range(i + 1, n_tiles):
+            dy = float(pos_yx[j, 0] - pos_yx[i, 0])
+            dx = float(pos_yx[j, 1] - pos_yx[i, 1])
+            oy0, oy1 = max(0, int(np.ceil(dy))), min(h, int(np.floor(h + dy)))
+            ox0, ox1 = max(0, int(np.ceil(dx))), min(w, int(np.floor(w + dx)))
+            if min(oy1 - oy0, ox1 - ox0) < 12 or (oy1 - oy0) * (ox1 - ox0) < int(0.03 * h * w):
+                continue
+            sy = max(1, (oy1 - oy0) // 32)
+            sx = max(1, (ox1 - ox0) // 32)
+            gi, gj = np.meshgrid(
+                np.arange(oy0, oy1, sy, dtype=np.float64), np.arange(ox0, ox1, sx, dtype=np.float64), indexing="ij"
+            )
+            yj, xj = gi - dy, gj - dx
+            vi = map_coordinates(ti_raw, [gi, gj], order=1, mode="nearest")
+            vj = map_coordinates(raw_planes[j], [yj, xj], order=1, mode="nearest")
+            diff = (vi - vj).ravel()
+            fin = np.isfinite(diff)
+            if int(np.count_nonzero(fin)) < 24:
+                continue
+            gi_f, gj_f, yj_f, xj_f = gi.ravel()[fin], gj.ravel()[fin], yj.ravel()[fin], xj.ravel()[fin]
+            ci = map_coordinates(cand, [gi_f, gj_f], order=1, mode="nearest")
+            cj = map_coordinates(cand, [yj_f, xj_f], order=1, mode="nearest")
+            yv = diff[fin].astype(np.float64)
+            xv = (ci - cj).astype(np.float64)
+            rows_coords.append((gi_f, gj_f, yj_f, xj_f))
+            rows_pair_ij.append((i, j))
+            rows_vi.append(vi.ravel()[fin])
+            rows_y.append(yv - float(np.mean(yv)))
+            rows_x.append(xv - float(np.mean(xv)))
+            rows_p.append(np.full(yv.size, pid, dtype=np.int32))
+            pid += 1
+
+    if pid < 4:
+        return base_dark, {"enabled": False, "reason": "insufficient_overlaps", "overlap_pairs": int(pid)}
+
+    y = np.concatenate(rows_y)
+    x = np.concatenate(rows_x)
+    p_all = np.concatenate(rows_p)
+    counts = np.bincount(p_all)
+
+    def _center_p(vec: np.ndarray) -> np.ndarray:
+        return vec - (np.bincount(p_all, weights=vec) / counts)[p_all]
+
+    obs_ratio = float(np.std(x) / max(cand_std, 1e-12))
+    if obs_ratio < 0.20:
+        return base_dark, {"enabled": False, "reason": "low_obs_ratio", "obs_ratio": round(obs_ratio, 4)}
+
+    delta = 1.5 * (1.4826 * float(np.median(np.abs(y - float(np.median(y))))) + 1e-6)
+
+    def _huber(r: np.ndarray) -> float:
+        a = np.abs(r)
+        return float(np.mean(np.where(a <= delta, 0.5 * a * a, delta * (a - 0.5 * delta))))
+
+    l0 = _huber(y)
+    if not np.isfinite(l0) or l0 <= 1e-18:
+        return base_dark, {"enabled": False, "reason": "no_overlap_residual"}
+
+    # 2-fold 留出重叠边验证：要求两折均呈现一致且显著的杂散光残差下降
+    fold_stats: list[list[float]] = []
+    for fold in (0, 1):
+        tr = (p_all % 2) == fold
+        va = ~tr
+        den_tr = float(x[tr] @ x[tr])
+        if den_tr <= 1e-24:
+            return base_dark, {"enabled": False, "reason": "degenerate_fold"}
+        af = float((x[tr] @ y[tr]) / den_tr)
+        l_va0 = _huber(y[va])
+        gf = 1.0 - _huber(y[va] - af * x[va]) / max(l_va0, 1e-24)
+        fold_stats.append([round(af, 4), round(100.0 * gf, 2)])
+        if not (0.25 <= af <= 1.35) or gf < 0.03:
+            return base_dark, {
+                "enabled": False,
+                "reason": "failed_heldout_cv",
+                "obs_ratio": round(obs_ratio, 4),
+                "folds": fold_stats,
+            }
+
+    # 全量 Huber IRLS 标定唯一标量幅值 alpha
+    w_irls = np.ones_like(y)
+    alpha = 0.0
+    for _ in range(6):
+        den = float(np.sum(w_irls * x * x))
+        if den <= 1e-18:
+            alpha = 0.0
+            break
+        alpha = float(np.clip(float(np.sum(w_irls * x * y)) / den, 0.0, 1.3))
+        r_cur = y - alpha * x
+        mad = 1.4826 * float(np.median(np.abs(r_cur - float(np.median(r_cur))))) + 1e-6
+        w_irls = np.minimum(1.0, 1.35 * mad / np.maximum(np.abs(r_cur), 1e-9))
+
+    gain_all = 1.0 - _huber(y - alpha * x) / max(l0, 1e-24)
+    if not (0.30 <= alpha <= 1.30) or gain_all < 0.05:
+        return base_dark, {
+            "enabled": False,
+            "reason": "weak_gain",
+            "alpha": round(alpha, 4),
+            "gain_pct": round(100.0 * gain_all, 2),
+        }
+
+    # 联合 ±1.0 px 几何扰动稳定性检验（阻断周期样本亚像素抖动误扣）
+    a0 = float((x @ y) / max(float(x @ x), 1e-24))
+    if a0 <= 0.0:
+        return base_dark, {"enabled": False, "reason": "nonpositive_ls"}
+    min_stab = 1.0
+    for ddy, ddx in ((1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)):
+        xp = _center_p(
+            np.concatenate(
+                [
+                    map_coordinates(cand, [gi_f, gj_f], order=1, mode="nearest")
+                    - map_coordinates(cand, [yj_f + ddy, xj_f + ddx], order=1, mode="nearest")
+                    for gi_f, gj_f, yj_f, xj_f in rows_coords
+                ]
+            ).astype(np.float64)
+        )
+        yp = _center_p(
+            np.concatenate(
+                [
+                    vi_p - map_coordinates(planes[j_idx], [yj_f + ddy, xj_f + ddx], order=1, mode="nearest")
+                    for (_, j_idx), vi_p, (_, _, yj_f, xj_f) in zip(rows_pair_ij, rows_vi, rows_coords, strict=True)
+                ]
+            ).astype(np.float64)
+        )
+        dp = float(xp @ xp)
+        if dp <= 1e-24:
+            return base_dark, {"enabled": False, "reason": "degenerate_perturbation"}
+        ap = float((xp @ yp) / dp)
+        min_stab = min(min_stab, ap / a0)
+    if min_stab < 0.50:
+        return base_dark, {
+            "enabled": False,
+            "reason": "unstable_under_pose_perturbation",
+            "stability": round(min_stab, 4),
+        }
+
+    delta_2d = (np.float32(alpha) * cand).astype(np.float32)
+    base_scalar = float(np.mean(base_dark))
+    # 物理杂散光相对暗底最暗角非负叠加：D_2d(y,x) = D_cam + max(delta_2d - p1(delta_2d), 0)。
+    # 当阶段 1 径向斜率外推受强非对称杂散光干扰而严重低估基座（如跌至 34 cts 而全图 p1 实为 162 cts）时，
+    # 用下采样多视野 stack 的 1% 分位托底，既不误扣致密组织荧光，也阻止百级暗底漏入下游乘性均衡导致跨列漂移。
+    delta_floor = float(np.percentile(delta_2d, 1.0))
+    stray_nonneg = np.maximum(delta_2d - np.float32(delta_floor), 0.0).astype(np.float32)
+    raw_p1 = float(np.percentile(stack, 1.0))
+    p15_floor = float(np.percentile(p15_full, 2.0))
+    eff_cam_floor = max(min(max(base_scalar, raw_p1), p15_floor), 0.0)
+    dark_2d = np.maximum(np.float32(eff_cam_floor) + stray_nonneg, 0.0).astype(np.float32)
+    return dark_2d, {
+        "enabled": True,
+        "alpha": round(alpha, 4),
+        "obs_ratio": round(obs_ratio, 4),
+        "gain_pct": round(100.0 * gain_all, 2),
+        "stability": round(min_stab, 4),
+        "folds": fold_stats,
+        "ptp_counts": round(float(np.ptp(dark_2d)), 3),
+    }
+
+
 def estimate_vignetting_from_overlaps(
     tiles: list[np.ndarray] | np.ndarray,
     positions_yx: np.ndarray,
@@ -485,6 +688,9 @@ def estimate_vignetting_from_overlaps(
         pos = pos[:, 1:3]
 
     df = np.zeros((h, w), dtype=np.float32) if dark_offset is None else np.asarray(dark_offset, dtype=np.float32)
+    stray_2d_info: dict[str, Any] = {"enabled": False, "reason": "not_applicable"}
+    if modality == MODALITY_FLUORESCENCE and n_tiles >= 12:
+        df, stray_2d_info = _estimate_stationary_2d_dark_stray(raw_planes, planes, pos, df)
     net_planes = [np.maximum(p - df, 0.0).astype(np.float32) for p in planes]
 
     yc, xc = 0.5 * (h - 1.0), 0.5 * (w - 1.0)
@@ -622,7 +828,35 @@ def estimate_vignetting_from_overlaps(
     c_u, c_v = 0.0, 0.0
     c_u_ov, c_v_ov = 0.0, 0.0
     c_u_in, c_v_in = 0.0, 0.0
-    if include_linear_tilt and not is_circular:
+    tilt_source = "disabled"
+    if not is_circular:
+        # 优先使用双向时序可辨识光源斜坡求解（螺旋 / 蛇形等非单调扫描自动激活，单调光栅扫描严格跳过）：
+        # 对有序重叠对 (i < j)，顺时方向 (dx > 0) 观测 T + B，逆时方向 (dx < 0) 观测 T - B；
+        # 仅当顺/逆时均 >= 3 对且同号时，0.5 * (med_fwd + med_bwd) 精确消去曝光漂移与重叠区光漂白 B，
+        # 在稀疏暗背景与致密组织上均能无偏恢复真实光学照明斜坡 T。
+        def _bidir_tilt(fwd: list[float], bwd: list[float]) -> tuple[bool, float]:
+            if len(fwd) < 3 or len(bwd) < 3:
+                return False, 0.0
+            af = np.asarray(fwd, dtype=np.float64)
+            ab = np.asarray(bwd, dtype=np.float64)
+            mf, mb = float(np.median(af)), float(np.median(ab))
+            # 当空间斜坡 T 被重叠区光漂白 B 部分抵消时，mb=T-B 可能略微过零；
+            # 用 |mf+mb| / (|mf|+|mb|) >= 0.45 连续判据：纯时序漂移/漂白 (T=0) 严格为 0，真实斜坡稳定通过
+            denom_fb = abs(mf) + abs(mb)
+            if denom_fb <= 1e-9 or abs(mf + mb) < 0.45 * denom_fb:
+                return True, 0.0
+            m_bal = 0.5 * (mf + mb)
+            se_f = max(float(np.median(np.abs(af - mf))) * 1.4826 / np.sqrt(len(af)), 0.005)
+            se_b = max(float(np.median(np.abs(ab - mb))) * 1.4826 / np.sqrt(len(ab)), 0.005)
+            se = max(0.5 * float(np.hypot(se_f, se_b)), 0.005)
+            shrink = (m_bal * m_bal) / (m_bal * m_bal + (2.0 * se) ** 2)
+            val = float(np.clip(shrink * m_bal, -0.25, 0.25))
+            return True, (val if abs(val) >= 0.01 else 0.0)
+
+        cu_fwd: list[float] = []
+        cu_bwd: list[float] = []
+        cv_fwd: list[float] = []
+        cv_bwd: list[float] = []
         cu_samples: list[float] = []
         cv_samples: list[float] = []
         for p in range(pair_idx):
@@ -632,61 +866,83 @@ def estimate_vignetting_from_overlaps(
             dv_p = dx_p / rad
             pair_med = float(np.median(y_all[m] - phi_all[m] @ coeffs))
             if abs(du_p) > 1.5 * abs(dv_p) and abs(du_p) > 0.15:
-                cu_samples.append(pair_med / du_p)
+                val_u = pair_med / du_p
+                cu_samples.append(val_u)
+                (cu_fwd if du_p > 0.0 else cu_bwd).append(val_u)
             elif abs(dv_p) > 1.5 * abs(du_p) and abs(dv_p) > 0.15:
-                cv_samples.append(pair_med / dv_p)
-        if len(cu_samples) >= 4:
-            arr_u = np.asarray(cu_samples, dtype=np.float64)
-            mu = float(np.median(arr_u))
-            mad_u = float(np.median(np.abs(arr_u - mu))) * 1.4826
-            se_u = max(mad_u / np.sqrt(len(arr_u)), 0.005)
-            shrink_u = (mu * mu) / (mu * mu + (2.0 * se_u) ** 2)
-            c_u_ov = float(np.clip(shrink_u * mu, -0.35, 0.35))
-        if len(cv_samples) >= 4:
-            arr_v = np.asarray(cv_samples, dtype=np.float64)
-            mv = float(np.median(arr_v))
-            mad_v = float(np.median(np.abs(arr_v - mv))) * 1.4826
-            se_v = max(mad_v / np.sqrt(len(arr_v)), 0.005)
-            shrink_v = (mv * mv) / (mv * mv + (2.0 * se_v) ** 2)
-            c_v_ov = float(np.clip(shrink_v * mv, -0.35, 0.35))
+                val_v = pair_med / dv_p
+                cv_samples.append(val_v)
+                (cv_fwd if dv_p > 0.0 else cv_bwd).append(val_v)
 
-        # 计算曝光无关的块内去偶对称中位数场，并用 Huber IRLS 拟合块内线性斜率 (c_u_in, c_v_in)
-        tile_meds = np.array([float(np.median(np.maximum(pl - df, 0.0))) for pl in planes], dtype=np.float64)
-        fg_floor = max(float(np.percentile(tile_meds, 80.0)) * 0.05, 1e-4)
-        active_floor = max(float(np.median(tile_meds)) * 0.25, fg_floor)
-        norm_log_tiles: list[np.ndarray] = []
-        for idx_t, pl in enumerate(planes):
-            if tile_meds[idx_t] < active_floor:
-                continue
-            sub_ds = cv2.resize(np.maximum(pl - df, 0.0).astype(np.float32), (64, 64), interpolation=cv2.INTER_AREA)
-            t_floor = max(float(np.percentile(sub_ds, 10.0)) * 0.2, fg_floor, 1e-5)
-            log_t = np.log(np.maximum(sub_ds.astype(np.float64), t_floor)) - log_even64
-            log_t -= float(np.median(log_t))
-            norm_log_tiles.append(log_t)
+        bidir_u, c_u_bi = _bidir_tilt(cu_fwd, cu_bwd)
+        bidir_v, c_v_bi = _bidir_tilt(cv_fwd, cv_bwd)
+        if bidir_u:
+            c_u = c_u_bi
+            c_u_ov = c_u_bi
+        if bidir_v:
+            c_v = c_v_bi
+            c_v_ov = c_v_bi
+        if (bidir_u and c_u != 0.0) or (bidir_v and c_v != 0.0):
+            tilt_source = "bidirectional_temporal"
 
-        if len(norm_log_tiles) >= 4:
-            med_log_64 = np.median(np.stack(norm_log_tiles, axis=0), axis=0)
-            # 避开最外 2 像素插值边界，用稳健 Huber 回归求解块内平面斜率
-            inner = slice(2, 62)
-            a_mat = np.column_stack(
-                [fu[inner, inner].ravel(), fv[inner, inner].ravel(), np.ones(60 * 60, dtype=np.float64)]
-            )
-            b_vec = med_log_64[inner, inner].ravel()
-            w_in = np.ones_like(b_vec)
-            beta_in = np.zeros(3, dtype=np.float64)
-            for _ in range(6):
-                beta_in = np.linalg.lstsq(a_mat * np.sqrt(w_in)[:, None], b_vec * np.sqrt(w_in), rcond=None)[0]
-                r_in = b_vec - a_mat @ beta_in
-                mad_in = float(np.median(np.abs(r_in - np.median(r_in)))) * 1.4826 + 1e-4
-                hk_in = 1.35 * mad_in
-                w_in = np.where(np.abs(r_in) <= hk_in, 1.0, hk_in / np.maximum(np.abs(r_in), 1e-8))
-            c_u_in = float(np.clip(beta_in[0], -0.35, 0.35))
-            c_v_in = float(np.clip(beta_in[1], -0.35, 0.35))
+        # 缺乏双向时序覆盖的轴（例如单调光栅扫描）仅在显式启用 include_linear_tilt 时回退双不变量法
+        need_fallback_u = include_linear_tilt and not bidir_u
+        need_fallback_v = include_linear_tilt and not bidir_v
+        if need_fallback_u or need_fallback_v:
+            if need_fallback_u and len(cu_samples) >= 4:
+                arr_u = np.asarray(cu_samples, dtype=np.float64)
+                mu = float(np.median(arr_u))
+                mad_u = float(np.median(np.abs(arr_u - mu))) * 1.4826
+                se_u = max(mad_u / np.sqrt(len(arr_u)), 0.005)
+                shrink_u = (mu * mu) / (mu * mu + (2.0 * se_u) ** 2)
+                c_u_ov = float(np.clip(shrink_u * mu, -0.35, 0.35))
+            if need_fallback_v and len(cv_samples) >= 4:
+                arr_v = np.asarray(cv_samples, dtype=np.float64)
+                mv = float(np.median(arr_v))
+                mad_v = float(np.median(np.abs(arr_v - mv))) * 1.4826
+                se_v = max(mad_v / np.sqrt(len(arr_v)), 0.005)
+                shrink_v = (mv * mv) / (mv * mv + (2.0 * se_v) ** 2)
+                c_v_ov = float(np.clip(shrink_v * mv, -0.35, 0.35))
 
-        if c_u_ov * c_u_in > 0.0:
-            c_u = float(np.sign(c_u_ov) * min(abs(c_u_ov), abs(c_u_in)))
-        if c_v_ov * c_v_in > 0.0:
-            c_v = float(np.sign(c_v_ov) * min(abs(c_v_ov), abs(c_v_in)))
+            # 计算曝光无关的块内去偶对称中位数场，并用 Huber IRLS 拟合块内线性斜率 (c_u_in, c_v_in)
+            tile_meds = np.array([float(np.median(np.maximum(pl - df, 0.0))) for pl in planes], dtype=np.float64)
+            fg_floor = max(float(np.percentile(tile_meds, 80.0)) * 0.05, 1e-4)
+            active_floor = max(float(np.median(tile_meds)) * 0.25, fg_floor)
+            norm_log_tiles: list[np.ndarray] = []
+            for idx_t, pl in enumerate(planes):
+                if tile_meds[idx_t] < active_floor:
+                    continue
+                sub_ds = cv2.resize(np.maximum(pl - df, 0.0).astype(np.float32), (64, 64), interpolation=cv2.INTER_AREA)
+                t_floor = max(float(np.percentile(sub_ds, 10.0)) * 0.2, fg_floor, 1e-5)
+                log_t = np.log(np.maximum(sub_ds.astype(np.float64), t_floor)) - log_even64
+                log_t -= float(np.median(log_t))
+                norm_log_tiles.append(log_t)
+
+            if len(norm_log_tiles) >= 4:
+                med_log_64 = np.median(np.stack(norm_log_tiles, axis=0), axis=0)
+                # 避开最外 2 像素插值边界，用稳健 Huber 回归求解块内平面斜率
+                inner = slice(2, 62)
+                a_mat = np.column_stack(
+                    [fu[inner, inner].ravel(), fv[inner, inner].ravel(), np.ones(60 * 60, dtype=np.float64)]
+                )
+                b_vec = med_log_64[inner, inner].ravel()
+                w_in = np.ones_like(b_vec)
+                beta_in = np.zeros(3, dtype=np.float64)
+                for _ in range(6):
+                    beta_in = np.linalg.lstsq(a_mat * np.sqrt(w_in)[:, None], b_vec * np.sqrt(w_in), rcond=None)[0]
+                    r_in = b_vec - a_mat @ beta_in
+                    mad_in = float(np.median(np.abs(r_in - np.median(r_in)))) * 1.4826 + 1e-4
+                    hk_in = 1.35 * mad_in
+                    w_in = np.where(np.abs(r_in) <= hk_in, 1.0, hk_in / np.maximum(np.abs(r_in), 1e-8))
+                c_u_in = float(np.clip(beta_in[0], -0.35, 0.35))
+                c_v_in = float(np.clip(beta_in[1], -0.35, 0.35))
+
+            if need_fallback_u and c_u_ov * c_u_in > 0.0:
+                c_u = float(np.sign(c_u_ov) * min(abs(c_u_ov), abs(c_u_in)))
+                tilt_source = "dual_invariant"
+            if need_fallback_v and c_v_ov * c_v_in > 0.0:
+                c_v = float(np.sign(c_v_ov) * min(abs(c_v_ov), abs(c_v_in)))
+                tilt_source = "dual_invariant"
 
     log_s64 = log_even64 + c_u * fu + c_v * fv
     s64 = np.exp(np.clip(log_s64 - float(log_s64.max()), -2.0, 0.5)).astype(np.float32)
@@ -713,8 +969,10 @@ def estimate_vignetting_from_overlaps(
             "used_quartic": bool(use_r4),
             "dark_scalar": float(np.mean(df)),
             "linear_tilt_uv": [float(c_u), float(c_v)],
+            "linear_tilt_source": tilt_source,
             "linear_tilt_overlap_uv": [float(c_u_ov), float(c_v_ov)],
             "linear_tilt_intratile_uv": [float(c_u_in), float(c_v_in)],
+            "stray_light_2d": stray_2d_info,
             "poly_coeffs": [float(c) for c in coeffs],
         },
     )

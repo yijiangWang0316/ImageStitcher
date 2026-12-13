@@ -1656,3 +1656,147 @@ def test_phase1_maximum_rectangle_matches_exhaustive_search():
             default=0,
         )
         assert (y1 - y0) * (x1 - x0) == area and mask[y0:y1, x0:x1].all()
+
+
+def test_spinning_disk_2d_stray_light_dark_field_and_coregistered_stage35():
+    """Spinning-disk off-center 2D stray light must be removed even with register=False,
+    while periodic fluorescence and pure exposure drift must not trigger false 2D dark subtraction."""
+    from image_stitcher.tile_stitching import run_tile_stitching
+
+    h, w, step = 128, 128, 96
+    rows, cols = 3, 5
+    pos = np.array([(r * step, c * step) for r in range(rows) for c in range(cols)], dtype=np.float64)
+    full_h = (rows - 1) * step + h
+    full_w = (cols - 1) * step + w
+
+    # 1. Realistic sparse fluorescence specimen in middle band + off-center crescent stray light
+    rng = np.random.default_rng(77)
+    yy, xx = np.mgrid[:full_h, :full_w].astype(np.float64)
+    specimen = np.zeros((full_h, full_w), dtype=np.float64)
+    for _ in range(28):
+        cy = rng.uniform(115.0, full_h - 115.0)
+        cx = rng.uniform(30.0, full_w - 30.0)
+        amp = rng.uniform(250.0, 900.0)
+        sig = rng.uniform(6.0, 18.0)
+        specimen += amp * np.exp(-((yy - cy) ** 2 + (xx - cx) ** 2) / (2.0 * sig * sig))
+
+    u = np.linspace(-1.0, 1.0, h)[:, None]
+    v = np.linspace(-1.0, 1.0, w)[None, :]
+    # Strongly non-centrosymmetric off-center crescent stray light (~85 counts ptp)
+    stray = 85.0 * np.exp(-((u + 0.55) ** 2 / 0.45 + (v - 0.60) ** 2 / 0.35))
+    stray -= float(np.min(stray))
+    tiles = []
+    for r, c in pos.astype(int):
+        clean = 100.0 + stray + specimen[r : r + h, c : c + w]
+        noisy = clean + rng.normal(0.0, 2.5, size=(h, w))
+        tiles.append(np.clip(noisy, 0.0, 65535.0).astype(np.float32))
+
+    res = run_tile_stitching(
+        tiles,
+        positions=pos,
+        register=False,
+        modality="fluorescence",
+        equalize_exposure=True,
+        blend_mode="overlap_cosine",
+        crop_to_valid=False,
+        device="cpu",
+    )
+    vig = res["diagnostics"]["vignetting"]
+    s2d = vig.get("stray_light_2d", {})
+    assert s2d.get("enabled") is True, f"Expected stray_light_2d enabled, got {s2d}"
+    assert float(s2d.get("ptp_counts", 0.0)) > 55.0
+    out = res["outputs"]["image"]
+    # Top empty glass row should be smooth and free of 85-count checkerboard steps
+    top_bg_std = float(np.std(out[12:76, 20 : full_w - 20]))
+    assert top_bg_std < 8.0, f"Residual checkerboard too high: std={top_bg_std:.2f}"
+    # Photometry gains must stay well-behaved (no 19-column multiplicative runaway)
+    gains = np.asarray(res["diagnostics"]["gains"], dtype=np.float64)
+    assert float(np.max(gains) / max(np.min(gains), 1e-6)) < 1.15
+
+    # 2. Periodic fluorescence with period == step and ZERO stray light must NOT trigger stray_light_2d
+    py, px = np.mgrid[:h, :w].astype(np.float64)
+    p = 2.0 * np.pi / float(step)
+    periodic_sig = 300.0 * (0.5 + 0.5 * np.cos(p * py + 0.4) * np.cos(p * px + 0.7))
+    tiles_per = [
+        (100.0 + periodic_sig + rng.normal(0.0, 2.0, size=(h, w))).astype(np.float32)
+        for _ in range(len(pos))
+    ]
+    res_per = run_tile_stitching(
+        tiles_per,
+        positions=pos,
+        register=False,
+        modality="fluorescence",
+        equalize_exposure=False,
+        blend_mode="overlap_cosine",
+        crop_to_valid=False,
+        device="cpu",
+    )
+    assert res_per["diagnostics"]["vignetting"].get("stray_light_2d", {}).get("enabled") is False
+
+    # 3. Pure monotonic per-column exposure drift (ZERO stray light) must NOT trigger stray_light_2d
+    tiles_drift = []
+    for idx, (r, c) in enumerate(pos.astype(int)):
+        col_idx = idx % cols
+        col_gain = 1.0 + 0.06 * col_idx
+        clean = 100.0 + col_gain * specimen[r : r + h, c : c + w]
+        tiles_drift.append((clean + rng.normal(0.0, 2.0, size=(h, w))).astype(np.float32))
+    res_drift = run_tile_stitching(
+        tiles_drift,
+        positions=pos,
+        register=False,
+        modality="fluorescence",
+        equalize_exposure=False,
+        blend_mode="overlap_cosine",
+        crop_to_valid=False,
+        device="cpu",
+    )
+    assert res_drift["diagnostics"]["vignetting"].get("stray_light_2d", {}).get("enabled") is False
+
+
+def test_bidirectional_temporal_tilt_separates_optical_tilt_from_bleaching_and_drift():
+    """On spiral/snake scans, bidirectional (fwd/bwd) overlap ordering must recover real
+    spatial illumination tilt even under overlap photobleaching, while returning zero under
+    pure temporal exposure drift or monotonic raster scans."""
+    from image_stitcher.tile_stitching.flatfield_correction import estimate_vignetting_from_overlaps
+    from image_stitcher.tile_stitching.grid_layout import build_nominal_grid_positions
+
+    h, w, ov = 128, 128, 0.25
+    rows, cols = 4, 5
+    pos_snake = build_nominal_grid_positions((rows, cols), (h, w), overlap=ov, scan_order="snake")
+    full_h = int(np.max(pos_snake[:, 0])) + h
+    full_w = int(np.max(pos_snake[:, 1])) + w
+
+    yy, xx = np.mgrid[:full_h, :full_w].astype(np.float64)
+    specimen = 180.0 + 120.0 * np.sin(0.05 * yy) * np.cos(0.04 * xx) + 80.0 * np.cos(0.09 * yy + 0.07 * xx)
+
+    ty, tx = np.mgrid[:h, :w].astype(np.float64)
+    yc, xc = 0.5 * (h - 1.0), 0.5 * (w - 1.0)
+    rad = float(np.hypot(yc, xc))
+    v = (tx - xc) / rad
+    true_cv = 0.12
+    true_shading = np.exp(true_cv * v)
+    true_shading /= float(np.max(true_shading))
+
+    # Case 1: Snake scan with real optical tilt (c_v=0.12) PLUS 3%/step temporal decay (photobleaching)
+    tiles_both = []
+    for k, (r, c) in enumerate(pos_snake.astype(int)):
+        decay = float(np.exp(-0.025 * k))
+        tiles_both.append((decay * true_shading * specimen[r : r + h, c : c + w]).astype(np.float32))
+    prof_both = estimate_vignetting_from_overlaps(
+        tiles_both, pos_snake, mode="polynomial", modality="fluorescence", include_linear_tilt=False
+    )
+    assert prof_both.diagnostics["linear_tilt_source"] == "bidirectional_temporal"
+    cu_est, cv_est = prof_both.diagnostics["linear_tilt_uv"]
+    assert abs(cv_est - true_cv) < 0.025, f"Expected c_v≈{true_cv}, got {cv_est}"
+    assert abs(cu_est) < 0.02
+
+    # Case 2: Snake scan with FLAT illumination + monotonic temporal exposure decay -> MUST reject tilt
+    tiles_decay = []
+    for k, (r, c) in enumerate(pos_snake.astype(int)):
+        decay = float(np.exp(-0.03 * k))
+        tiles_decay.append((decay * specimen[r : r + h, c : c + w]).astype(np.float32))
+    prof_decay = estimate_vignetting_from_overlaps(
+        tiles_decay, pos_snake, mode="polynomial", modality="fluorescence", include_linear_tilt=False
+    )
+    assert prof_decay.diagnostics["linear_tilt_uv"] == [0.0, 0.0]
+    assert prof_decay.diagnostics["linear_tilt_source"] == "disabled"

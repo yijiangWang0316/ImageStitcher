@@ -299,8 +299,8 @@ def run_tile_stitching(
         resolved_modality == MODALITY_FLUORESCENCE
         and flat_field is None
         and vignetting_mode != "none"
-        and register
-        and valid_link_count >= 2
+        and n_tiles >= 2
+        and ((register and valid_link_count >= 2) or (not register and positions is not None))
     ):
         is_sparse_bg = bool(vig_profile.diagnostics.get("sparse_dark_bg", False))
         vig_profile = estimate_vignetting_from_overlaps(
