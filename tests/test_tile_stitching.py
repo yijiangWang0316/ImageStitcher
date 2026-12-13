@@ -450,7 +450,7 @@ def test_poisson_gradient_blending_overlap_bowl_and_noise_continuity() -> None:
     assert seam_poi < 0.65 * seam_fea, f"泊松接缝 ({seam_poi:.2e}) 未显著优于羽化 ({seam_fea:.2e})"
     assert abs(float(im_poi.mean()) - float(im_fea.mean())) < 2e-4
 
-    # 3. 分数亚像素移位与重叠中点处高频噪声标准差连续性验证（无双线性衰减、无 0.707x 凹坑）
+    # 单视野保留高频，重叠处按独立观测的理论加权方差降噪。
     rng_n = np.random.default_rng(909)
     n_tiles = [(1.3330 + rng_n.normal(0.0, 2.5e-4, size=(128, 128))).astype(np.float32) for _ in range(2)]
     pos_frac = np.array([[0.0, 0.0], [0.45, 96.45]], dtype=np.float64)
@@ -472,7 +472,13 @@ def test_poisson_gradient_blending_overlap_bowl_and_noise_continuity() -> None:
     std_m = _hf_std(out_n[12:116, 102:122])
     std_r = _hf_std(out_n[12:116, 150:200])
     assert 0.85 <= (std_r / std_l) <= 1.15, f"亚像素移位导致右视野高频噪声衰减: {std_r:.2e} vs {std_l:.2e}"
-    assert 0.85 <= (std_m / std_l) <= 1.15, f"重叠中点高频噪声方差凹陷: {std_m:.2e} vs {std_l:.2e}"
+    from image_stitcher.tile_stitching import seam_blending as blend
+
+    frac = blend._estimate_overlap_feather_fraction(pos_frac, 128, 128, 0.20)
+    w = blend.build_raised_cosine_weights(128, 128, feather_fraction=frac, min_weight=0.0).numpy()
+    lft, rgt = w[12:116, 102:122], w[12:116, 6:26]
+    expected = np.sqrt(np.mean((lft**2 + rgt**2) / (lft + rgt) ** 2))
+    assert std_m / std_l == pytest.approx(expected, rel=0.10)
 
 
 def test_modality_policy_table_and_input_immutability() -> None:
@@ -1220,3 +1226,433 @@ def test_nan_isolation_decoupled_explicit_bowl_and_auto_chunk_z(tmp_path) -> Non
         del plan_big
         torch.cuda.empty_cache()
         assert peak_delta_mib < 400.0, f"1920×1920 默认去卷绕显存峰值过高: {peak_delta_mib:.1f} MiB"
+
+
+def _phase_grid(rows, cols, step):
+    return np.array([(i * step, j * step) for i in range(rows) for j in range(cols)], dtype=float)
+
+
+def _phase_engines(tmp_path, tiles, positions, **overrides):
+    import tifffile
+
+    from image_stitcher.tile_stitching import run_streaming_3d_stitching, run_tile_stitching
+
+    options = dict(
+        modality=MODALITY_QUANTITATIVE_PHASE,
+        register=False,
+        equalize_exposure=False,
+        device="cpu",
+        crop_to_valid=False,
+        blend_mode="overlap_cosine",
+        positions=positions,
+    )
+    options.update(overrides)
+    paths = []
+    for k, tile in enumerate(tiles):
+        path = tmp_path / f"视野{k}.tif"
+        tifffile.imwrite(path, tile, photometric="minisblack", metadata={"axes": "ZYX"})
+        paths.append(path)
+    ram = run_tile_stitching(tiles, **options)
+    out = tmp_path / "stream.tif"
+    stream = run_streaming_3d_stitching(paths, out, **options)
+    return ram["outputs"]["image"], tifffile.imread(out), ram["diagnostics"], stream["diagnostics"]
+
+
+def test_phase1_periodic_object_on_true_bowl_and_strong_ramp():
+    from image_stitcher.tile_stitching import estimate_additive_bowl_from_overlaps as fit
+
+    p = _phase_grid(3, 4, 178)
+    y, x = np.mgrid[:200, :200]
+    u = np.linspace(-1, 1, 200)
+    bowl = 0.0012 * (u[:, None] ** 2 + u**2)
+    bowl -= bowl.mean()
+    obj = 0.004 * np.exp(-((y - 99.5) ** 2 + (x - 99.5) ** 2) / 200)
+    tile = (1.333 + bowl + obj).astype("f")
+    for n in (11, 12):
+        result = stitch_tiles(
+            [tile] * n,
+            positions=p[:n],
+            modality=MODALITY_QUANTITATIVE_PHASE,
+            register=False,
+            equalize_exposure=False,
+            blend_mode="feather",
+        )
+        im = result["outputs"]["image"]
+        assert (im[100, 100] - im[100, 140]) / (obj[100, 100] - obj[100, 140]) == pytest.approx(1, abs=0.05)
+        assert np.std(result["diagnostics"]["additive_background"] - bowl) < 2e-5
+    for amplitude in (0, 0.01):
+        tiles = [
+            (1.333 + bowl + 0.02 * (x + j) / 200 + amplitude * np.cos(6 * np.pi * (x + j) / 178)).astype("f")
+            for _, j in p[:8]
+        ]
+        est = fit(tiles, p[:8]).additive_background
+        assert np.std(est - bowl) < 0.1 * np.std(bowl)
+
+
+@pytest.mark.parametrize("vertical", [False, True])
+@pytest.mark.parametrize("overlap", [10, 32])
+def test_phase1_only_observable_curvature(vertical, overlap):
+    from image_stitcher.tile_stitching import estimate_additive_bowl_from_overlaps as fit
+
+    p = _phase_grid(1, 2, 128 - overlap)
+    u = np.linspace(-1, 1, 128)
+    t = np.broadcast_to(1.333 + 0.0012 * (u * u - (u * u).mean()), (128, 128)).astype("f")
+    if vertical:
+        p, t = p[:, ::-1], t.T
+    b = fit([t, t], p).additive_background
+    if vertical:
+        b = b.T
+    assert np.ptp(b[:, 0]) < 2e-5
+    assert np.ptp(b[0]) == pytest.approx(0.0012, rel=0.05)
+
+
+def test_phase1_registered_pair_with_noisy_texture_uses_identifiable_subspace():
+    g = np.random.default_rng(7).normal(1.333, 0.0005, (128, 224))
+    u = np.linspace(-1, 1, 128)
+    bowl = 0.0012 * (u**2 - np.mean(u**2))
+    tiles = [(g[:, i : i + 128] + bowl).astype("f") for i in (0, 96)]
+    d = stitch_tiles(
+        tiles,
+        positions=_phase_grid(1, 2, 96),
+        register=True,
+        modality=MODALITY_QUANTITATIVE_PHASE,
+        equalize_exposure=False,
+    )["diagnostics"]
+    assert d["registered_pairs"] == 1
+    assert d["vignetting"]["rank"] == 2
+    assert np.ptp(d["additive_background"][:, 0]) < 2e-5
+    assert np.ptp(d["additive_background"][0]) == pytest.approx(0.0012, rel=0.05)
+
+
+def test_phase1_pose_uncertainty_and_forced_periodic_jitter():
+    from image_stitcher.tile_stitching.axial_correction import pose_radius_px
+    from image_stitcher.tile_stitching.flatfield_correction import _fit_overlap_bowl
+    from image_stitcher.tile_stitching.registration_3d import PairRegistration
+
+    link = PairRegistration(0, 1, 0, 72, 0, 0, 0.97, 2304, True, psr=10.0)
+    assert pose_radius_px(False, 10, []) == 0.25
+    assert [pose_radius_px(True, rms, [link]) for rms in (0.0, 0.3, 2.0)] == [0.25, 0.6, 1.0]
+    y, x = np.mgrid[:96, :96].astype("f")
+    u = np.cos(2 * np.pi * y / 72 + 1.1) * np.cos(2 * np.pi * x / 72 + 1.1) + 0.3 * np.cos(4 * np.pi * x / 72 + 1.1)
+    t = (1.333 + 0.00122 * u).astype("f")
+    p = _phase_grid(3, 4, 72)
+    jitter = np.random.default_rng(3).normal(0, 0.5, p.shape)
+    # Exercise the guard even if the new peak selector eliminates the drift.
+    d = _fit_overlap_bowl([t] * 12, p + jitter, pose_radius=1.0).diagnostics
+    assert d["bowl_ptp"] == 0 and d["rejected_reason"] == "unidentifiable_under_pose_perturbation"
+
+
+def test_phase1_z_bowl_clean_endpoints(tmp_path):
+    u = np.linspace(-1, 1, 128)
+    bowl = 0.0018 * (u[:, None] ** 2 + u**2)
+    bowl -= bowl.mean()
+    v = np.stack([1.333 + s * bowl for s in [0, 1, 1, 1, 1, 1, 0]]).astype("f")
+    ref = v.copy()
+    a, b, _, _ = _phase_engines(tmp_path, [v] * 4, _phase_grid(2, 2, 96))
+    np.testing.assert_array_equal(v, ref)
+    for image in (a, b):
+        assert np.ptp(image[[0, -1]]) < 0.00005
+        assert np.ptp(image[1:-1]) < 0.05 * np.ptp(bowl)
+    np.testing.assert_allclose(a, b, atol=2e-6, rtol=0)
+
+
+@pytest.mark.parametrize("sigma", [0.0, 0.0001, 0.0002])
+def test_phase1_riesz_filament(sigma):
+    from image_stitcher.tile_stitching import evaluate_and_build_periodic_riesz_plan as gate
+
+    y, x = np.mgrid[:336, :504]
+    p = np.array([[0, 0], [0, 216], [144, 0], [144, 216]])
+    corrected = []
+    for amp in (0, 0.004):
+        rng = np.random.default_rng(9)
+        world = (1.333 + 0.0004 * np.sin(0.14 * y) * np.cos(0.12 * x) + amp * np.exp(-0.5 * (y / 0.45) ** 2)).astype(
+            "f"
+        )
+        tiles = [
+            world[i : i + 192, j : j + 288]
+            + _make_dpc_boundary_wrap_error(192, 288, ay, 0)
+            + rng.normal(0, sigma, (192, 288)).astype("f")
+            for (i, j), ay in zip(p, [0.013, -0.012, -0.010, 0.014], strict=True)
+        ]
+        _, clean, diag = gate(tiles, p)
+        assert diag["active_axes_tb_lr"] == [True, False]
+        corrected.append(clean[0])
+    assert np.median((corrected[1] - corrected[0])[0, 32:-32]) >= 0.0036
+    # The same observation transposed must protect the left edge as well.
+    _, transposed, info = gate([t.T for t in tiles], p[:, ::-1])
+    assert info["active_axes_tb_lr"] == [False, True]
+    assert np.median((transposed[0].T - corrected[0])[0, 32:-32]) >= 0.0036
+
+
+def test_phase1_double_sided_wrap_power_and_dc():
+    from image_stitcher.tile_stitching import PeriodicRieszDewrapPlan
+
+    plan = PeriodicRieszDewrapPlan(192, 288)
+    for ax in (0.0, -0.005):
+        error = _make_dpc_boundary_wrap_error(192, 288, 0.008, ax)
+        plane = np.float32(1.333) + error
+        clean = plan.dewrap_plane(plane)
+        assert np.var(clean) <= 0.01 * np.var(error)
+        assert abs(clean.mean(dtype=np.float64) - plane.mean(dtype=np.float64)) < 1e-6
+
+
+def test_phase1_permutation():
+    from image_stitcher.tile_stitching import evaluate_and_build_periodic_riesz_plan as gate
+
+    p = _phase_grid(5, 5, 96).astype(int)
+    y, x = np.mgrid[:512, :512]
+    world = (1.333 + 0.0003 * np.sin(0.13 * y) * np.cos(0.11 * x)).astype("f")
+    tiles = [
+        world[i : i + 128, j : j + 128]
+        + (_make_dpc_boundary_wrap_error(128, 128, 0.013 * (-1) ** k, 0) if k < 9 else 0)
+        for k, (i, j) in enumerate(p)
+    ]
+    for count in (9, 25):
+        if count == 25:
+            for k in range(9, 25):
+                tiles[k] += _make_dpc_boundary_wrap_error(128, 128, 0.013 * (-1) ** k, 0)
+        ref = gate(tiles, p)[2]
+        for idx in (np.arange(25)[::-1], np.random.default_rng(4).permutation(25)):
+            diag = gate([tiles[k] for k in idx], p[idx])[2]
+            assert diag["sampled_tiles"] == 25
+            assert diag["active_axes_tb_lr"] == ref["active_axes_tb_lr"]
+            assert diag.get("overlap_lf_huber_ratio") == ref.get("overlap_lf_huber_ratio")
+
+
+def test_phase1_z_extrapolated_wrap_cannot_vote(tmp_path):
+    p = np.c_[[0, 0, 2, 2], _phase_grid(2, 2, 96)]
+    v = [np.full((5, 128, 128), 1.333, "f") for _ in p]
+    v[0][1, :2, :80] += np.array([[0.004], [0.00032]], "f")
+    for i in (2, 3):
+        v[i][0] += _make_dpc_boundary_wrap_error(128, 128, 0.014 * (-1) ** i, 0)
+    a, b, d, e = _phase_engines(tmp_path, v, p)
+    for im, diag in ((a, d), (b, e)):
+        assert np.median(im[0, 0, 10:70] - 1.333) >= 0.0036
+        assert all(start > 0 for start, _ in diag["periodic_riesz_dewrap"]["enabled_z_ranges"])
+
+
+def test_phase1_axial_gradient_is_not_exposure(tmp_path):
+    g = 1.333 + 0.001 * gaussian_filter(np.random.default_rng(3).normal(size=(128, 224)), 1)
+    p = np.array([[0, 0, 0], [2, 0, 96]])
+    v = [np.stack([g[:, j : j + 128] + 0.002 * (k + z) for k in range(7)]).astype("f") for z, _, j in p]
+    a, b, d, e = _phase_engines(tmp_path, v, p, equalize_exposure=True)
+    assert d["registered_pairs"] == e["registered_pairs"] == 1
+    assert np.max(abs(a - b)) < 5e-5
+    for im in (a, b):
+        np.testing.assert_allclose(im[3], g + 0.008, atol=5e-5, rtol=0)
+
+
+@pytest.mark.parametrize("mode", ["feather", "linear", "overlap_cosine", "multiband", "poisson"])
+def test_phase1_finite_support_before_interpolation_and_fusion(mode):
+    from image_stitcher.tile_stitching.seam_blending import assemble_tiles_stitch as fuse
+
+    v = [np.full((96, 96), 1.333, "f") for _ in range(4)]
+    v[0][40, 80] = np.nan
+    p = _phase_grid(2, 2, 72)
+    for shift in (0, 0.45):
+        p[1, 1] = 72 + shift
+        a, w = fuse(v, p, mode=mode)
+        assert np.isfinite(a).all()
+        np.testing.assert_allclose(a[w > 1e-6], 1.333, atol=2e-5, rtol=0)
+    v[1][40, 8] = np.inf
+    a, _ = fuse(v, _phase_grid(2, 2, 72), mode=mode)
+    valid = np.ones_like(a, dtype=bool)
+    valid[40, 80] = False
+    np.testing.assert_allclose(a[valid], 1.333, atol=2e-5, rtol=0)
+
+
+def test_phase1_poisson_islands_and_large_fractional_support():
+    from image_stitcher.tile_stitching.seam_blending import assemble_tiles_stitch as fuse
+
+    p = np.array([[0, 0], [0, 72], [0, 180]])
+    v = [np.full((96, 96), 1.333, "f") for _ in p]
+    ref = fuse(v, p, mode="poisson")[0]
+    v[1][:] = 1.343
+    a, w = fuse(v, p, mode="poisson")
+    np.testing.assert_array_equal(a[:, -96:], ref[:, -96:])
+    assert np.all(w[:, 168:180] == 0)
+    a, w = fuse([v[0]] * 121, _phase_grid(11, 11, 90.55), mode="poisson")
+    assert np.all(w > 1e-6)
+    np.testing.assert_allclose(a, 1.333, atol=2e-5, rtol=0)
+
+
+@pytest.mark.parametrize("weights", [(1.0, 1.0), (1.0, 3.0)])
+def test_phase1_poisson_photon_noise(weights):
+    from image_stitcher.tile_stitching.seam_blending import assemble_tiles_stitch as fuse
+
+    rng = np.random.default_rng(73)
+    for mean in (1, 4, 20):
+        tiles = [rng.poisson(mean, (192, 192)).astype("f") for _ in range(2)]
+        a = fuse(tiles, np.zeros((2, 2)), mode="poisson", tile_weights=weights)[0][24:-24, 24:-24]
+        variance = mean * np.dot(weights, weights) / sum(weights) ** 2
+        assert np.std(a) == pytest.approx(np.sqrt(variance), rel=0.1)
+        assert np.var(a) == pytest.approx(variance, rel=0.1)
+        assert abs(float(np.mean(a)) - mean) < 0.05
+        assert np.mean(a < 0) < 0.001
+
+
+def test_phase1_crop_hole_and_subpixel_bbox(tmp_path):
+    from image_stitcher.tile_stitching.grid_layout import largest_inscribed_valid_bbox
+
+    mask = np.ones((240, 240), dtype=bool)
+    mask[96:144, 96:144] = False
+    y0, y1, x0, x1 = largest_inscribed_valid_bbox(mask)
+    assert mask[y0:y1, x0:x1].all()
+    assert (y1 - y0) * (x1 - x0) == 96 * 240
+    v = np.full((3, 96, 96), 1.333, "f")
+    p = np.delete(_phase_grid(3, 3, 72), 4, axis=0)
+    for positions in (p, np.array([[0, 0], [0, 48.49]])):
+        a, b, d, e = _phase_engines(
+            tmp_path,
+            [v] * len(positions),
+            positions,
+            crop_to_valid=True,
+            fill_mode="zero",
+            vignetting_mode="none",
+        )
+        assert d["valid_bbox"] == e["valid_bbox"]
+        assert a.shape == b.shape
+        assert a[0].size == (96 * 240 if len(positions) == 8 else 96 * 145)
+        np.testing.assert_allclose(a, 1.333, atol=1e-5)
+        np.testing.assert_allclose(a, b, atol=1e-5)
+
+
+@pytest.mark.parametrize("period", [8, 9, 12, 16, 24])
+def test_phase1_periodic_registration_keeps_stage(period):
+    from image_stitcher.tile_stitching.registration_3d import register_pair_3d_rbncc
+
+    y, x = np.mgrid[:192, :192]
+    v = (1.333 + 0.001 * (np.cos(2 * np.pi * x / period) + 0.7 * np.cos(2 * np.pi * y / period))).astype("f")
+    edge = register_pair_3d_rbncc(v, v, 0, 144, modality=MODALITY_QUANTITATIVE_PHASE)
+    assert edge[-1] and np.hypot(edge[1], edge[2]) < 0.25
+    p = _phase_grid(2, 2, 144)
+    d = stitch_tiles(
+        [v] * 4,
+        positions=p,
+        modality=MODALITY_QUANTITATIVE_PHASE,
+        vignetting_mode="none",
+        equalize_exposure=False,
+    )["diagnostics"]
+    assert np.max(abs(d["positions"] - p)) < 0.25
+    assert any(link["ambiguous"] for link in d["links"])
+
+
+def test_phase1_nonquadratic_increment_on_8x6_grid():
+    """Known non-polynomial rim and independent fine texture on an 8×6 phantom."""
+    from image_stitcher.tile_stitching import estimate_additive_bowl_from_overlaps as fit
+
+    p = _phase_grid(8, 6, 112).astype(int)
+    u = np.linspace(-1, 1, 128)
+    radius = np.maximum(abs(u[:, None]), abs(u))
+    rim = 0.0018 * np.clip((radius - 0.78) / 0.22, 0, 1) ** 2
+    rim -= rim.mean()
+    g = np.random.default_rng(32).normal(1.333, 0.00025, (1024, 768))
+    tiles = [(g[i : i + 128, j : j + 128] + rim).astype("f") for i, j in p]
+    profile = fit(tiles, p)
+    assert profile.diagnostics["source"] == "centrosymmetric_median_increment"
+    assert np.std(profile.additive_background - rim) < 0.20 * np.std(rim)
+
+
+def test_phase1_sparse_anchors_bounded_io_and_interpolation(tmp_path, monkeypatch):
+    import image_stitcher.tile_stitching.streaming_pipeline as stream
+
+    calls = []
+    read = stream._SingleTileZAccessor.read_plane_raw
+
+    def count(self, z_idx):
+        calls.append(int(z_idx))
+        return read(self, z_idx)
+
+    monkeypatch.setattr(stream._SingleTileZAccessor, "read_plane_raw", count)
+    short = np.full((7, 64, 64), 1.333, "f")
+    _phase_engines(tmp_path, [short] * 2, _phase_grid(1, 2, 48))
+    assert len(calls) == 2 * 7  # The registration slab already contains all seven anchors.
+    isolated = np.full((17, 64, 64), 1.333, "f")
+    isolated[2] += 0.001 * (-1.0) ** np.indices((64, 64)).sum(axis=0)
+    _, _, d, e = _phase_engines(tmp_path, [isolated] * 2, _phase_grid(1, 2, 48))
+    for diag in (d, e):
+        assert diag["vignetting"]["focus_z"] == 2
+        assert 2 in {entry["z"] for entry in diag["vignetting"]["z_anchors"]}
+    depth = 65
+    u = np.linspace(-1, 1, 64)
+    f = 0.0012 * (u[:, None] ** 2 + u**2)
+    f -= f.mean()
+    p = _phase_grid(2, 2, 48)
+    for amplitude in (np.ones(depth), np.linspace(0.75, 1.25, depth)):
+        calls.clear()
+        v = (1.333 + amplitude[:, None, None] * f).astype("f")
+        a, b, d, e = _phase_engines(tmp_path, [v] * 4, p, equalize_exposure=True)
+        for diag in (d, e):
+            anchors = diag["vignetting"]["z_anchors"]
+            assert 2 <= len(anchors) <= 7
+            assert [anchors[0]["z"], anchors[-1]["z"]] == [0, depth - 1]
+            assert diag["vignetting"]["focus_z"] in {k["z"] for k in anchors}
+        # Per view: focus probes, registration window, anchors, one fusion pass,
+        # plus at most one full-Z fallback scan of a single representative tile on flat stacks.
+        assert len(calls) <= 4 * (16 + 11 + 7 + depth) + (depth - 16)
+        assert calls[-4 * depth :] == np.repeat(np.arange(depth), 4).tolist()
+        np.testing.assert_allclose(a, b, atol=2e-6, rtol=0)
+        assert np.ptp(a, axis=(1, 2)).max() < 0.00005
+
+
+def test_phase1_poisson_masked_islands_and_signed_phase():
+    from image_stitcher.tile_stitching.seam_blending import assemble_tiles_stitch as fuse
+
+    tiles = [np.full((96, 96), -0.002, "f") for _ in range(2)]
+    for t in tiles:
+        t[:, 36:48] = np.nan
+    pos = np.zeros((2, 2))
+    a, _ = fuse(tiles, pos, mode="poisson")
+    tiles[0][:, :36] += 0.01
+    b, _ = fuse(tiles, pos, mode="poisson")
+    np.testing.assert_array_equal(a[:, 48:], b[:, 48:])
+    np.testing.assert_allclose(a[:, 48:], -0.002, atol=1e-7)
+    assert np.isfinite(b).all()
+
+
+@pytest.mark.parametrize("mode", ["overlap_cosine", "multiband", "poisson"])
+def test_phase1_nonfinite_fractional_zyx_parity(tmp_path, mode):
+    from image_stitcher.tile_stitching.seam_blending import assemble_tiles_stitch as fuse
+
+    pos = np.array([[0, 0, 0], [1, 0, 48.4]])
+    tiles = [np.full((4, 64, 64), 1.333, "f") for _ in pos]
+    tiles[1][2, 25, 12] = np.nan
+    tiles[0][3, 48, 5] = np.inf
+    direct, _ = fuse(tiles, pos, mode=mode)
+    a, b, _, _ = _phase_engines(
+        tmp_path,
+        tiles,
+        pos,
+        blend_mode=mode,
+        vignetting_mode="none",
+        crop_to_valid=True,
+        fill_mode="zero",
+    )
+    expected = np.full_like(direct, 1.333)
+    # At z=2 valid interpolation support remains. At z=3 the sole covering
+    # tile is clamped to an invalid endpoint and must contribute no signal.
+    expected[3, 48, 5] = 0
+    for result in (direct, a, b):
+        assert np.isfinite(result).all()
+        np.testing.assert_allclose(result, expected, atol=2e-5, rtol=0)
+    assert np.isnan(tiles[1][2, 25, 12]) and np.isinf(tiles[0][3, 48, 5])
+
+
+def test_phase1_maximum_rectangle_matches_exhaustive_search():
+    from image_stitcher.tile_stitching.grid_layout import largest_inscribed_valid_bbox
+
+    rng = np.random.default_rng(31)
+    for mask in [np.zeros((5, 7), bool), *(rng.random((5, 7)) > 0.3 for _ in range(20))]:
+        y0, y1, x0, x1 = largest_inscribed_valid_bbox(mask)
+        area = max(
+            (
+                (j - i) * (end - k)
+                for i in range(5)
+                for j in range(i + 1, 6)
+                for k in range(7)
+                for end in range(k + 1, 8)
+                if mask[i:j, k:end].all()
+            ),
+            default=0,
+        )
+        assert (y1 - y0) * (x1 - x0) == area and mask[y0:y1, x0:x1].all()

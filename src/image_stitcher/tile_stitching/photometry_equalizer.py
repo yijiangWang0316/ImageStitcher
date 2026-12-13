@@ -9,7 +9,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -65,9 +65,10 @@ def _solve_multiplicative_gains(
         )
 
     h, w = planes[0].shape
-    tile_means = np.array([float(np.mean(p)) for p in planes], dtype=np.float64)
+    finite = [p[np.isfinite(p)] if not np.isfinite(p).all() else p for p in planes]
+    tile_means = np.array([float(np.mean(p)) if p.size else 0.0 for p in finite], dtype=np.float64)
     signal_floor = max(float(np.percentile(tile_means, 85.0)) * 0.05, 1e-6)
-    sat_ceiling = max(float(np.max([np.max(p) for p in planes])) * 0.995, 1e-5)
+    sat_ceiling = max(max((float(p.max()) for p in finite if p.size), default=0.0) * 0.995, 1e-5)
 
     lap = np.diag(np.full(n_tiles, reg_lambda, dtype=np.float64))
     rhs = np.zeros(n_tiles, dtype=np.float64)
@@ -173,41 +174,13 @@ def _solve_additive_offsets(
     pos_xy: np.ndarray,
     links: list[PairRegistration],
     *,
-    per_slice: bool = False,
     reg_lambda: float = 1e-3,
-    z_smooth_lambda: float = 0.25,
 ) -> PhotometryResult:
-    """无标记定量相位/折射率加性基线均衡器：求解 b_i - b_j = median(T_j - T_i) 并沿 Z 轴平滑。"""
+    """对已对齐的单层或公共采样区投影求解 b_i - b_j = median(T_j - T_i)。"""
     n_tiles = len(tiles)
     ones = np.ones(n_tiles, dtype=np.float32)
-    first = np.asarray(tiles[0], dtype=np.float32)
-    is_3d = first.ndim == 3
-    z_dim = first.shape[0] if is_3d else 1
-    h, w = first.shape[-2], first.shape[-1]
-    use_per_slice = bool(per_slice and is_3d and z_dim > 1)
-    mode_name = "additive_per_slice" if use_per_slice else "additive"
-
-    if n_tiles <= 1:
-        off = np.zeros((n_tiles, z_dim), dtype=np.float32) if use_per_slice else np.zeros(n_tiles, dtype=np.float32)
-        return PhotometryResult(
-            gains=ones,
-            offsets=off,
-            mode=mode_name,
-            residual_rms=0.0,
-            diagnostics={"active_photometric_pairs": 0},
-        )
-
+    h, w = tiles[0].shape[-2:]
     valid_links = [lk for lk in links if lk.valid]
-    if not valid_links:
-        off = np.zeros((n_tiles, z_dim), dtype=np.float32) if use_per_slice else np.zeros(n_tiles, dtype=np.float32)
-        return PhotometryResult(
-            gains=ones,
-            offsets=off,
-            mode=mode_name,
-            residual_rms=0.0,
-            diagnostics={"active_photometric_pairs": 0},
-        )
-
     # 在每对已配准重叠区内计算逐层或全局中位差 delta_ij = median(T_j - T_i)
     pair_deltas: list[tuple[int, int, np.ndarray, float]] = []
     for lk in valid_links:
@@ -235,33 +208,24 @@ def _solve_additive_offsets(
 
         ti = np.asarray(tiles[i], dtype=np.float32)
         tj = np.asarray(tiles[j], dtype=np.float32)
-        if use_per_slice:
-            vi = ti[:, yi[:, None], xi[None, :]]
-            vj = tj[:, yj[:, None], xj[None, :]]
-            diff = (vj - vi).reshape(z_dim, -1)
-            deltas_z = np.median(diff, axis=1).astype(np.float64)
-            pair_deltas.append((i, j, deltas_z, max(float(lk.rbncc), 0.2)))
-        else:
-            pi = _lateral_mean_plane(ti)
-            pj = _lateral_mean_plane(tj)
-            vi = pi[yi[:, None], xi[None, :]]
-            vj = pj[yj[:, None], xj[None, :]]
-            delta_scalar = float(np.median(vj - vi))
-            pair_deltas.append((i, j, np.array([delta_scalar], dtype=np.float64), max(float(lk.rbncc), 0.2)))
+        vi = _lateral_mean_plane(ti)[yi[:, None], xi[None, :]]
+        vj = _lateral_mean_plane(tj)[yj[:, None], xj[None, :]]
+        fin = np.isfinite(vi) & np.isfinite(vj)
+        if np.count_nonzero(fin) >= 16:
+            delta = np.median(vj[fin] - vi[fin])
+            pair_deltas.append((i, j, np.array([delta], dtype=np.float64), max(float(lk.rbncc), 0.2)))
 
     if not pair_deltas:
-        off = np.zeros((n_tiles, z_dim), dtype=np.float32) if use_per_slice else np.zeros(n_tiles, dtype=np.float32)
         return PhotometryResult(
             gains=ones,
-            offsets=off,
-            mode=mode_name,
+            offsets=np.zeros(n_tiles, dtype=np.float32),
+            mode="additive",
             residual_rms=0.0,
             diagnostics={"active_photometric_pairs": 0},
         )
 
-    n_z_solve = z_dim if use_per_slice else 1
     lap = np.diag(np.full(n_tiles, reg_lambda, dtype=np.float64))
-    rhs_all = np.zeros((n_tiles, n_z_solve), dtype=np.float64)
+    rhs_all = np.zeros((n_tiles, 1), dtype=np.float64)
     for i, j, deltas, weight in pair_deltas:
         lap[i, i] += weight
         lap[j, j] += weight
@@ -275,29 +239,14 @@ def _solve_additive_offsets(
     if active_tiles.size > 0:
         raw_b[active_tiles] -= np.mean(raw_b[active_tiles], axis=0, keepdims=True)
 
-    # 沿 Z 轴施加三对角 Tikhonov 平滑正则，杜绝相邻焦面间的背景跳闪
-    if use_per_slice and z_smooth_lambda > 0.0 and z_dim >= 3:
-        tri = np.eye(z_dim, dtype=np.float64)
-        for z in range(z_dim - 1):
-            tri[z, z] += z_smooth_lambda
-            tri[z + 1, z + 1] += z_smooth_lambda
-            tri[z, z + 1] -= z_smooth_lambda
-            tri[z + 1, z] -= z_smooth_lambda
-        b_smooth = np.linalg.solve(tri, raw_b.T).T
-        if active_tiles.size > 0:
-            b_smooth[active_tiles] -= np.mean(b_smooth[active_tiles], axis=0, keepdims=True)
-        offsets_mat = b_smooth
-    else:
-        offsets_mat = raw_b
-
-    res_list = [offsets_mat[i] - offsets_mat[j] - d for (i, j, d, _) in pair_deltas]
-    rms = float(np.sqrt(np.mean(np.square(np.concatenate(res_list))))) if res_list else 0.0
-    out_offsets = offsets_mat.astype(np.float32) if use_per_slice else offsets_mat[:, 0].astype(np.float32)
+    res_list = [raw_b[i] - raw_b[j] - d for i, j, d, _ in pair_deltas]
+    rms = float(np.sqrt(np.mean(np.square(res_list))))
+    out_offsets = raw_b[:, 0].astype(np.float32)
 
     return PhotometryResult(
         gains=ones,
         offsets=out_offsets,
-        mode=mode_name,
+        mode="additive",
         residual_rms=rms,
         diagnostics={
             "active_photometric_pairs": len(pair_deltas),
@@ -305,6 +254,20 @@ def _solve_additive_offsets(
             "max_offset": float(np.max(out_offsets)),
         },
     )
+
+
+def smooth_offsets(z: int, valid: np.ndarray, get) -> np.ndarray:
+    """两个引擎共用相同的三点平滑。只在连续真实观测上归一化。"""
+    depth = len(valid)
+    if depth < 3:
+        return get(z).offsets
+    total = np.zeros(valid.shape[1], dtype=np.float32)
+    weights = np.zeros_like(total)
+    for j in range(max(0, z - 1), min(depth, z + 2)):
+        w = valid[j] * (1 if j != z else (3 if z in (0, depth - 1) else 4))
+        total += get(j).offsets * w
+        weights += w
+    return np.where(valid[z], total / np.maximum(weights, 1), 0.0)
 
 
 def equalize_photometry(
@@ -316,6 +279,7 @@ def equalize_photometry(
     modality: str = "fluorescence",
     reg_lambda: float = 1e-3,
     max_gain_factor: float = 2.2,
+    valid_tiles: np.ndarray | None = None,
 ) -> PhotometryResult:
     """阶段 4 主入口：按模态自动选择乘性对数增益或零均值加性逐层基线均衡。"""
     if mode not in SUPPORTED_PHOTOMETRY_MODES:
@@ -343,14 +307,64 @@ def equalize_photometry(
         )
 
     pos_xy = _extract_xy_positions(positions)
+    if is_3d:
+        depth = len(tile_list[0])
+        valid = (
+            np.ones((depth, n_tiles), dtype=bool)
+            if valid_tiles is None
+            else np.broadcast_to(valid_tiles, (depth, n_tiles))
+        )
+        if resolved == "additive_per_slice":
+            raw = [
+                equalize_photometry(
+                    [t[z] for t in tile_list],
+                    pos_xy,
+                    links,
+                    mode="additive",
+                    modality=modality,
+                    valid_tiles=valid[z],
+                    reg_lambda=reg_lambda,
+                )
+                for z in range(depth)
+            ]
+            offsets = np.stack([smooth_offsets(z, valid, raw.__getitem__) for z in range(depth)], axis=1)
+            return PhotometryResult(
+                np.ones(n_tiles, dtype=np.float32),
+                offsets,
+                resolved,
+                float(np.mean([p.residual_rms for p in raw])),
+                {"active_photometric_pairs": max(p.diagnostics["active_photometric_pairs"] for p in raw)},
+            )
+        common = valid.all(axis=1)
+        valid_tiles = valid.any(axis=0)
+        if not valid.all():
+            tile_list = [
+                t[common if common.any() else valid[:, k]] if valid_tiles[k] else t[:1] for k, t in enumerate(tile_list)
+            ]
+    if valid_tiles is not None and not np.all(valid_tiles):
+        ids = np.flatnonzero(valid_tiles)
+        gains, offsets = np.ones(n_tiles, dtype=np.float32), np.zeros(n_tiles, dtype=np.float32)
+        if len(ids) < 2:
+            return PhotometryResult(gains, offsets, resolved, 0.0, {"active_photometric_pairs": 0})
+        idx = {k: j for j, k in enumerate(ids)}
+        edges = [replace(lk, i=idx[lk.i], j=idx[lk.j]) for lk in links if lk.i in idx and lk.j in idx]
+        part = equalize_photometry(
+            [tile_list[k] for k in ids],
+            pos_xy[ids],
+            edges,
+            mode=resolved,
+            modality=modality,
+            reg_lambda=reg_lambda,
+            max_gain_factor=max_gain_factor,
+        )
+        gains[ids], offsets[ids] = part.gains, part.offsets
+        return replace(part, gains=gains, offsets=offsets)
     if resolved == "multiplicative":
         planes = [_lateral_mean_plane(t) for t in tile_list]
         return _solve_multiplicative_gains(
             planes, pos_xy, links, reg_lambda=reg_lambda, max_gain_factor=max_gain_factor
         )
-    return _solve_additive_offsets(
-        tile_list, pos_xy, links, per_slice=(resolved == "additive_per_slice"), reg_lambda=reg_lambda
-    )
+    return _solve_additive_offsets(tile_list, pos_xy, links, reg_lambda=reg_lambda)
 
 
 def apply_photometry(

@@ -131,33 +131,77 @@ def cast_to_target_dtype(canvas: np.ndarray, orig_dtype: np.dtype, output_dtype:
     return canvas.astype(target)
 
 
-def largest_inscribed_valid_bbox(covered_2d: np.ndarray) -> tuple[int, int, int, int]:
-    """寻找 100% 被有效视野覆盖的最大轴对齐内接矩形，裁去载物台倾斜导致的空白三角边角。"""
-    h, w = covered_2d.shape
-    ys, xs = np.where(covered_2d)
-    if ys.size == 0:
-        return 0, h, 0, w
-    y0, y1 = int(ys.min()), int(ys.max()) + 1
-    x0, x1 = int(xs.min()), int(xs.max()) + 1
+def interpolate_finite(a: np.ndarray, b: np.ndarray, t: float) -> np.ndarray:
+    """Interpolate only observed Z samples without spreading missing values."""
+    va, vb = np.isfinite(a), np.isfinite(b)
+    if va.all() and vb.all():
+        return (1 - t) * a + t * b
+    left, right = np.where(va, a, 0.0), np.where(vb, b, 0.0)
+    out = (1 - t) * left + t * right
+    out[va & ~vb] = a[va & ~vb]
+    out[vb & ~va] = b[vb & ~va]
+    out[~(va | vb)] = np.nan
+    return out
 
-    # 每次仅收缩当前四条边中有效覆盖率最低的一侧，以最小裁切代价获得无黑边矩形
-    while (y1 - y0) > 16 and (x1 - x0) > 16:
-        sub = covered_2d[y0:y1, x0:x1]
-        if bool(sub.all()):
-            break
-        top_cov = float(sub[0, :].mean())
-        bot_cov = float(sub[-1, :].mean())
-        left_cov = float(sub[:, 0].mean())
-        right_cov = float(sub[:, -1].mean())
-        worst = min(top_cov, bot_cov, left_cov, right_cov)
-        if worst >= 1.0:
-            break
-        if top_cov == worst:
-            y0 += 1
-        elif bot_cov == worst:
-            y1 -= 1
-        elif left_cov == worst:
-            x0 += 1
-        else:
-            x1 -= 1
-    return y0, y1, x0, x1
+
+def interpolate_volume_slice(vol: np.ndarray, z_src: float) -> np.ndarray:
+    """Sample one Z-aligned plane, keeping the visibility decision separate."""
+    u = float(np.clip(z_src, 0.0, len(vol) - 1))
+    j = int(u)
+    a = np.asarray(vol[j], dtype=np.float32)
+    if u - j < 1e-4:
+        return a
+    return interpolate_finite(a, np.asarray(vol[j + 1], dtype=np.float32), u - j)
+
+
+def geometric_coverage(
+    pos_xy: np.ndarray,
+    ht: int,
+    wt: int,
+    out_h: int,
+    out_w: int,
+    masks: list[np.ndarray] | None = None,
+) -> np.ndarray:
+    """Bilinear footprint on the shifted canvas, independent of blend/Z weights."""
+    cov = np.zeros((out_h, out_w), dtype=np.float32)
+    for k, (y, x) in enumerate(pos_xy):
+        iy, ix = int(np.floor(y)), int(np.floor(x))
+        fy, fx = y - iy, x - ix
+        valid = 1.0 if masks is None else masks[k]
+        if max(fy, fx) < 1e-6:
+            cov[iy : iy + ht, ix : ix + wt] += valid
+            continue
+        for dy, wy in ((0, 1 - fy), (1, fy)):
+            for dx, wx in ((0, 1 - fx), (1, fx)):
+                if wy * wx:
+                    target = cov[iy + dy : iy + dy + ht, ix + dx : ix + dx + wt]
+                    block = valid if masks is None else valid[: target.shape[0], : target.shape[1]]
+                    target += np.float32(wy * wx) * block
+    return cov
+
+
+def largest_inscribed_valid_bbox(covered_2d: np.ndarray) -> tuple[int, int, int, int]:
+    """Largest all-covered half-open rectangle. Equal areas keep the first match."""
+    covered_2d = np.asarray(covered_2d, dtype=bool)
+    h, w = covered_2d.shape
+    if covered_2d.all():
+        return 0, h, 0, w
+    heights = np.zeros(w, dtype=np.int32)
+    area, best = 0, (0, 0, 0, 0)
+    for bottom, row in enumerate(covered_2d, start=1):
+        heights += 1
+        heights[~row] = 0
+        stack: list[tuple[int, int]] = []
+        # A run of equal heights needs only its first column. Each bar is
+        # pushed and popped at most once, even for a mask full of holes.
+        changes = np.flatnonzero(heights[1:] != heights[:-1]) + 1
+        for x in [0, *changes.tolist(), w]:
+            start, bar = x, int(heights[x]) if x < w else 0
+            while stack and stack[-1][1] > bar:
+                start, height = stack.pop()
+                if (x - start) * height > area:
+                    area = (x - start) * height
+                    best = bottom - height, bottom, start, x
+            if bar and (not stack or stack[-1][1] < bar):
+                stack.append((start, bar))
+    return best

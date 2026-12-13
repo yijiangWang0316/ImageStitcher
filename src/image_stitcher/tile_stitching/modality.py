@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+from scipy.ndimage import map_coordinates
 
 # 对外公开的模态标识常量
 MODALITY_AUTO = "auto"
@@ -149,7 +150,7 @@ def detect_imaging_modality(
       `(RI - 1.0) * 65535` 线性偏移量化折射率，统一换算回物理折射率分母避免编码依赖）。
 
     判别顺序严格按物理特征区分度从强到弱排列：
-    1. 显式 `ri_uint16` 编码提示或存在明显负值（< -1e-4）-> `quantitative_phase`；
+    1. 显式 `ri_uint16` 编码提示或负值下尾（p0.1 < -1e-4）-> `quantitative_phase`；
     2. 物理浮点折射率标尺（`1.05 <= p50 <= 2.0`，严格高于 `[0, 1]` 归一化明场）且围绕介质基线窄幅起伏
        -> `quantitative_phase`；
     3. `uint16` 偏移折射率带（`16384 <= p50 <= 32768`）且存在双侧相位起伏（`upper_tail >= 0.15 * lower_tail`）
@@ -177,7 +178,7 @@ def detect_imaging_modality(
 
     v_min = float(np.min(vals))
     v_max = float(np.max(vals))
-    p1, p10, p50, p90, p99 = [float(x) for x in np.percentile(vals, [1.0, 10.0, 50.0, 90.0, 99.0])]
+    p001, p1, p10, p50, p90, p99 = [float(x) for x in np.percentile(vals, [0.1, 1.0, 10.0, 50.0, 90.0, 99.0])]
     std = float(np.std(vals))
     rel_std = std / max(abs(p50), 1e-6)
     upper_tail = max(p99 - p50, 0.0)
@@ -190,6 +191,7 @@ def detect_imaging_modality(
 
     stats: dict[str, Any] = {
         "min": v_min,
+        "p001": p001,
         "p1": p1,
         "p10": p10,
         "p50": p50,
@@ -208,7 +210,7 @@ def detect_imaging_modality(
         return MODALITY_QUANTITATIVE_PHASE, stats
 
     # 规则 1a：存在明显负值（有符号相位/光程差），直接判为无标记定量相位
-    if v_min < -1e-4:
+    if p001 < -1e-4 and np.count_nonzero(vals < -1e-4) >= 2:
         return MODALITY_QUANTITATIVE_PHASE, stats
 
     # 规则 1b：物理浮点折射率标尺（水基线约 1.333，p50 严格高于归一化 [0, 1] 明场上界 1.05）
@@ -228,14 +230,12 @@ def detect_imaging_modality(
             if lower_tail > 1.6 * max(upper_tail, 1e-6):
                 stats["confidence"] = "low"
             return MODALITY_QUANTITATIVE_PHASE, stats
+        if ri_rel_std < 0.08 and ri_rel_lower < 0.08:
+            stats.update(confidence="low", reason="ambiguous_uint16_baseline")
+            return MODALITY_QUANTITATIVE_PHASE, stats
 
     # 规则 2：透射明场（高亮背景 + 暗吸收负偏态，覆盖低对比度 >= 1.5% 下尾明场）
-    if (
-        v_max > 0.0
-        and p50 > 0.35 * v_max
-        and lower_tail > 1.6 * max(upper_tail, 1e-6)
-        and rel_lower_tail >= 0.015
-    ):
+    if v_max > 0.0 and p50 > 0.35 * v_max and lower_tail > 1.6 * max(upper_tail, 1e-6) and rel_lower_tail >= 0.015:
         if rel_lower_tail < 0.05:
             stats["confidence"] = "low"
         return MODALITY_BRIGHTFIELD, stats
@@ -244,7 +244,57 @@ def detect_imaging_modality(
     if is_float and abs(p50) > 0.1 and rel_std < 0.08:
         return MODALITY_QUANTITATIVE_PHASE, stats
     if p50 > 1000.0 and rel_std < 0.04 and upper_tail < 1.8 * max(lower_tail, 1e-6):
+        if is_u16:
+            stats.update(confidence="low", reason="ambiguous_uint16_baseline")
         return MODALITY_QUANTITATIVE_PHASE, stats
 
     # 规则 4：默认归入荧光模态（后续在阶段 1 内部进一步区分宽场漫反射背景与共聚焦暗背景）
     return MODALITY_FLUORESCENCE, stats
+
+
+def resolve_uncertain_modality(
+    tiles: Sequence[np.ndarray],
+    positions: np.ndarray,
+    guess: str,
+    stats: dict[str, Any],
+) -> str:
+    """Compare one-offset and one-gain models on held-out pixels in original units.
+
+    Evidence can select registration features, never an absolute RI calibration.
+    A tie, dark overlap, or flat strip cannot distinguish the two models.
+    """
+    planes = [_project_tile_for_modality(t) for t in tiles]
+    h, w = planes[0].shape
+    errors = []
+    xy = positions[:, -2:]
+    for i, plane in enumerate(planes):
+        for j in range(i + 1, len(planes)):
+            dy, dx = xy[j] - xy[i]
+            y0, y1 = max(0, int(np.ceil(dy))), min(h, int(np.floor(h + dy)))
+            x0, x1 = max(0, int(np.ceil(dx))), min(w, int(np.floor(w + dx)))
+            if min(y1 - y0, x1 - x0) < 4:
+                continue
+            y, x = np.mgrid[y0 : y1 : max(1, (y1 - y0) // 64), x0 : x1 : max(1, (x1 - x0) // 64)]
+            a = plane[y, x]
+            b = map_coordinates(planes[j], (y - dy, x - dx), order=1, mode="nearest")
+            good = np.isfinite(a) & np.isfinite(b) & (a > 0) & (b > 0)
+            checker = np.indices(good.shape).sum(axis=0) % 2 == 0
+            fit = good & checker
+            test = good & ~fit
+            if min(fit.sum(), test.sum()) < 32 or np.ptp(b[fit]) == 0:
+                continue
+            offset = np.median(a[fit] - b[fit])
+            gain = np.median(a[fit] / b[fit])
+            errors.append((np.mean(np.abs(a[test] - b[test] - offset)), np.mean(np.abs(a[test] - gain * b[test]))))
+    evidence = "inconclusive"
+    if errors:
+        add, mul = np.median(errors, axis=0)
+        stats.update(additive_mae=float(add), multiplicative_mae=float(mul))
+        if add < 0.8 * mul:
+            evidence = "additive"
+            guess = MODALITY_QUANTITATIVE_PHASE
+        elif mul < 0.8 * add:
+            evidence = "multiplicative"
+            guess = MODALITY_BRIGHTFIELD if stats.get("p50", 0) > 0.35 * stats.get("max", 0) else MODALITY_FLUORESCENCE
+    stats.update(overlap_evidence=evidence, overlap_pairs=len(errors), preserve_scale=True)
+    return guess

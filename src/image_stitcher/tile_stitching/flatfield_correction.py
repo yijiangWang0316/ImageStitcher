@@ -720,6 +720,20 @@ def estimate_vignetting_from_overlaps(
     )
 
 
+def _bowl_surface(hw: tuple[int, int], coeffs: np.ndarray) -> np.ndarray:
+    """在实际像元中心求值，避免把小网格的边界外推误差带到窄重叠。"""
+    h, w = hw
+    u = np.linspace(-1, 1, h, dtype=np.float32)[:, None]
+    v = np.linspace(-1, 1, w, dtype=np.float32)[None, :]
+    a, b, c, d = np.asarray(coeffs, dtype=np.float32)
+    field = a * u * u + b * v * v + c * u * v
+    if d:
+        aspect = (h - 1) ** 2 / ((h - 1) ** 2 + (w - 1) ** 2)
+        field += d * (aspect * u * u + (1 - aspect) * v * v) ** 2
+    field -= field.mean(dtype=np.float64)
+    return field
+
+
 def estimate_additive_bowl_from_overlaps(
     tiles: list[np.ndarray] | np.ndarray,
     positions_yx: np.ndarray,
@@ -727,39 +741,57 @@ def estimate_additive_bowl_from_overlaps(
     modality: str = "quantitative_phase",
     normalization: str = "mean",
 ) -> VignettingProfile:
-    """阶段 3.5 无标记定量相位/折射率加性光学碗面精修求解器（严格以重叠差分作样本无关验证）。
+    """显式坐标的定量相位重叠估计。只校正可观测曲率和经独立边验证的增量。"""
+    return _fit_overlap_bowl(tiles, positions_yx, modality=modality, normalization=normalization)
 
-    核心原则：任何待减除的背景碗面都必须经得起相邻重叠区差分 `I_i(p) - I_j(p)` 的样本无关验证
-    （因为在重叠像素上真实样本信号严格相消）：
-    - 始终先收集全部相邻重叠区差分，并求解稳健偶基底多项式碗面 `bowl_poly`；
-    - 当 `n_tiles >= 12`（如 4×4 ~ 8×6 全脑 ODT 扫描）时，额外构造中心反演偶对称非参数二维中位数
-      候选形态 `bowl_med_raw = 0.5 * (M(u, v) + M(-u, -v))`（能同时刻画平底与高阶 `r^4/r^6` 边缘卷曲），
-      再在**重叠区差分**上以 Huber IRLS 标定其唯一有效幅值 `alpha* in [0, 1.5]` 并与 `bowl_poly` / 零碗面
-      做闭环残差竞争：
-      - 若样本本身无光学碗面（哪怕存在周期性纹理），重叠区 `I_i - I_j ≈ 0`，`alpha* -> 0`，绝不扣伤真实样本；
-      - 若存在真实平底+高阶边缘卷曲的 ODT 碗面，`alpha* * bowl_med_raw` 显著压低重叠失配并避免抛物线中心过冲。
-    """
-    raw_planes = [_project_lateral(t, preserve_nonfinite=True) for t in tiles]
+
+def _fit_overlap_bowl(
+    tiles: list[np.ndarray] | np.ndarray,
+    positions_yx: np.ndarray,
+    *,
+    modality: str = "quantitative_phase",
+    normalization: str = "mean",
+    pose_radius: float = 0.25,
+    valid_tiles: np.ndarray | None = None,
+) -> VignettingProfile:
+    h, w = tiles[0].shape[-2:]
+    pos = np.asarray(positions_yx, dtype=np.float64)[:, -2:]
+    order = np.lexsort((pos[:, 1], pos[:, 0]))
+    if valid_tiles is not None:
+        order = order[np.asarray(valid_tiles, dtype=bool)[order]]
+    pos = pos[order]
+    raw_planes = [_project_lateral(tiles[k], preserve_nonfinite=True) for k in order]
     planes = [_fill_nonfinite_with_median(p) for p in raw_planes]
     n_tiles = len(planes)
-    h, w = planes[0].shape
-    ones = np.ones((h, w), dtype=np.float32)
     zeros = np.zeros((h, w), dtype=np.float32)
+    diag = {"source": "overlap_differences", "bowl_ptp": 0.0, "pose_radius_px": pose_radius}
 
-    pos = np.asarray(positions_yx, dtype=np.float64)
-    if pos.shape[1] == 3:
-        pos = pos[:, 1:3]
+    def _profile(field: np.ndarray = zeros, reason: str | None = None) -> VignettingProfile:
+        if reason:
+            diag["rejected_reason"] = reason
+        diag.update(bowl_ptp=float(np.ptp(field)), bowl_std=float(np.std(field)))
+        return VignettingProfile(
+            shading=np.ones_like(zeros),
+            dark_offset=zeros,
+            additive_background=field,
+            correction_kind="additive",
+            modality=modality,
+            normalization=normalization,
+            peak_to_corner=1.0,
+            mode=(
+                "additive_centrosymmetric_median_calibrated"
+                if "alpha_calibrated" in diag
+                else "additive_polynomial_overlap"
+            ),
+            diagnostics=diag,
+        )
 
-    yc, xc = 0.5 * (h - 1.0), 0.5 * (w - 1.0)
-    rad = max(float(np.hypot(yc, xc)), 1.0)
+    # 独立的 y²、x² 基底。在单行或单列扫描中，未观测轴对应精确零列。
+    aspect = (h - 1) ** 2 / ((h - 1) ** 2 + (w - 1) ** 2)
 
-    def _feat(y: np.ndarray, x: np.ndarray, use_r4: bool) -> np.ndarray:
-        u = (y - yc) / rad
-        v = (x - xc) / rad
-        r2 = u * u + v * v
-        if use_r4:
-            return np.column_stack([r2, u * u - v * v, 2.0 * u * v, r2 * r2])
-        return np.column_stack([r2, u * u - v * v, 2.0 * u * v])
+    def _feat(y, x):
+        u, v = 2 * y / (h - 1) - 1, 2 * x / (w - 1) - 1
+        return np.column_stack([u * u, v * v, u * v, (aspect * u * u + (1 - aspect) * v * v) ** 2])
 
     rows_coords: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
     rows_pair_ij: list[tuple[int, int]] = []
@@ -775,7 +807,7 @@ def estimate_additive_bowl_from_overlaps(
             dx = float(pos[j, 1] - pos[i, 1])
             oy0, oy1 = max(0, int(np.ceil(dy))), min(h, int(np.floor(h + dy)))
             ox0, ox1 = max(0, int(np.ceil(dx))), min(w, int(np.floor(w + dx)))
-            if (oy1 - oy0) < 16 or (ox1 - ox0) < 16 or (oy1 - oy0) * (ox1 - ox0) < int(0.03 * h * w):
+            if min(oy1 - oy0, ox1 - ox0) < 8 or (oy1 - oy0) * (ox1 - ox0) < max(32, int(0.02 * h * w)):
                 continue
             tj_raw = raw_planes[j]
             sy = max(1, (oy1 - oy0) // 48)
@@ -790,324 +822,235 @@ def estimate_additive_bowl_from_overlaps(
             fin_mask = np.isfinite(diff_full)
             if int(np.count_nonzero(fin_mask)) < 32:
                 continue
-            rows_coords.append(
-                (gi.ravel()[fin_mask], gj.ravel()[fin_mask], yj.ravel()[fin_mask], xj.ravel()[fin_mask])
-            )
+            rows_coords.append((gi.ravel()[fin_mask], gj.ravel()[fin_mask], yj.ravel()[fin_mask], xj.ravel()[fin_mask]))
             rows_pair_ij.append((i, j))
             rows_vi.append(vi.ravel()[fin_mask])
             rows_y.append(diff_full[fin_mask])
             rows_pair.append(np.full(int(np.count_nonzero(fin_mask)), pair_idx, dtype=np.int32))
             pair_idx += 1
 
-    if pair_idx == 0:
-        return VignettingProfile(
-            shading=ones,
-            dark_offset=zeros,
-            additive_background=zeros,
-            correction_kind="additive",
-            mode="additive_polynomial_overlap",
-            modality=modality,
-            normalization=normalization,
-            peak_to_corner=1.0,
-            diagnostics={"source": "overlap_differences", "overlap_pairs": 0},
-        )
-
-    y_all = np.concatenate(rows_y)
+    diag["overlap_pairs"] = pair_idx
+    if not pair_idx:
+        return _profile(reason="no_overlaps")
     p_all = np.concatenate(rows_pair)
-    pair_masks = [p_all == p for p in range(pair_idx)]
+    y_all = np.concatenate(rows_y).astype(np.float64)
+    counts = np.bincount(p_all)
 
-    def _center_by_pair(vec: np.ndarray, weights: np.ndarray | None = None) -> np.ndarray:
-        out = vec.copy()
-        for m in pair_masks:
-            if weights is None:
-                out[m] -= float(np.mean(vec[m]))
-            else:
-                wp = weights[m]
-                out[m] -= float((wp * vec[m]).sum()) / max(float(wp.sum()), 1e-9)
-        return out
+    def _center(vec, weights=None):
+        if weights is None:
+            means = np.bincount(p_all, weights=vec) / counts
+        else:
+            sums = np.bincount(p_all, weights=weights)
+            means = np.bincount(p_all, weights=vec * weights) / np.maximum(sums, 1e-12)
+        return vec - means[p_all]
 
-    # 计算基线零碗面的每对去均值重叠残差及统一 Huber 评测尺度
-    y_zero_c = _center_by_pair(y_all)
-    eval_scale = float(np.median(np.abs(y_zero_c - np.median(y_zero_c)))) * 1.4826 + 1e-7
-    huber_delta = 1.5 * eval_scale
+    target = _center(y_all)
+    delta = 1.5 * (1.4826 * np.median(np.abs(target - np.median(target))) + 1e-7)
 
-    def _huber_overlap_loss(res_centered: np.ndarray) -> float:
-        a = np.abs(res_centered)
-        return float(np.mean(np.where(a <= huber_delta, 0.5 * a * a, huber_delta * (a - 0.5 * huber_delta))))
+    def _loss(r):
+        a = np.abs(r)
+        return float(np.mean(np.where(a <= delta, 0.5 * a * a, delta * (a - 0.5 * delta))))
 
-    loss_zero = _huber_overlap_loss(y_zero_c)
-    if not np.isfinite(loss_zero) or loss_zero <= 1e-18:
-        return VignettingProfile(
-            shading=ones,
-            dark_offset=zeros,
-            additive_background=zeros,
-            correction_kind="additive",
-            mode="additive_polynomial_overlap",
-            modality=modality,
-            normalization=normalization,
-            peak_to_corner=1.0,
-            diagnostics={"source": "overlap_differences", "overlap_pairs": int(pair_idx), "bowl_ptp": 0.0},
-        )
+    loss0 = _loss(target)
+    diag.update(loss_zero=loss0, overlap_pixels=len(target))
+    if not np.isfinite(loss0) or loss0 <= 1e-18:
+        return _profile(reason="no_contrast")
 
-    def _check_bowl_identifiability(cand: np.ndarray) -> tuple[bool, float, float]:
-        """检验候选碗面的重叠可辨识度（防零空间退化）与 ±1~1.5 px 几何扰动稳定性。
+    # 完整视野零均值基底的 RMS。用一维矩计算四次项的方差，避免分配全分辨率设计矩阵。
+    u = np.linspace(-1.0, 1.0, h)
+    v = np.linspace(-1.0, 1.0, w)
+    uu, vv = aspect * u * u, (1 - aspect) * v * v
+    moment2 = np.mean(uu**2) + 2 * np.mean(uu) * np.mean(vv) + np.mean(vv**2)
+    moment4 = sum(c * np.mean(uu**k) * np.mean(vv ** (4 - k)) for k, c in enumerate((1, 4, 6, 4, 1)))
+    scale = np.array(
+        [
+            np.std(u * u),
+            np.std(v * v),
+            np.sqrt(np.mean(u * u) * np.mean(v * v)),
+            np.sqrt(max(0.0, moment4 - moment2**2)),
+        ]
+    )
+    phi = np.vstack([_feat(i, j) - _feat(y, x) for i, j, y, x in rows_coords])
+    centered = np.column_stack([_center(col) for col in phi.T])
+    normalized = centered / np.maximum(scale, 1e-12)
+    quartic = target.size >= 1500 and pair_idx >= 3
+    if quartic:
+        s = np.linalg.svd(normalized, compute_uv=False)
+        # 列按整视野 RMS 归一化后，窄重叠（<=15%）的 r⁴ 与 u²/v² 强共线（cond ≈ 16~24），
+        # 仅在有效重叠 >= ~17%（cond <= 14）时才启用四次项，避免窄重叠微弱噪声被外推成 ~1 mRIU 假枕状碗面。
+        quartic = bool(s[-1] > 1e-6 and s[0] <= 14.0 * s[-1])
+    n = 4 if quartic else 3
+    _, singular, vt = np.linalg.svd(normalized[:, :n], full_matrices=False)
+    keep = singular >= max(1e-8, singular[0] / 100)
+    diag.update(used_quartic=quartic, rank=int(keep.sum()))
+    if not keep.any():
+        return _profile(reason="rank_zero")
+    basis = np.zeros((4, int(keep.sum())))
+    basis[:n] = vt[keep].T / scale[:n, None]
+    design = phi @ basis
 
-        对周期等于载物台步距的真实样本（`period == step`），精确坐标下 `cand(p_i) - cand(p_j) == 0`，
-        亚像素配准误差（如 0.7 px）会让 `x_cand` 退化为极小导数并与 `y_all` 同向共线；
-        此时：(1) 重叠观测能量比 `obs_ratio = rms(x_c) / std(cand)` 极低（~0.04 vs 真实碗面 0.45~1.06）；
-        (2) 对 `(yj, xj)` 施加 ±1.0 / ±1.5 px 扰动后标定幅值 `alpha` 立即塌缩或反号（<= 0 vs 真实碗面 ~0.99）。
-        """
-        cand_std = float(np.std(cand))
-        if not np.isfinite(cand_std) or cand_std <= 1e-12:
-            return False, 0.0, 0.0
-        x0 = _center_by_pair(
+    def _robust_fit(matrix, obs):
+        weights = np.ones_like(obs)
+        for _ in range(6):
+            mat = np.column_stack([_center(col, weights) for col in matrix.T])
+            rhs = _center(obs, weights)
+            # 仅在保留的奇异子空间中重加权。每次都按重叠对消去基线。
+            gram = mat.T @ (weights[:, None] * mat)
+            beta = np.linalg.lstsq(gram, mat.T @ (weights * rhs), rcond=1e-10)[0]
+            residual = rhs - mat @ beta
+            mad = 1.4826 * np.median(np.abs(residual - np.median(residual))) + 1e-7
+            weights = np.minimum(1.0, 1.35 * mad / np.maximum(np.abs(residual), 1e-12))
+        return beta
+
+    coeffs = basis @ _robust_fit(design, y_all)
+    poly = _bowl_surface((h, w), coeffs)
+    poly_res = target - centered @ coeffs
+    loss_poly = _loss(poly_res)
+    diag.update(loss_poly=loss_poly, poly_coeffs=coeffs.tolist())
+
+    def _difference(field, dy=0.0, dx=0.0):
+        return _center(
             np.concatenate(
                 [
-                    map_coordinates(cand, [gi, gj], order=1, mode="nearest")
-                    - map_coordinates(cand, [yj, xj], order=1, mode="nearest")
-                    for gi, gj, yj, xj in rows_coords
+                    map_coordinates(field, [i, j], order=1, mode="nearest")
+                    - map_coordinates(field, [y + dy, x + dx], order=1, mode="nearest")
+                    for i, j, y, x in rows_coords
                 ]
             ).astype(np.float64)
         )
-        den0 = float(np.sum(x0 * x0))
-        if not np.isfinite(den0) or den0 <= 1e-18:
-            return False, 0.0, 0.0
-        obs_ratio = float(np.sqrt(den0 / max(x0.size, 1))) / cand_std
-        a0 = float(np.sum(x0 * y_zero_c)) / den0
-        if not np.isfinite(a0) or a0 <= 0.0 or obs_ratio < 0.20:
-            return False, obs_ratio, 0.0
 
-        # 1) 候选场零空间扰动检验（拦截 period == step 的中值候选）
-        min_ratio = 1.0
-        for shift_px in (1.0, 1.5):
-            for ddy, ddx in ((shift_px, 0.0), (-shift_px, 0.0), (0.0, shift_px), (0.0, -shift_px)):
-                xp = _center_by_pair(
-                    np.concatenate(
-                        [
-                            map_coordinates(cand, [gi, gj], order=1, mode="nearest")
-                            - map_coordinates(cand, [yj + ddy, xj + ddx], order=1, mode="nearest")
-                            for gi, gj, yj, xj in rows_coords
-                        ]
-                    ).astype(np.float64)
-                )
-                dp = float(np.sum(xp * xp))
-                ap = float(np.sum(xp * y_zero_c)) / dp if dp > 1e-18 else 0.0
-                min_ratio = min(min_ratio, ap / a0)
-        if min_ratio < 0.65:
-            return False, obs_ratio, float(min_ratio)
-
-        # 2) 联合几何扰动检验：同步扰动候选场与观测视野 `planes[j]` 的相对坐标（±1.0 px），
-        #    拦截仅由系统性亚像素配准偏差激发的同周期样本微小残差被多项式碗面吸收（如 0.034 mRIU）。
-        min_joint_ratio = 1.0
-        for ddy, ddx in ((1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)):
-            xp = _center_by_pair(
+    def _identifiable(field, obs, baseline=None):
+        x0 = _difference(field)
+        den = x0 @ x0
+        ratio = np.sqrt(den / x0.size) / max(float(np.std(field)), 1e-12)
+        a0 = (x0 @ obs) / max(den, 1e-24)
+        if ratio < 0.20 or a0 <= 0:
+            return False, float(ratio), 0.0
+        stability = 1.0
+        for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            for step in (1.0, 1.5):
+                xp = _difference(field, dy * step, dx * step)
+                stability = min(stability, (xp @ obs) / max(xp @ xp, 1e-24) / a0)
+            if stability < 0.65:
+                return False, float(ratio), float(stability)
+        for dy, dx in ((pose_radius, 0), (-pose_radius, 0), (0, pose_radius), (0, -pose_radius)):
+            xp = _difference(field, dy, dx)
+            yp = _center(
                 np.concatenate(
                     [
-                        map_coordinates(cand, [gi, gj], order=1, mode="nearest")
-                        - map_coordinates(cand, [yj + ddy, xj + ddx], order=1, mode="nearest")
-                        for gi, gj, yj, xj in rows_coords
+                        vi - map_coordinates(planes[k], [y + dy, x + dx], order=1, mode="nearest")
+                        for (_, k), vi, (_, _, y, x) in zip(rows_pair_ij, rows_vi, rows_coords, strict=True)
                     ]
                 ).astype(np.float64)
             )
-            yp = _center_by_pair(
-                np.concatenate(
-                    [
-                        vi_p - map_coordinates(planes[j_idx], [yj + ddy, xj + ddx], order=1, mode="nearest")
-                        for (_, j_idx), vi_p, (_, _, yj, xj) in zip(rows_pair_ij, rows_vi, rows_coords, strict=True)
-                    ]
-                ).astype(np.float64)
-            )
-            dp = float(np.sum(xp * xp))
-            ap_j = float(np.sum(xp * yp)) / dp if dp > 1e-18 else 0.0
-            min_joint_ratio = min(min_joint_ratio, ap_j / a0)
-        return bool(min_joint_ratio >= 0.50), obs_ratio, float(min(min_ratio, min_joint_ratio))
+            if baseline is not None:
+                yp -= _difference(baseline, dy, dx)
+            stability = min(stability, (xp @ yp) / max(xp @ xp, 1e-24) / a0)
+        return stability >= 0.5, float(ratio), float(stability)
 
-    use_r4 = bool(y_all.size >= 1500 and pair_idx >= 3)
-    phi_all = np.vstack([_feat(gi, gj, use_r4) - _feat(yj, xj, use_r4) for gi, gj, yj, xj in rows_coords])
-    if use_r4:
-        svals = np.linalg.svd(phi_all - phi_all.mean(axis=0), compute_uv=False)
-        if svals[-1] < 1e-6 or (svals[0] / svals[-1]) > 35.0:
-            use_r4 = False
-            phi_all = np.vstack([_feat(gi, gj, False) - _feat(yj, xj, False) for gi, gj, yj, xj in rows_coords])
-
-    n_feat = phi_all.shape[1]
-    reg = np.diag([1e-3, 3e-3, 3e-3, 1e-2] if use_r4 else [1e-3, 3e-3, 3e-3]) * max(1.0, y_all.size * 1e-4)
-    w_irls = np.ones(y_all.size, dtype=np.float64)
-    coeffs = np.zeros(n_feat, dtype=np.float64)
-    for _ in range(8):
-        phi_c = phi_all.copy()
-        y_c = y_all.copy()
-        for m in pair_masks:
-            wp = w_irls[m]
-            sw = float(wp.sum())
-            if sw > 1e-9:
-                phi_c[m] -= (wp[:, None] * phi_all[m]).sum(axis=0) / sw
-                y_c[m] -= float((wp * y_all[m]).sum()) / sw
-        coeffs = np.linalg.solve(phi_c.T @ (phi_c * w_irls[:, None]) + reg, phi_c.T @ (w_irls * y_c))
-        res = _center_by_pair(y_all - phi_all @ coeffs, w_irls)
-        mad = float(np.median(np.abs(res - np.median(res)))) * 1.4826 + 1e-7
-        hk = 1.35 * mad
-        ar = np.abs(res)
-        w_irls = np.where(ar <= hk, 1.0, hk / np.maximum(ar, 1e-9))
-
-    res_poly = _center_by_pair(y_all - phi_all @ coeffs)
-    loss_poly = _huber_overlap_loss(res_poly)
-
-    fy, fx = np.mgrid[0:64, 0:64].astype(np.float64)
-    b64 = (_feat((fy * (h - 1.0) / 63.0).ravel(), (fx * (w - 1.0) / 63.0).ravel(), use_r4) @ coeffs).reshape(
-        64, 64
-    ).astype(np.float32)
-    b64 -= float(np.mean(b64))
-    bowl_poly = cv2.resize(b64, (w, h), interpolation=cv2.INTER_CUBIC)
-    bowl_poly = (bowl_poly - float(np.mean(bowl_poly))).astype(np.float32)
-
-    # 大网格（>= 12 视野）：构造中心反演非参数中位数候选碗面，并严格用重叠区差分标定其幅值 alpha* 与闭环择优
-    if n_tiles >= 12:
-        ds_h = min(h, 128)
-        ds_w = min(w, 128)
-        ds_stack = np.stack(
-            [
-                cv2.resize(
-                    (p - float(np.median(p))).astype(np.float32),
-                    (ds_w, ds_h),
-                    interpolation=cv2.INTER_AREA,
-                )
-                for p in planes
-            ],
-            axis=0,
-        )
-        emp_ds = np.median(ds_stack, axis=0).astype(np.float32)
-        even_ds = 0.5 * (emp_ds + emp_ds[::-1, ::-1])
-        sigma_ds = max(1.5, float(min(ds_h, ds_w)) / 42.0)
-        smooth_ds = gaussian_filter(even_ds, sigma=sigma_ds, mode="nearest").astype(np.float32)
-        smooth_ds -= float(np.mean(smooth_ds))
-        bowl_med_raw = (
-            cv2.resize(smooth_ds, (w, h), interpolation=cv2.INTER_CUBIC)
-            if (ds_h != h or ds_w != w)
-            else smooth_ds
-        )
-        bowl_med_raw = (bowl_med_raw - float(np.mean(bowl_med_raw))).astype(np.float32)
-
-        # 将候选非参数碗面投影到全部重叠像素，用 Huber IRLS 在去均值重叠差分上标定唯一标量幅值 alpha*
-        x_med_all = np.concatenate(
-            [
-                map_coordinates(bowl_med_raw, [gi, gj], order=1, mode="nearest")
-                - map_coordinates(bowl_med_raw, [yj, xj], order=1, mode="nearest")
-                for gi, gj, yj, xj in rows_coords
-            ]
-        ).astype(np.float64)
-        w_m = np.ones_like(y_all)
-        alpha_star = 0.0
-        for _ in range(6):
-            xc_m = _center_by_pair(x_med_all, w_m)
-            yc_m = _center_by_pair(y_all, w_m)
-            denom_m = float(np.sum(w_m * xc_m * xc_m))
-            if denom_m <= 1e-12:
-                alpha_star = 0.0
-                break
-            alpha_star = float(np.clip(float(np.sum(w_m * xc_m * yc_m)) / denom_m, 0.0, 1.5))
-            r_m = yc_m - alpha_star * xc_m
-            mad_m = float(np.median(np.abs(r_m - np.median(r_m)))) * 1.4826 + 1e-7
-            hk_m = 1.35 * mad_m
-            w_m = np.where(np.abs(r_m) <= hk_m, 1.0, hk_m / np.maximum(np.abs(r_m), 1e-9))
-
-        res_med = _center_by_pair(y_all - alpha_star * x_med_all)
-        loss_med = _huber_overlap_loss(res_med)
-
-        med_gain = loss_zero - loss_med
-        poly_gain = loss_zero - loss_poly
-        # 大网格非参数中值碗面直接观测视野内部（零抛物线外推），采用 0.4% 最小显著收益门槛，
-        # 同时必须通过重叠可辨识度（obs >= 0.20）与 ±1~1.5 px 几何扰动稳定性检验（拦截同周期样本亚像素抖动误扣）。
-        min_med_rel_gain = 0.004
-        med_preferred = (loss_med <= 1.05 * loss_poly) or (
-            (not use_r4) and poly_gain > 0.0 and med_gain >= 0.35 * poly_gain
-        )
-        med_ok, med_obs, med_stab = (
-            _check_bowl_identifiability(bowl_med_raw)
-            if (
-                alpha_star >= 0.15
-                and np.isfinite(loss_med)
-                and loss_med < (1.0 - min_med_rel_gain) * loss_zero
-                and med_preferred
-            )
-            else (False, 0.0, 0.0)
-        )
-        if med_ok:
-            bowl_cal = (alpha_star * bowl_med_raw).astype(np.float32)
-            bowl_cal -= float(np.mean(bowl_cal))
-            return VignettingProfile(
-                shading=ones,
-                dark_offset=zeros,
-                additive_background=bowl_cal,
-                correction_kind="additive",
-                mode="additive_centrosymmetric_median_calibrated",
-                modality=modality,
-                normalization=normalization,
-                peak_to_corner=1.0,
-                diagnostics={
-                    "source": "centrosymmetric_median_overlap_calibrated",
-                    "n_tiles": int(n_tiles),
-                    "overlap_pairs": int(pair_idx),
-                    "alpha_calibrated": float(alpha_star),
-                    "loss_zero": float(loss_zero),
-                    "loss_poly": float(loss_poly),
-                    "loss_median": float(loss_med),
-                    "obs_ratio": round(float(med_obs), 4),
-                    "pose_stability_ratio": round(float(med_stab), 4),
-                    "bowl_ptp": float(np.ptp(bowl_cal)),
-                    "bowl_std": float(np.std(bowl_cal)),
-                },
-            )
-
-    # 多项式碗面校验：
-    # - 宽重叠（use_r4=True，四阶径向项良态可辨识）：与中值碗面采用对称的 0.4% 显著收益门槛；
-    # - 窄重叠（use_r4=False，高阶项不可辨识，纯二次 r^2 需向 ~85%~90% 未观测视野中心外推）：
-    #   要求重叠 Huber 损失至少显著下降 5.0%，避免去卷绕后微弱残差（0.6%~2.1%）被外推成 ~1 mRIU 枕状网格阴影。
-    min_poly_rel_gain = 0.004 if use_r4 else 0.05
-    rejected_reason: str | None = None
-    poly_obs = 0.0
-    poly_stab = 0.0
-    if not np.isfinite(loss_poly) or not np.all(np.isfinite(bowl_poly)):
-        bowl_full = zeros
-        rejected_reason = "non_finite_poly"
-    elif loss_poly >= (1.0 - min_poly_rel_gain) * loss_zero:
-        bowl_full = zeros
-        rejected_reason = "narrow_overlap_weak_quadratic" if (not use_r4 and loss_poly < loss_zero) else "no_gain"
+    gain_required = 0.004 if quartic else 0.05
+    poly_reject: str | None = None
+    poly_accepted = False
+    if not np.isfinite(loss_poly) or loss_poly >= (1 - gain_required) * loss0:
+        poly_reject = "no_gain" if quartic else "narrow_overlap_weak_quadratic"
     else:
-        poly_ok, poly_obs, poly_stab = _check_bowl_identifiability(bowl_poly)
-        if poly_ok:
-            bowl_full = bowl_poly
+        ok, obs, stab = _identifiable(poly, target)
+        diag.update(obs_ratio=obs, pose_stability_ratio=stab)
+        if ok:
+            poly_accepted = True
         else:
-            bowl_full = zeros
-            rejected_reason = "unidentifiable_under_pose_perturbation"
+            poly_reject = "unidentifiable_under_pose_perturbation"
 
-    poly_diag: dict[str, Any] = {
-        "source": "overlap_differences",
-        "overlap_pairs": int(pair_idx),
-        "overlap_pixels": int(y_all.size),
-        "used_quartic": bool(use_r4),
-        "loss_zero": float(loss_zero),
-        "loss_poly": float(loss_poly),
-        "obs_ratio": round(float(poly_obs), 4),
-        "pose_stability_ratio": round(float(poly_stab), 4),
-        "bowl_ptp": float(np.ptp(bowl_full)),
-        "bowl_std": float(np.std(bowl_full)),
-        "poly_coeffs": [float(c) for c in coeffs],
-    }
-    if rejected_reason is not None:
-        poly_diag["rejected_reason"] = rejected_reason
+    if poly_accepted and (n_tiles < 12 or loss_poly <= 0.01 * loss0 or keep.sum() < 3):
+        return _profile(poly)
+    if (not poly_accepted) and (n_tiles < 12 or keep.sum() < 3):
+        return _profile(reason=poly_reject)
 
-    return VignettingProfile(
-        shading=ones,
-        dark_offset=zeros,
-        additive_background=bowl_full.astype(np.float32),
-        correction_kind="additive",
-        mode="additive_polynomial_overlap",
-        modality=modality,
-        normalization=normalization,
-        peak_to_corner=1.0,
-        diagnostics=poly_diag,
+    # 大网格（>= 12 视野，二维重叠秩 >= 3）：构造中心反演非参数中值场。
+    # - 若多项式已通过检验：仅提取多项式子空间之外的增量 R，经 2-fold 留出验证与独立可辨识检验后叠加；
+    # - 若窄重叠拒绝了弱多项式外推（避免假 r²/r⁴ 枕影）：在零多项式基线上直接用 2-fold 留出验证与可辨识检验
+    #   标定中心反演中值场，使 BRAIN 8×6 等真实非二次光学残差仍能恢复，而 DRG / Codex A/B 严格归零。
+    ds_h, ds_w = min(h, 128), min(w, 128)
+    stack = np.stack([cv2.resize(p - np.median(p), (ds_w, ds_h), interpolation=cv2.INTER_AREA) for p in planes])
+    med = np.median(stack, axis=0)
+    even = gaussian_filter(0.5 * (med + med[::-1, ::-1]), sigma=max(1.5, min(ds_h, ds_w) / 42), mode="nearest")
+
+    if not poly_accepted:
+        med_full = cv2.resize((even - even.mean()).astype(np.float32), (w, h), interpolation=cv2.INTER_CUBIC)
+        med_full -= med_full.mean()
+        dm = _difference(med_full)
+        obs_m = float(np.std(dm) / max(float(np.std(med_full)), 1e-12))
+        diag["median_obs_ratio"] = obs_m
+        if obs_m < 0.20:
+            return _profile(reason=poly_reject)
+        for fold in (0, 1):
+            train = (p_all % 2) == fold
+            val = ~train
+            den_tr = float(dm[train] @ dm[train])
+            if den_tr <= 1e-24:
+                return _profile(reason=poly_reject)
+            af = float((dm[train] @ target[train]) / den_tr)
+            if not 0.15 <= af <= 1.5 or _loss(target[val] - af * dm[val]) >= 0.996 * _loss(target[val]):
+                return _profile(reason=poly_reject)
+        alpha_m = float(_robust_fit(dm[:, None], y_all)[0])
+        if not 0.15 <= alpha_m <= 1.5 or _loss(target - alpha_m * dm) >= 0.996 * loss0:
+            return _profile(reason=poly_reject)
+        ok_m, obs_m2, stab_m = _identifiable(med_full, target)
+        if not ok_m:
+            return _profile(reason=poly_reject)
+        diag.update(
+            alpha_calibrated=alpha_m,
+            source="centrosymmetric_median_overlap_calibrated",
+            obs_ratio=obs_m2,
+            pose_stability_ratio=stab_m,
+            poly_coeffs=[0.0, 0.0, 0.0, 0.0],
+        )
+        return _profile((np.float32(alpha_m) * med_full).astype(np.float32))
+
+    gy, gx = np.meshgrid(np.linspace(0, h - 1, ds_h), np.linspace(0, w - 1, ds_w), indexing="ij")
+    span = _feat(gy.ravel(), gx.ravel()) @ basis
+    span -= span.mean(axis=0)
+    remainder = (even - even.mean()).ravel()
+    remainder = remainder - span @ np.linalg.lstsq(span, remainder, rcond=None)[0]
+    remainder = cv2.resize(remainder.reshape(ds_h, ds_w).astype(np.float32), (w, h), interpolation=cv2.INTER_CUBIC)
+    remainder -= remainder.mean()
+    dr = _difference(remainder)
+    x_poly = centered @ basis
+    # 增量必须提供多项式解释不了的独立信息，不能用可观测的背景给零空间纹理背书。
+    orth = dr - x_poly @ np.linalg.lstsq(x_poly, dr, rcond=None)[0]
+    partial = float(np.std(orth) / max(np.std(remainder), 1e-12))
+    diag["increment_obs_ratio"] = partial
+    if partial < 0.20:
+        return _profile(poly)
+
+    # 逐重叠对交叉验证。拟合增量时允许原多项式重新标定，避免窄边卷曲外推至中心。
+    joint = np.column_stack([x_poly, dr])
+    for fold in (0, 1):
+        train = (p_all % 2) == fold
+        val = ~train
+        beta, _, rank, _ = np.linalg.lstsq(joint[train], target[train], rcond=1e-8)
+        if rank < joint.shape[1] or beta[-1] <= 0:
+            return _profile(poly)
+        base = np.linalg.lstsq(x_poly[train], target[train], rcond=None)[0]
+        before = _loss(target[val] - x_poly[val] @ base)
+        if _loss(target[val] - joint[val] @ beta) >= 0.98 * before:
+            return _profile(poly)
+    beta = _robust_fit(joint, y_all)
+    alpha = float(beta[-1])
+    if not 0 < alpha <= 1.5 or _loss(target - joint @ beta) >= 0.98 * loss_poly:
+        return _profile(poly)
+    calibrated = basis @ beta[:-1]
+    base_field = _bowl_surface((h, w), calibrated)
+    ok, _, stab = _identifiable(remainder, target - centered @ calibrated, base_field)
+    if not ok:
+        return _profile(poly)
+    diag.update(
+        alpha_calibrated=alpha,
+        source="centrosymmetric_median_increment",
+        increment_stability=stab,
+        poly_coeffs=calibrated.tolist(),
     )
+    return _profile(base_field + np.float32(alpha) * remainder)
 
 
 def estimate_vignetting(

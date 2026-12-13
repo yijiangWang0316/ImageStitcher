@@ -291,11 +291,9 @@ def _unwrap_single_wrapper_dir(
         if len(subdirs) != 1:
             return cur
         child = subdirs[0]
-        # 若唯一子目录本身直接含原始图块且无 stitch_context.json 与更深层子目录，则它是单通道叶子目录而非包装目录
-        child_has_ctx = (child / "stitch_context.json").is_file()
+        # 通道自身的采集上下文和附属目录不影响直接图块的优先级。
         child_has_tiles = len(_list_matching_files(child, pattern=pattern)) >= 2
-        child_has_subdirs = bool(_candidate_subdirs(child))
-        if child_has_tiles and not child_has_ctx and not child_has_subdirs:
+        if child_has_tiles:
             return cur
         cur = child
     return cur
@@ -910,7 +908,9 @@ def stitch_directory(
         resolved_mod = str(res["diagnostics"].get("modality", ""))
         p50_val = float(np.median(stitched))
         apply_ri_u16 = bool(
-            ri_to_uint16 and is_valid_refractive_index_scale(resolved_mod, orig_tile_dtype, p50_val)
+            ri_to_uint16
+            and not res["diagnostics"].get("modality_stats", {}).get("preserve_scale")
+            and is_valid_refractive_index_scale(resolved_mod, orig_tile_dtype, p50_val)
         )
         if apply_ri_u16:
             stitched = np.clip(np.rint((stitched.astype(np.float32) - 1.0) * 65535.0), 0.0, 65535.0).astype(np.uint16)

@@ -10,7 +10,7 @@
 的**双侧同号偶对称**脉冲片；经 `1 / |k|` 反演后，该边界脉冲会以长程对数尾渗透至整个视野内部，
 并在零直流约束下将厚组织视野中心拉暗（形成与载物台网格对齐的暗方框与亮 `#` 框边）。
 
-离散估计与频谱约束（零样本拟合参数、严格线性、严格保持均值与线性坡度）：
+离散估计与频谱约束（无偏偶对称平均 + 外周单侧细丝保护，零直流）：
 1. 施加物理各向同性半拉普拉斯正算子 `S = F^{-1}[|k| * F(I - mean(I))]`（`k` 为 cycles/pixel，
    兼容任意矩形视野 `H != W`）；
 2. 仅提取四边极窄带 `m`（默认 `<= 6 px`）上相对紧邻内环 `[2m : 3m]` 的偶对称超额脉冲
@@ -39,7 +39,7 @@ from typing import Any
 
 import numpy as np
 import torch
-from scipy.ndimage import gaussian_filter, map_coordinates
+from scipy.ndimage import gaussian_filter, map_coordinates, uniform_filter1d
 
 _MIN_TILE_DIM = 64
 _DEFAULT_BAND_MAX = 6
@@ -103,6 +103,15 @@ def compress_z_indices(indices: Sequence[int]) -> list[list[int]]:
         else:
             ranges.append([z, z])
     return ranges
+
+
+def _common_impulse(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """对边无偏偶对称脉冲平均（外周单侧真实细丝已由 `_protect_outer_ridge` 在源项估计前隔离）。
+
+    注：在真实生物组织含噪边带上，取 `min(|a|, |b|)` 会引入 `-sigma/sqrt(pi)` 的系统性下偏，
+    使 DRG/NC/BRAIN 的残余接缝上升；算术平均对独立边带涨落严格无偏。
+    """
+    return 0.5 * (a + b)
 
 
 class PeriodicRieszDewrapPlan:
@@ -189,7 +198,7 @@ class PeriodicRieszDewrapPlan:
             if use_tb:
                 ref_t = src[:, 2 * m : 3 * m, :].mean(dim=1, keepdim=True)
                 ref_b = src[:, -3 * m : -2 * m, :].mean(dim=1, keepdim=True)
-                tb = 0.5 * ((src[:, :m, :] - ref_t) + (src[:, -m:, :] - ref_b).flip(1))
+                tb = _common_impulse((src[:, :m, :] - ref_t), (src[:, -m:, :] - ref_b).flip(1))
                 if use_lr:
                     # 仅当双轴同时扣除时在四角用邻边外推，避免横纵边界片在角点 m×m 重复计数
                     tb[:, :, :m] = tb[:, :, m : 2 * m].mean(dim=2, keepdim=True)
@@ -206,7 +215,7 @@ class PeriodicRieszDewrapPlan:
                 if use_tb:
                     ref_l = src[:, m:-m, 2 * m : 3 * m].mean(dim=2, keepdim=True)
                     ref_r = src[:, m:-m, -3 * m : -2 * m].mean(dim=2, keepdim=True)
-                    lr_mid = 0.5 * ((src[:, m:-m, :m] - ref_l) + (src[:, m:-m, -m:] - ref_r).flip(2))
+                    lr_mid = _common_impulse((src[:, m:-m, :m] - ref_l), (src[:, m:-m, -m:] - ref_r).flip(2))
                     lr = torch.empty((n_batch, self.height, m), device=self.device, dtype=torch.float32)
                     lr[:, m:-m, :] = lr_mid
                     lr[:, :m, :] = lr_mid[:, :m, :].mean(dim=1, keepdim=True)
@@ -214,7 +223,7 @@ class PeriodicRieszDewrapPlan:
                 else:
                     ref_l = src[:, :, 2 * m : 3 * m].mean(dim=2, keepdim=True)
                     ref_r = src[:, :, -3 * m : -2 * m].mean(dim=2, keepdim=True)
-                    lr = 0.5 * ((src[:, :, :m] - ref_l) + (src[:, :, -m:] - ref_r).flip(2))
+                    lr = _common_impulse((src[:, :, :m] - ref_l), (src[:, :, -m:] - ref_r).flip(2))
                 sb_lr = torch.zeros_like(src)
                 sb_lr[:, :, :m] = lr
                 sb_lr[:, :, -m:] = lr.flip(2)
@@ -314,8 +323,8 @@ def detect_periodic_riesz_boundary_artifact(
     ref_h = min(8, max(2, m_int_h // 2))
     ref_w = min(8, max(2, m_int_w // 2))
 
-    step_t = max(1, len(raw_planes) // max(1, int(max_samples)))
-    sampled = list(raw_planes[::step_t])[:max_samples]
+    # 保留旧签名兼容调用方，截取前 N 块会破坏排列不变性。
+    del max_samples
 
     valid_arrs: list[np.ndarray] = []
     nonfinite_tiles: list[int] = []
@@ -325,12 +334,12 @@ def detect_periodic_riesz_boundary_artifact(
     r_lr_list: list[float] = []
 
     # 第一步（零 FFT 快速预筛）：检验对边相关性与**双侧** 1D 尖点锐度，非周期切片亚毫秒级直接跳过
-    for idx_s, plane in enumerate(sampled):
+    for idx_s, plane in enumerate(raw_planes):
         arr = np.asarray(plane, dtype=np.float32)
         if arr.shape != (h, w):
             continue
         if not np.all(np.isfinite(arr)):
-            nonfinite_tiles.append(int(idx_s * step_t))
+            nonfinite_tiles.append(idx_s)
             continue
         if float(np.max(arr) - np.min(arr)) <= 1e-12:
             continue
@@ -602,35 +611,87 @@ def evaluate_and_build_periodic_riesz_plan(
     return active_plan, final_cropped, diag
 
 
+def _protect_outer_ridge(plane: np.ndarray, sides: tuple[bool, bool, bool, bool]) -> np.ndarray:
+    """仅为源项估计去除外周两行的单侧尖峰。对称卷绕在对边之差中相消。"""
+    probe = plane
+    for side, enabled in enumerate(sides):
+        if not enabled:
+            continue
+        view = plane.T if side >= 2 else plane
+        if side % 2:
+            view = view[::-1]
+        diff = view[:12] - view[:-13:-1]
+        # 用内侧对边差的变化估计局部噪声，避免把平滑组织斜坡当成单侧尖峰。
+        # 只沿边缘估计局部趋势。直接外推两个含噪采样会将差分噪声放大数倍。
+        trend = uniform_filter1d(diff, size=9, axis=1)
+        jump = np.abs(trend[0] - trend[1])
+        noise = np.median(np.abs(np.diff(trend[2:], axis=0)), axis=0)
+        ridge = (
+            (jump > 4 * np.abs(trend[1] - trend[2]))
+            & (jump > 8 * np.maximum(noise, 1e-10))
+            & (np.abs(diff[0] - diff[1]) >= 0.5 * jump)
+        )
+        if not ridge.any():
+            continue
+        if probe is plane:
+            probe = plane.copy()
+        out = probe.T if side >= 2 else probe
+        if side % 2:
+            out = out[::-1]
+        for j in (0, 1):
+            baseline = trend[2] + (2 - j) * (trend[2] - trend[3])
+            out[j, ridge] -= (diff[j] - baseline)[ridge]
+    return probe
+
+
 def evaluate_slice_periodic_riesz(
     raw_planes: Sequence[np.ndarray],
     positions_yx: np.ndarray,
     *,
     border_crop_px: int = 0,
     plan: PeriodicRieszDewrapPlan,
+    valid_tiles: Sequence[bool] | None = None,
 ) -> tuple[bool, bool, list[np.ndarray] | None, dict[str, Any]]:
     """复用已有 `plan` 对单个 Z 层执行逐轴双重门控，返回 `(use_tb, use_lr, cropped_planes_or_none, diag)`。
 
     相比 `evaluate_and_build_periodic_riesz_plan`，不重复分配 GPU 频域算子张量，适合 3D 逐层流式/内存调用。
     """
-    detected, det_info = detect_periodic_riesz_boundary_artifact(raw_planes, device=plan.device, plan=plan)
+    # 两道门控使用同一组真实采样，按物理坐标排序固定插值方向与归约顺序。
+    pos = np.asarray(positions_yx, dtype=np.float64)[:, -2:]
+    order = np.lexsort((pos[:, 1], pos[:, 0]))
+    if valid_tiles is not None:
+        order = order[np.asarray(valid_tiles, dtype=bool)[order]]
+    active = [raw_planes[k] for k in order]
+    positions_yx = pos[order]
+    detected, det_info = detect_periodic_riesz_boundary_artifact(active, device=plan.device, plan=plan)
+    if "nonfinite_tile_indices" in det_info:
+        det_info["nonfinite_tile_indices"] = [int(order[i]) for i in det_info["nonfinite_tile_indices"]]
     if not detected:
         return False, False, None, {"enabled": False, "active_axes_tb_lr": [False, False], **det_info}
 
     c = int(border_crop_px)
     tb_hit, lr_hit = bool(det_info["axis_hit_tb_lr"][0]), bool(det_info["axis_hit_tb_lr"][1])
-    raw_f32 = [np.asarray(p, dtype=np.float32) for p in raw_planes]
+    raw_f32 = [np.asarray(p, dtype=np.float32) for p in active]
     before_cropped = _crop_planes(raw_f32, c)
 
+    lower, upper = positions_yx.min(axis=0), positions_yx.max(axis=0)
+
     def _check(en_tb: bool, en_lr: bool, orient: str) -> tuple[bool, list[np.ndarray], dict[str, Any]]:
-        cleaned_c = [
-            np.ascontiguousarray(
-                plan.dewrap_plane(p, enable_tb=en_tb, enable_lr=en_lr)[c:-c, c:-c]
-                if c > 0
-                else plan.dewrap_plane(p, enable_tb=en_tb, enable_lr=en_lr)
-            )
-            for p in raw_f32
-        ]
+        cleaned_c = []
+        for p, (y, x) in zip(raw_f32, positions_yx, strict=True):
+            probe = p
+            if c < 2 and np.isfinite(p).all():
+                sides = (
+                    en_tb and y == lower[0] < upper[0],
+                    en_tb and y == upper[0] > lower[0],
+                    en_lr and x == lower[1] < upper[1],
+                    en_lr and x == upper[1] > lower[1],
+                )
+                probe = _protect_outer_ridge(p, sides)
+            out = plan.dewrap_plane(probe, enable_tb=en_tb, enable_lr=en_lr)
+            if probe is not p:
+                out += p - probe
+            cleaned_c.append(np.ascontiguousarray(out[c:-c, c:-c] if c > 0 else out))
         ok_all, info_all = _verify_dewrap_on_overlaps(before_cropped, cleaned_c, positions_yx, orientation="all")
         if orient in {"tb", "lr"}:
             ok_dir, info_dir = _verify_dewrap_on_overlaps(before_cropped, cleaned_c, positions_yx, orientation=orient)
@@ -697,7 +758,16 @@ def evaluate_slice_periodic_riesz(
         diag["tb_overlap_ratio"] = tb_info.get("overlap_lf_huber_ratio")
     if lr_info:
         diag["lr_overlap_ratio"] = lr_info.get("overlap_lf_huber_ratio")
-    return chosen_tb, chosen_lr, (final_c if enabled else None), diag
+    if not enabled or final_c is None:
+        return False, False, None, diag
+    # 恢复调用顺序。外推图块只用于融合回填，不施加本层的去卷绕。
+    result = _crop_planes(raw_planes, c)
+    for k, plane in zip(order, final_c, strict=True):
+        result[k] = plane
+    if valid_tiles is not None:
+        for k in np.flatnonzero(~np.asarray(valid_tiles, dtype=bool)):
+            result[k] = result[k].copy()
+    return chosen_tb, chosen_lr, result, diag
 
 
 def aggregate_per_slice_riesz_diagnostics(

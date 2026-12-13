@@ -5,8 +5,7 @@
 - `overlap_cosine`：按实际相邻重叠宽度自适应匹配的余弦交叉淡入淡出；
 - `linear`：线性斜坡过渡；
 - `multiband`：归一化卷积 Burt-Adelson 多频段拉普拉斯金字塔融合（高低频分离，消除低频晕轮）；
-- `poisson`：幺正二维傅里叶亚像素移位 + 能量守恒 C² 升余弦梯度域屏蔽泊松求解器
-  （无标记 3D PGT / 定量相位首选：同时消除缺锥晕轮马赫带、1-px 切缝线与噪声方差悬崖，且 100% 保持光学锐度）；
+- `poisson`：傅里叶亚像素移位、独立噪声感知的梯度增益与分连通域屏蔽泊松求解；
 - `overwrite`：直接硬覆盖（仅用于快速几何预览与消融基准）。
 """
 
@@ -18,6 +17,9 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 import torch.nn.functional as F
+from scipy import ndimage
+
+from .grid_layout import geometric_coverage, interpolate_volume_slice
 
 SUPPORTED_BLEND_MODES = ("feather", "overlap_cosine", "linear", "multiband", "poisson", "overwrite")
 
@@ -156,6 +158,7 @@ def _prepare_multiband_context(
     pyramid_levels: int,
     device: torch.device,
     tile_weights: Sequence[float] | None = None,
+    masks: list[np.ndarray] | None = None,
 ) -> _MultibandContext:
     """一次性预计算全部视野的二维覆盖掩膜、Voronoi 优势区与多频段归一化权重金字塔。"""
     h, w = tile_hw
@@ -181,25 +184,31 @@ def _prepare_multiband_context(
         iy, ix = int(np.floor(py)), int(np.floor(px))
         fy, fx = py - iy, px - ix
 
+        valid = None if masks is None else torch.as_tensor(masks[k], device=device)
+        taper = taper_w if valid is None else taper_w * valid
+        dist = dist_pillow if valid is None else dist_pillow * valid
         m_k = torch.zeros((out_h, out_w), device=device, dtype=torch.float32)
         t_k = torch.zeros((out_h, out_w), device=device, dtype=torch.float32)
-        if fy < 1e-4 and fx < 1e-4:
+        if fy < 1e-6 and fx < 1e-6:
             y1, x1 = min(iy + h, out_h), min(ix + w, out_w)
             sh, sw = y1 - iy, x1 - ix
-            m_k[iy:y1, ix:x1] = 1.0
-            t_k[iy:y1, ix:x1] = taper_w[:sh, :sw]
-            dist_canvas[k, iy:y1, ix:x1] = dist_pillow[:sh, :sw]
+            m_k[iy:y1, ix:x1] = 1.0 if valid is None else valid[:sh, :sw]
+            t_k[iy:y1, ix:x1] = taper[:sh, :sw]
+            score = dist if valid is None else torch.where(valid, dist, -1.0)
+            dist_canvas[k, iy:y1, ix:x1] = score[:sh, :sw]
             tile_placements.append((iy, ix, 0.0, 0.0, y1, x1, sh, sw))
         else:
-            sh_d, sh_m = _shift_subpixel_zyx(dist_pillow.unsqueeze(0), fy, fx)
-            sh_t, _ = _shift_subpixel_zyx(taper_w.unsqueeze(0), fy, fx)
+            sh_d, sh_m = _shift_subpixel_zyx(dist.unsqueeze(0), fy, fx)
+            sh_t, _ = _shift_subpixel_zyx(taper.unsqueeze(0), fy, fx)
+            if valid is not None:
+                sh_m, _ = _shift_subpixel_zyx(valid.float()[None], fy, fx)
             y1, x1 = min(iy + h + 1, out_h), min(ix + w + 1, out_w)
             sh, sw = y1 - iy, x1 - ix
             mk_patch = torch.clamp(sh_m[0, :sh, :sw], 0.0, 1.0)
             m_k[iy:y1, ix:x1] = mk_patch
             t_k[iy:y1, ix:x1] = sh_t[0, :sh, :sw]
             dist_canvas[k, iy:y1, ix:x1] = torch.where(
-                mk_patch > 1e-3, sh_d[0, :sh, :sw] / torch.clamp(mk_patch, min=1e-3), torch.full_like(mk_patch, -1.0)
+                mk_patch > 1e-6, sh_d[0, :sh, :sw] / torch.clamp(mk_patch, min=1e-6), torch.full_like(mk_patch, -1.0)
             )
             tile_placements.append((iy, ix, fy, fx, y1, x1, sh, sw))
         foot_masks.append(m_k)
@@ -237,9 +246,9 @@ def _prepare_multiband_context(
         tw_k = float(tw_arr[k])
         mod_w = []
         for l_idx in range(n_levels):
-            w_raw = wk_list[l_idx] * torch.clamp(tk_list[l_idx], min=1e-4) * (mk_list[l_idx] > 1e-3).float() * tw_k
+            w_raw = wk_list[l_idx] * torch.clamp(tk_list[l_idx], min=1e-8) * (mk_list[l_idx] > 1e-6).float() * tw_k
             mod_w.append(w_raw)
-        mod_w.append(torch.clamp(tk_list[n_levels], min=1e-4) * (mk_list[n_levels] > 1e-3).float() * tw_k)
+        mod_w.append(torch.clamp(tk_list[n_levels], min=1e-8) * (mk_list[n_levels] > 1e-6).float() * tw_k)
         w_pyrs.append(mod_w)
         m_pyrs.append(mk_list)
 
@@ -301,7 +310,7 @@ def _accumulate_multiband_tile_gpu(
     bz = chunk_t.shape[0]
 
     canvas_k = torch.zeros((bz, 1, out_h, out_w), device=chunk_t.device, dtype=torch.float32)
-    if fy < 1e-4 and fx < 1e-4:
+    if fy < 1e-6 and fx < 1e-6:
         canvas_k[:, 0, iy:y1, ix:x1] = chunk_t[:, :sh, :sw]
     else:
         shifted_k, _ = _shift_subpixel_zyx(chunk_t, fy, fx)
@@ -312,12 +321,12 @@ def _accumulate_multiband_tile_gpu(
     m_pyr_k = ctx.m_pyrs[k]
     w_pyr_k = ctx.w_pyrs[k]
     g_pyr: list[torch.Tensor] = [
-        torch.where(m_pyr_k[0] > 1e-4, num_cur / torch.clamp(m_pyr_k[0], min=1e-4), torch.zeros_like(num_cur))
+        torch.where(m_pyr_k[0] > 1e-8, num_cur / torch.clamp(m_pyr_k[0], min=1e-8), torch.zeros_like(num_cur))
     ]
     for l_idx in range(ctx.n_levels):
         num_cur = _downsample_2x(num_cur)
         mk_l = m_pyr_k[l_idx + 1]
-        g_l = torch.where(mk_l > 1e-4, num_cur / torch.clamp(mk_l, min=1e-4), torch.zeros_like(num_cur))
+        g_l = torch.where(mk_l > 1e-8, num_cur / torch.clamp(mk_l, min=1e-8), torch.zeros_like(num_cur))
         g_pyr.append(g_l)
 
     for l_idx in range(ctx.n_levels):
@@ -399,6 +408,7 @@ def _assemble_multiband_zyx(
     device: torch.device,
     tile_weights: Sequence[float] | None = None,
     tile_weights_per_z: np.ndarray | None = None,
+    masks: list[np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """归一化卷积 Burt-Adelson 多频段拉普拉斯金字塔融合（按 Z 有效性区间与显存块流式计算）。"""
     first = np.asarray(tiles[0], dtype=np.float32)
@@ -431,6 +441,7 @@ def _assemble_multiband_zyx(
             pyramid_levels=pyramid_levels,
             device=device,
             tile_weights=use_tw,
+            masks=masks,
         )
         if weight_np is None:
             weight_np = ctx.cov_sum.cpu().numpy()
@@ -455,7 +466,8 @@ def _assemble_multiband_zyx(
                 )
                 _accumulate_multiband_tile_gpu(acc_lap, chunk_t, k, ctx)
 
-            out_np[z_start:z_end] = _collapse_multiband_chunk_gpu(acc_lap, ctx).cpu().numpy()
+            blended = _collapse_multiband_chunk_gpu(acc_lap, ctx)
+            out_np[z_start:z_end] = torch.where(ctx.cov_sum > 1e-6, blended, 0.).cpu().numpy()
         del ctx
 
     assert weight_np is not None
@@ -628,6 +640,107 @@ def _estimate_overlap_feather_fraction(
     return float(np.clip(ov_est * 0.95, 0.04, 0.45))
 
 
+def _noise_aware_gain(
+    e_avg: torch.Tensor,
+    hf: torch.Tensor,
+    total: torch.Tensor,
+    squared: torch.Tensor,
+    window: int,
+) -> torch.Tensor:
+    """Use the independent part of gradient power to attenuate contrast recovery."""
+    e_lin = _box_mean_2d_batch(hf.square(), window)
+    independent = 1 - squared / total.square().clamp_min(1e-30)  # 1 - 1/W_eff
+    noise = (e_avg - e_lin).clamp_min(0) / independent.clamp_min(1e-6)
+    rho = (1 - noise / e_avg.clamp_min(1e-20)).clamp(0, 1)
+    g = (e_avg / e_lin.clamp_min(1e-20)).clamp(1, 2.25).sqrt()
+    valid = (independent > 1e-6) & (e_lin > 1e-20)
+    boost = torch.where(valid, rho * (g - 1), 0.0)
+    return 1 + torch.where(valid, _box_mean_2d_batch(boost, window), 0.0)
+
+
+def _gradient_bands(
+    gradient: torch.Tensor,
+    valid: torch.Tensor | None,
+    window: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if valid is None:
+        low = _box_mean_2d_batch(gradient, window)
+        high = gradient - low
+        return low, high, _box_mean_2d_batch(high.square(), window)
+    count = _box_mean_2d_batch(valid.float(), window).clamp_min(1e-6)
+    low = _box_mean_2d_batch(gradient * valid, window) / count
+    high = (gradient - low) * valid
+    return low, high, _box_mean_2d_batch(high.square(), window) / count
+
+
+def _poisson_components(
+    tiles: list[np.ndarray],
+    pos_z: np.ndarray,
+    pos_xy: np.ndarray,
+    coverage: np.ndarray,
+    masks: list[np.ndarray] | None,
+    tile_weights,
+    tile_weights_per_z,
+    **options,
+) -> np.ndarray | None:
+    """Split before both the base pyramid and DCT, so neither can bridge a gap."""
+    covered = coverage > 1e-6
+    if covered.all():
+        return None
+    labels, count = ndimage.label(covered)
+    if count == 1:
+        return None
+    result = np.zeros((*tiles[0].shape[:-2], *covered.shape), dtype=np.float32)
+    ht, wt = tiles[0].shape[-2:]
+    origins = np.floor(pos_xy).astype(int)
+    for component, (ys, xs) in enumerate(ndimage.find_objects(labels), 1):
+        indices = []
+        pieces = []
+        for k, (y, x) in enumerate(origins):
+            if y >= ys.stop or x >= xs.stop or y + ht + 1 <= ys.start or x + wt + 1 <= xs.start:
+                continue
+            if masks is None:
+                if labels[y + ht // 2, x + wt // 2] != component:
+                    continue
+                pieces.append(tiles[k])
+            else:
+                # A masked tile can itself span several islands. Assign each
+                # source sample to its dominant bilinear destination.
+                dy, dx = (pos_xy[k] - origins[k] >= 0.5).astype(int)
+                belongs = masks[k] & (labels[y + dy : y + dy + ht, x + dx : x + dx + wt] == component)
+                if not belongs.any():
+                    continue
+                pieces.append(np.where(belongs, tiles[k], np.nan))
+            indices.append(k)
+        if not indices:
+            continue
+        y0, x0 = origins[indices].min(axis=0)
+        local_pos = pos_xy[indices] - (y0, x0)
+        oh, ow = np.ceil(local_pos.max(axis=0) + (ht, wt)).astype(int)
+        finite = None if masks is None else [np.isfinite(t) for t in pieces]
+        if finite is not None:
+            pieces = [np.where(m, t, 0.0) for m, t in zip(finite, pieces, strict=True)]
+        sy, sx = slice(ys.start - y0, ys.stop - y0), slice(xs.start - x0, xs.stop - x0)
+        # A single unshifted observation already solves its own gradient and DC constraints.
+        if len(indices) == 1 and not local_pos.any() and pos_z[indices[0]] == 0:
+            np.copyto(result[..., ys, xs], pieces[0][..., sy, sx], where=labels[ys, xs] == component)
+            continue
+        local, _ = _assemble_poisson_zyx(
+            pieces,
+            pos_z[indices],
+            local_pos,
+            oh,
+            ow,
+            masks=finite,
+            solve_box=(sy, sx),
+            tile_weights=None if tile_weights is None else np.asarray(tile_weights)[indices],
+            tile_weights_per_z=None if tile_weights_per_z is None else tile_weights_per_z[:, indices],
+            **options,
+        )
+        np.copyto(result[..., ys, xs], local, where=labels[ys, xs] == component)
+    return result
+
+
 def _assemble_poisson_zyx(
     tiles: list[np.ndarray],
     pos_z: np.ndarray,
@@ -641,8 +754,10 @@ def _assemble_poisson_zyx(
     device: torch.device,
     tile_weights: Sequence[float] | None = None,
     tile_weights_per_z: np.ndarray | None = None,
+    masks: list[np.ndarray] | None = None,
+    solve_box: tuple[slice, slice] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """单遍合流 Z-chunk 的幺正傅里叶移位 + 能量守恒 C² 升余弦梯度域屏蔽泊松无缝融合。
+    """单遍合流 Z-chunk 的幺正傅里叶移位 + 噪声感知 C² 升余弦梯度域屏蔽泊松无缝融合。
 
     相比两遍方案，在同一个 Z-chunk 内直接在 GPU 上复用单次上传的视野切片完成多频段基线与梯度场累加，
     并按逐层 Z 有效性区间分组应用 `1.0 / 1e-3` 端层权重，确保内存 3D 与磁盘流式引擎结果严格一致。
@@ -669,20 +784,29 @@ def _assemble_poisson_zyx(
     )
 
     # 大画幅非多频段基线提前计算纯几何覆盖掩膜（独立于 1e-3 端层 Z 权重）
-    weight_np: np.ndarray | None = None
-    covered_2d: torch.Tensor | None = None
-    if not use_multiband_base:
-        cov_acc = torch.zeros((out_h, out_w), device=device, dtype=torch.float32)
-        for k in range(n_tiles):
-            py_k, px_k = float(pos_xy[k, 0]), float(pos_xy[k, 1])
-            iy_k, ix_k = max(0, int(np.floor(py_k))), max(0, int(np.floor(px_k)))
-            iy1_k, ix1_k = min(out_h, iy_k + ht), min(out_w, ix_k + wt)
-            sh_k, sw_k = iy1_k - iy_k, ix1_k - ix_k
-            if sh_k > 0 and sw_k > 0:
-                cov_acc[iy_k:iy1_k, ix_k:ix1_k] += 1.0
-        weight_np = cov_acc.cpu().numpy()
-        covered_2d = cov_acc > 1e-6
-        del cov_acc
+    weight_np = geometric_coverage(pos_xy, ht, wt, out_h, out_w, masks)
+    if solve_box is None:
+        separate = _poisson_components(
+            tiles,
+            pos_z,
+            pos_xy,
+            weight_np,
+            masks,
+            tile_weights,
+            tile_weights_per_z,
+            is_3d=is_3d,
+            feather_fraction=feather_fraction,
+            pyramid_levels=pyramid_levels,
+            device=device,
+        )
+        if separate is not None:
+            return separate, weight_np
+    sy, sx = solve_box or (slice(0, out_h), slice(0, out_w))
+    solve_h, solve_w = sy.stop - sy.start, sx.stop - sx.start
+    covered_2d = torch.as_tensor(weight_np > 1e-6, device=device)
+    # Only a nonnegative signal that reaches the count floor warrants clipping.
+    # Signed phase data must retain negative values.
+    nonnegative_counts = masks is None and min(float(t.min()) for t in tiles) == 0.0
 
     cos_w = build_raised_cosine_weights(ht, wt, feather_fraction=eff_frac, device=device, min_weight=0.0)
     rim = min(3, max(1, min(ht, wt) // 24))
@@ -692,8 +816,8 @@ def _assemble_poisson_zyx(
     cos_w[:, -rim:] = 0.0
 
     k_loc = min(15, max(5, (min(ht, wt) // 8) | 1))
-    screen_len_px = max(0.55 * float(max(out_h, out_w)), 384.0)
-    dct_plan = _build_poisson_dct_plan(out_h, out_w, screen_len_px, device)
+    screen_len_px = max(0.55 * float(max(solve_h, solve_w)), 384.0)
+    dct_plan = _build_poisson_dct_plan(solve_h, solve_w, screen_len_px, device)
 
     # 预计算每个视野的画布坐标与傅里叶移位相位
     poisson_tile_meta: list[tuple[int, int, int, int, int, int, float, float, tuple[int, torch.Tensor | None]]] = []
@@ -711,7 +835,7 @@ def _assemble_poisson_zyx(
 
     # 单遍 Z-chunk 流式融合：按 Z 有效性同权区间分组，多频段基线与梯度泊松共享显存内切片
     chunk_z = 1 if not is_3d else max(1, min(z_dim, int(14_000_000 // max(out_h * out_w, 1))))
-    out_np = np.empty((z_dim, out_h, out_w), dtype=np.float32)
+    out_np = np.empty((z_dim, solve_h, solve_w), dtype=np.float32)
 
     for run_start, run_end, eff_w in z_runs:
         if use_multiband_base:
@@ -726,14 +850,11 @@ def _assemble_poisson_zyx(
                 pyramid_levels=pyramid_levels,
                 device=device,
                 tile_weights=use_tw,
+                masks=masks,
             )
-            if weight_np is None or covered_2d is None:
-                weight_np = mb_ctx.cov_sum.cpu().numpy()
-                covered_2d = mb_ctx.cov_sum > 1e-6
         else:
             mb_ctx = None
 
-        assert covered_2d is not None
         has_uncovered = not bool(covered_2d.all().item())
 
         for z_start in range(run_start, run_end, chunk_z):
@@ -755,11 +876,13 @@ def _assemble_poisson_zyx(
             gy_hf_n = torch.zeros((bz, out_h - 1, out_w), device=device, dtype=torch.float32)
             gy_hf_e = torch.zeros((bz, out_h - 1, out_w), device=device, dtype=torch.float32)
             gy_d = torch.zeros((1, out_h - 1, out_w), device=device, dtype=torch.float32)
+            gy_w2 = torch.zeros_like(gy_d)
 
             gx_low_n = torch.zeros((bz, out_h, out_w - 1), device=device, dtype=torch.float32)
             gx_hf_n = torch.zeros((bz, out_h, out_w - 1), device=device, dtype=torch.float32)
             gx_hf_e = torch.zeros((bz, out_h, out_w - 1), device=device, dtype=torch.float32)
             gx_d = torch.zeros((1, out_h, out_w - 1), device=device, dtype=torch.float32)
+            gx_w2 = torch.zeros_like(gx_d)
 
             for k in range(n_tiles):
                 # 每个视野的当前 Z-chunk 仅上传 GPU 一次，同时服务于基线累加与梯度域泊松
@@ -779,34 +902,51 @@ def _assemble_poisson_zyx(
                 iy, ix, iy1, ix1, sh, sw, fy, fx, pad_phase = poisson_tile_meta[k]
                 if sh < 6 or sw < 6:
                     continue
-                warped = _fft_shift_2d_batch(t_ch, fy, fx, cached_pad_phase=pad_phase)[:, :sh, :sw]
                 tw_k = float(eff_w[k])
+                valid = None if masks is None or masks[k].all() else torch.as_tensor(masks[k], device=device)
                 if base_num is not None and base_den is not None:
-                    bw_p = base_cos_w[:sh, :sw].unsqueeze(0) * tw_k
-                    base_num[:, iy:iy1, ix:ix1] += warped * bw_p
-                    base_den[:, iy:iy1, ix:ix1] += bw_p
+                    bw = base_cos_w[None] * tw_k
+                    if valid is not None:
+                        bw = bw * valid
+                    num = t_ch * bw
+                    if max(fy, fx) >= 1e-6:
+                        num, _ = _shift_subpixel_zyx(num, fy, fx)
+                        bw, _ = _shift_subpixel_zyx(bw, fy, fx)
+                    bh, bwid = min(out_h - iy, bw.shape[1]), min(out_w - ix, bw.shape[2])
+                    base_num[:, iy : iy + bh, ix : ix + bwid] += num[:, :bh, :bwid]
+                    base_den[:, iy : iy + bh, ix : ix + bwid] += bw[:, :bh, :bwid]
 
                 w_p = cos_w[:sh, :sw] * tw_k
-
-                # 将单视野前向差分梯度分解为局部低频斜率与零均值高频纹理/噪声，分别加权累加
-                t_gy = warped[:, 1:, :] - warped[:, :-1, :]
-                t_gx = warped[:, :, 1:] - warped[:, :, :-1]
-                t_gy_low = _box_mean_2d_batch(t_gy, k_loc)
-                t_gy_hf = t_gy - t_gy_low
-                t_gx_low = _box_mean_2d_batch(t_gx, k_loc)
-                t_gx_hf = t_gx - t_gx_low
-
+                if valid is None:
+                    warped = _fft_shift_2d_batch(t_ch, fy, fx, cached_pad_phase=pad_phase)[:, :sh, :sw]
+                else:
+                    # A Fourier shift would spread a single invalid pixel over the whole tile.
+                    num, _ = _shift_subpixel_zyx(t_ch, fy, fx)
+                    den, _ = _shift_subpixel_zyx(valid.float()[None], fy, fx)
+                    den = den[:, :sh, :sw]
+                    warped = num[:, :sh, :sw] / den.clamp_min(1e-8)
+                    w_p = w_p * den[0]
+                    valid = den > 1e-6
                 wy = torch.minimum(w_p[:-1, :], w_p[1:, :]).unsqueeze(0)
                 wx = torch.minimum(w_p[:, :-1], w_p[:, 1:]).unsqueeze(0)
+                vy = None if valid is None else valid[:, 1:, :] & valid[:, :-1, :]
+                vx = None if valid is None else valid[:, :, 1:] & valid[:, :, :-1]
+                if valid is not None:
+                    wy *= vy
+                    wx *= vx
+                t_gy_low, t_gy_hf, ey = _gradient_bands(warped.diff(dim=1), vy, k_loc)
+                t_gx_low, t_gx_hf, ex = _gradient_bands(warped.diff(dim=2), vx, k_loc)
+                gy_w2[:, iy : iy1 - 1, ix:ix1] += wy.square()
+                gx_w2[:, iy:iy1, ix : ix1 - 1] += wx.square()
 
                 gy_low_n[:, iy : iy1 - 1, ix:ix1] += t_gy_low * wy
                 gy_hf_n[:, iy : iy1 - 1, ix:ix1] += t_gy_hf * wy
-                gy_hf_e[:, iy : iy1 - 1, ix:ix1] += _box_mean_2d_batch(t_gy_hf * t_gy_hf, k_loc) * wy
+                gy_hf_e[:, iy : iy1 - 1, ix:ix1] += ey * wy
                 gy_d[:, iy : iy1 - 1, ix:ix1] += wy
 
                 gx_low_n[:, iy:iy1, ix : ix1 - 1] += t_gx_low * wx
                 gx_hf_n[:, iy:iy1, ix : ix1 - 1] += t_gx_hf * wx
-                gx_hf_e[:, iy:iy1, ix : ix1 - 1] += _box_mean_2d_batch(t_gx_hf * t_gx_hf, k_loc) * wx
+                gx_hf_e[:, iy:iy1, ix : ix1 - 1] += ex * wx
                 gx_d[:, iy:iy1, ix : ix1 - 1] += wx
 
             # 在 GPU 内直接得到超低频基线并立刻释放临时累加显存；分母阈值 1e-15 避免 1e-3*1e-4 端层像元归零
@@ -820,12 +960,18 @@ def _assemble_poisson_zyx(
                 )
                 del base_num, base_den
             if has_uncovered and bool(covered_2d.any().item()):
+                # 大画幅（如 12000×9000）全掩膜索引会额外分配 >1 GiB 临时排序缓冲；
+                # 跨步抽样至 ~1M 像元求中位数可将显存峰值降至 ~4 MiB 且数值等价。
+                med_step = max(1, int(np.sqrt((out_h * out_w) / 1_000_000.0)))
+                cov_sub = covered_2d[::med_step, ::med_step]
+                use_sub = med_step > 1 and int(cov_sub.sum().item()) >= 64
                 for zi in range(bz):
-                    med_val = torch.median(base_t[zi][covered_2d])
+                    sample_vals = base_t[zi, ::med_step, ::med_step][cov_sub] if use_sub else base_t[zi][covered_2d]
+                    med_val = torch.median(sample_vals)
                     base_t[zi] = torch.where(covered_2d, base_t[zi], med_val)
 
             # 逐方向计算局部二阶矩能量守恒梯度并立即累加至泊松右端项 -div(g)
-            rhs = torch.zeros_like(base_t)
+            rhs = torch.zeros_like(base_t[:, sy, sx])
 
             base_gy = base_t[:, 1:, :] - base_t[:, :-1, :]
             gy_low = torch.where(gy_d > 1e-15, gy_low_n / torch.clamp(gy_d, min=1e-15), base_gy)
@@ -833,18 +979,11 @@ def _assemble_poisson_zyx(
             gy_hf = torch.where(gy_d > 1e-15, gy_hf_n / torch.clamp(gy_d, min=1e-15), torch.zeros_like(gy_low))
             del gy_hf_n
             gy_e_avg = torch.where(gy_d > 1e-15, gy_hf_e / torch.clamp(gy_d, min=1e-15), torch.zeros_like(gy_low))
-            del gy_hf_e, gy_d
-            gy_e_lin = _box_mean_2d_batch(gy_hf * gy_hf, k_loc)
-            ratio_y = torch.where(
-                (gy_e_avg > 1e-12) & (gy_e_lin > 1e-12),
-                torch.clamp(gy_e_avg / torch.clamp(gy_e_lin, min=1e-12), min=1.0, max=2.25),
-                torch.ones_like(gy_e_avg),
-            )
-            del gy_e_avg, gy_e_lin
-            gain_y = _box_mean_2d_batch(torch.sqrt(ratio_y), k_loc)
-            del ratio_y
+            gain_y = _noise_aware_gain(gy_e_avg, gy_hf, gy_d, gy_w2, k_loc)
+            del gy_hf_e, gy_e_avg, gy_d, gy_w2
             gy_out = gy_low + gy_hf * gain_y
             del gy_low, gy_hf, gain_y
+            gy_out = gy_out[:, sy.start : sy.stop - 1, sx]
             rhs[:, :-1, :] -= gy_out
             rhs[:, 1:, :] += gy_out
             del gy_out
@@ -855,24 +994,17 @@ def _assemble_poisson_zyx(
             gx_hf = torch.where(gx_d > 1e-15, gx_hf_n / torch.clamp(gx_d, min=1e-15), torch.zeros_like(gx_low))
             del gx_hf_n
             gx_e_avg = torch.where(gx_d > 1e-15, gx_hf_e / torch.clamp(gx_d, min=1e-15), torch.zeros_like(gx_low))
-            del gx_hf_e, gx_d
-            gx_e_lin = _box_mean_2d_batch(gx_hf * gx_hf, k_loc)
-            ratio_x = torch.where(
-                (gx_e_avg > 1e-12) & (gx_e_lin > 1e-12),
-                torch.clamp(gx_e_avg / torch.clamp(gx_e_lin, min=1e-12), min=1.0, max=2.25),
-                torch.ones_like(gx_e_avg),
-            )
-            del gx_e_avg, gx_e_lin
-            gain_x = _box_mean_2d_batch(torch.sqrt(ratio_x), k_loc)
-            del ratio_x
+            gain_x = _noise_aware_gain(gx_e_avg, gx_hf, gx_d, gx_w2, k_loc)
+            del gx_hf_e, gx_e_avg, gx_d, gx_w2
             gx_out = gx_low + gx_hf * gain_x
             del gx_low, gx_hf, gain_x
+            gx_out = gx_out[:, sy, sx.start : sx.stop - 1]
             rhs[:, :, :-1] -= gx_out
             rhs[:, :, 1:] += gx_out
             del gx_out
 
             # 闭式 2D DCT-II 求解 (-Delta + lam) U = -div(g) + lam * U_base
-            rhs.add_(base_t, alpha=dct_plan.lam)
+            rhs.add_(base_t[:, sy, sx], alpha=dct_plan.lam)
             del base_t
             rhs_dct = _dct1d_type2(
                 _dct1d_type2(rhs, dct_plan.fwd_phase_w).transpose(-1, -2), dct_plan.fwd_phase_h
@@ -884,7 +1016,9 @@ def _assemble_poisson_zyx(
             ).transpose(-1, -2)
             del rhs_dct
             if has_uncovered:
-                solved = torch.where(covered_2d[None, :, :], solved, torch.zeros_like(solved))
+                solved = torch.where(covered_2d[None, sy, sx], solved, torch.zeros_like(solved))
+            if nonnegative_counts:
+                solved.clamp_min_(0.0)
             out_np[z_start:z_end] = solved.cpu().numpy()
             del solved
 
@@ -892,7 +1026,7 @@ def _assemble_poisson_zyx(
             del mb_ctx
 
     assert weight_np is not None
-    return (out_np if is_3d else out_np[0]), weight_np
+    return (out_np if is_3d else out_np[0]), weight_np[sy, sx]
 
 
 def assemble_tiles_stitch(
@@ -931,9 +1065,7 @@ def assemble_tiles_stitch(
     if tile_weights_per_z is not None:
         tw_per_z_arr = np.asarray(tile_weights_per_z, dtype=np.float32)
         if tw_per_z_arr.shape != (z_dim, len(tiles)):
-            raise ValueError(
-                f"tile_weights_per_z 形状 {tw_per_z_arr.shape} 必须为 ({z_dim}, {len(tiles)})"
-            )
+            raise ValueError(f"tile_weights_per_z 形状 {tw_per_z_arr.shape} 必须为 ({z_dim}, {len(tiles)})")
     if pos.shape[1] == 3:
         # 轴向坐标以中位数居中，最大限度减少边缘 Z 层的越界截断
         pos_z = pos[:, 0] - float(np.median(pos[:, 0]))
@@ -947,10 +1079,41 @@ def assemble_tiles_stitch(
     out_h = int(np.ceil(np.max(pos_xy[:, 0]) + h))
     out_w = int(np.ceil(np.max(pos_xy[:, 1]) + w))
 
+    masks = None
+    if not all(np.isfinite(t).all() for t in tiles):
+        if is_3d:
+            # Support varies per plane. Never reuse a contaminated pyramid or
+            # an invalid observation's footprint on another Z slice.
+            result = np.empty((z_dim, out_h, out_w), dtype=np.float32)
+            for z in range(z_dim):
+                planes = []
+                weights = np.ones(len(tiles), dtype=np.float32)
+                for k, t in enumerate(tiles):
+                    src = z - pos_z[k]
+                    if not -0.5 <= src <= z_dim - 0.5:
+                        weights[k] = 1e-3
+                    planes.append(interpolate_volume_slice(t, src))
+                if tw_per_z_arr is not None:
+                    weights *= tw_per_z_arr[z]
+                if tile_weights is not None:
+                    weights *= np.asarray(tile_weights)
+                result[z], _ = assemble_tiles_stitch(
+                    planes,
+                    pos_xy,
+                    feather_fraction=feather_fraction,
+                    mode=mode,
+                    pyramid_levels=pyramid_levels,
+                    tile_weights=weights,
+                    device=device,
+                )
+            return result, geometric_coverage(pos_xy, h, w, out_h, out_w)
+        masks = [np.isfinite(t) for t in tiles]
+        tiles = [np.where(m, t, 0.0) for m, t in zip(masks, tiles, strict=True)]
     dev = torch.device(device)
     with torch.no_grad():
-        if mode == "multiband":
-            return _assemble_multiband_zyx(
+        if mode in {"multiband", "poisson"}:
+            assemble = _assemble_poisson_zyx if mode == "poisson" else _assemble_multiband_zyx
+            image, weight_map = assemble(
                 list(tiles),
                 pos_z,
                 pos_xy,
@@ -962,21 +1125,12 @@ def assemble_tiles_stitch(
                 device=dev,
                 tile_weights=tile_weights,
                 tile_weights_per_z=tw_per_z_arr,
+                masks=masks,
             )
-        if mode == "poisson":
-            return _assemble_poisson_zyx(
-                list(tiles),
-                pos_z,
-                pos_xy,
-                out_h,
-                out_w,
-                is_3d=is_3d,
-                feather_fraction=feather_fraction,
-                pyramid_levels=pyramid_levels,
-                device=dev,
-                tile_weights=tile_weights,
-                tile_weights_per_z=tw_per_z_arr,
-            )
+            if masks is not None:
+                # Per-plane missing data changes weights, never the stack's crop box.
+                weight_map = geometric_coverage(pos_xy, h, w, out_h, out_w)
+            return image, weight_map
 
         if mode == "feather":
             base_w = build_raised_cosine_weights(h, w, feather_fraction=feather_fraction, device=dev)
@@ -1035,13 +1189,13 @@ def assemble_tiles_stitch(
                 ix = int(np.floor(px))
                 fy = float(py - iy)
                 fx = float(px - ix)
-
-                if fy < 1e-4 and fx < 1e-4:
+                wk = base_w if masks is None else base_w * torch.as_tensor(masks[k], device=dev)
+                if fy < 1e-6 and fx < 1e-6:
                     y1 = min(iy + h, out_h)
                     x1 = min(ix + w, out_w)
                     sh = y1 - iy
                     sw = x1 - ix
-                    w_patch = base_w[:sh, :sw][None, :, :] * zw
+                    w_patch = wk[:sh, :sw][None, :, :] * zw
                     if z_start == 0:
                         geom_mask_2d[:, iy:y1, ix:x1] += 1.0
                     if mode == "overwrite":
@@ -1051,9 +1205,9 @@ def assemble_tiles_stitch(
                         acc_num[:, iy:y1, ix:x1] += t_zyx[:, :sh, :sw] * w_patch
                         acc_den[:, iy:y1, ix:x1] += w_patch
                 else:
-                    weighted_tile = t_zyx * (base_w[None, :, :] * zw)
+                    weighted_tile = t_zyx * (wk[None, :, :] * zw)
                     shifted_num, _ = _shift_subpixel_zyx(weighted_tile, fy, fx)
-                    shifted_den_2d, shifted_mask_2d = _shift_subpixel_zyx(base_w[None, :, :], fy, fx)
+                    shifted_den_2d, shifted_mask_2d = _shift_subpixel_zyx(wk[None, :, :], fy, fx)
                     y1 = min(iy + h + 1, out_h)
                     x1 = min(ix + w + 1, out_w)
                     sh = y1 - iy

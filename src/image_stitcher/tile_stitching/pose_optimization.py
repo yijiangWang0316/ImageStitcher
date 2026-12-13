@@ -133,7 +133,8 @@ def optimize_pose_graph(
     valid_mask = np.array([lk.valid for lk in links], dtype=bool)
     rbncc = np.array([lk.rbncc for lk in links], dtype=np.float64)
     # 边权重取 RBNCC 的平方，高相关纹理边主导全局坐标求解
-    base_meas_w = np.where(valid_mask, np.maximum(rbncc, 0.05) ** 2, 0.0)
+    reliability = np.array([0.05 if lk.ambiguous else 1.0 for lk in links])
+    base_meas_w = np.where(valid_mask, reliability * np.maximum(rbncc, 0.05) ** 2, 0.0)
 
     nom_xy = nom[:, 1:3] if is_3d else nom
     nom_d_xy = np.array([[lk.nominal_dy, lk.nominal_dx] for lk in links], dtype=np.float64)

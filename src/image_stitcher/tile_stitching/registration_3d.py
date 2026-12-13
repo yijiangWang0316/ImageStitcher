@@ -36,6 +36,7 @@ class PairRegistration:
     nominal_dz: float = 0.0
     shift_dz: float = 0.0
     psr: float = 0.0
+    ambiguous: bool = False
 
     @property
     def measured_dz(self) -> float:
@@ -109,10 +110,11 @@ def _extract_strip_features(
     py0, py1 = max(0, y0 - pad_ctx), min(h, y1 + pad_ctx)
     px0, px1 = max(0, x0 - pad_ctx), min(w, x1 + pad_ctx)
 
-    sub = torch.from_numpy(np.ascontiguousarray(vol_zyx[:, py0:py1, px0:px1])).to(
-        device=device, dtype=torch.float32
-    )
-
+    sub = torch.from_numpy(np.ascontiguousarray(vol_zyx[:, py0:py1, px0:px1])).to(device=device, dtype=torch.float32)
+    finite = torch.isfinite(sub)
+    if not finite.all():
+        fill = sub[finite].median() if finite.any() else 0.0
+        sub = torch.where(finite, sub, fill)
     # 根据显式模态策略决定是否转换至对数域（荧光线性化乘性暗角，明场线性化光密度；定量相位保持线性双极性）
     if get_modality_policy(modality).use_log_registration:
         flat = sub.reshape(-1)
@@ -241,7 +243,7 @@ def _compute_psr(score_map: torch.Tensor, pz: int, py: int, px: int) -> float:
     y0, y1 = max(0, py - 3), min(score_map.shape[1], py + 4)
     x0, x1 = max(0, px - 3), min(score_map.shape[2], px + 4)
     mask[z0:z1, y0:y1, x0:x1] = False
-    sidelobe = score_map[mask]
+    sidelobe = score_map[mask & (score_map > -1.5)]
     if sidelobe.numel() < 8:
         return 0.0
     s_mean = float(sidelobe.mean().item())
@@ -297,6 +299,7 @@ def _subpixel_refine_fixed_aperture(
     align_z: bool,
     noise_sigma: float,
     use_grad_hybrid: bool = True,
+    fixed: bool = False,
 ) -> tuple[float, float, float, float, int]:
     """在固定物理孔径内利用解析正交 Legendre 二次去趋势与解耦 RBNCC 将位移细化至 < 0.05 px。"""
     za, ha, wa = feat_a.shape
@@ -422,6 +425,8 @@ def _subpixel_refine_fixed_aperture(
 
     # 第 1 步：围绕粗配准种子点进行全分辨率局部整像素锁定
     cur_z, cur_y, cur_x = float(init_dz), float(init_dy), float(init_dx)
+    if fixed:
+        return cur_z, cur_y, cur_x, _eval_rbncc(cur_z, cur_y, cur_x, gated=True), n_pix
     loc_r = 2 if (z_ap <= 2 and n_pix <= 80000) else 1
     best_y, best_x, cur_score = cur_y, cur_x, -2.0
     for ddy in range(-loc_r, loc_r + 1):
@@ -495,6 +500,39 @@ def register_pair_3d_rbncc(
     device: str = "cpu",
 ) -> tuple[float, float, float, float, float, int, bool]:
     """估计相邻视野对 `(tile_i, tile_j)` 围绕标称步距的亚像素三维残差位移 `(shift_dz, shift_dy, shift_dx)`。"""
+    return _register_pair(
+        tile_i,
+        tile_j,
+        nominal_dy,
+        nominal_dx,
+        nominal_dz=nominal_dz,
+        modality=modality,
+        align_z=align_z,
+        max_shift_px=max_shift_px,
+        max_shift_z=max_shift_z,
+        min_overlap_px=min_overlap_px,
+        min_rbncc=min_rbncc,
+        min_psr=min_psr,
+        device=device,
+    )[:-1]
+
+
+def _register_pair(
+    tile_i,
+    tile_j,
+    nominal_dy,
+    nominal_dx,
+    *,
+    nominal_dz,
+    modality,
+    align_z,
+    max_shift_px,
+    max_shift_z,
+    min_overlap_px,
+    min_rbncc,
+    min_psr,
+    device,
+) -> tuple[float, float, float, float, float, int, bool, bool]:
     vi = _as_zyx_float32(tile_i)
     vj = _as_zyx_float32(tile_j)
     z_dim, h, w = vi.shape
@@ -507,7 +545,7 @@ def register_pair_3d_rbncc(
     ov_h = w1_y - w0_y
     ov_w = w1_x - w0_x
     if ov_h < min_overlap_px or ov_w < min_overlap_px:
-        return 0.0, 0.0, 0.0, 0.0, 0.0, 0, False
+        return 0.0, 0.0, 0.0, 0.0, 0.0, 0, False, False
 
     rad_xy = int(np.ceil(max_shift_px))
     rad_z = min(int(max_shift_z), max(0, (z_dim - 2) // 3)) if do_z else 0
@@ -576,7 +614,7 @@ def register_pair_3d_rbncc(
         tx0, tx1 = trim_left, ov_w - trim_right
         tz0, tz1 = rad_z, z_dim - rad_z
         if (ty1 - ty0) < 6 or (tx1 - tx0) < 6 or (tz1 - tz0) < 1:
-            return 0.0, 0.0, 0.0, 0.0, 0.0, 0, False
+            return 0.0, 0.0, 0.0, 0.0, 0.0, 0, False, False
 
         ds = 2 if max(ov_h, ov_w) >= 512 and min(ty1 - ty0, tx1 - tx0) >= 64 else 1
 
@@ -591,7 +629,7 @@ def register_pair_3d_rbncc(
             ty_c, sy_c = _prep_coarse(gya[tz0:tz1, ty0:ty1, tx0:tx1], gyb)
             tx_c, sx_c = _prep_coarse(gxa[tz0:tz1, ty0:ty1, tx0:tx1], gxb)
             if sy_c.shape[1] < ty_c.shape[1] or sy_c.shape[2] < ty_c.shape[2] or sy_c.shape[0] < ty_c.shape[0]:
-                return 0.0, 0.0, 0.0, 0.0, 0.0, 0, False
+                return 0.0, 0.0, 0.0, 0.0, 0.0, 0, False, False
             eps_c = float(ty_c.numel()) * float(max(0.5 * noise_sigma / ds, 1e-7)) ** 2
             ncc_map = 0.5 * (
                 _fft_exact_ncc_3d(sy_c, ty_c, eps_var=eps_c, align_z=do_z)
@@ -604,7 +642,7 @@ def register_pair_3d_rbncc(
                 or srch_c.shape[2] < tmpl_c.shape[2]
                 or srch_c.shape[0] < tmpl_c.shape[0]
             ):
-                return 0.0, 0.0, 0.0, 0.0, 0.0, 0, False
+                return 0.0, 0.0, 0.0, 0.0, 0.0, 0, False, False
             eps_c = float(tmpl_c.numel()) * float(max(1.0 * noise_sigma / ds, 1e-7)) ** 2
             ncc_map = _fft_exact_ncc_3d(srch_c, tmpl_c, eps_var=eps_c, align_z=do_z)
 
@@ -637,7 +675,7 @@ def register_pair_3d_rbncc(
             rem = flat_idx % (oy * ox)
             py = rem // ox
             px = rem % ox
-            psr = _compute_psr(masked_map.clamp(min=-1.0), pz, py, px)
+            psr = _compute_psr(masked_map, pz, py, px)
             if k_seed == 0:
                 top_psr = psr
             r_dz = float(tz0 - pz) if do_z else float(nominal_dz)
@@ -696,8 +734,7 @@ def register_pair_3d_rbncc(
         unique_seeds: list[tuple[float, float, float, float]] = []
         for s_item in seeds:
             if all(
-                abs(s_item[0] - u[0]) > 0.75 or np.hypot(s_item[1] - u[1], s_item[2] - u[2]) > 1.5
-                for u in unique_seeds
+                abs(s_item[0] - u[0]) > 0.75 or np.hypot(s_item[1] - u[1], s_item[2] - u[2]) > 1.5 for u in unique_seeds
             ):
                 unique_seeds.append(s_item)
 
@@ -706,15 +743,17 @@ def register_pair_3d_rbncc(
         rf_a = doga if use_dog_refine else fa
         rf_b = dogb if use_dog_refine else fb
 
-        best_dz = float(nominal_dz)
-        best_dy = float(nominal_dy)
-        best_dx = float(nominal_dx)
-        best_rbncc = -1.0
-        best_area = 0
-        max_refine_seeds = 2 if (z_dim >= 3 and not narrow_overlap) else 4
-        for s_idx, (r_dz, r_dy, r_dx, _) in enumerate(unique_seeds[:max_refine_seeds]):
-            if s_idx >= 1 and best_rbncc >= 0.85:
-                break
+        # 独立峰和标称候选必须共同竞争，周期样本的第一个极大值可能相差多个周期。
+        candidates = []
+        limit = 3 if (z_dim >= 3 and not narrow_overlap) else 5
+        selected = unique_seeds[:limit]
+        if seeds[-1] in unique_seeds and seeds[-1] not in selected:
+            selected.append(seeds[-1])
+        # With poor peak separation include the stage hypothesis itself. A
+        # local search from zero can wander up the same broad lobe.
+        if top_psr < 3.5:
+            selected.append(seeds[-1])
+        for idx, (r_dz, r_dy, r_dx, _) in enumerate(selected):
             if np.hypot(r_dy - nominal_dy, r_dx - nominal_dx) > max_shift_px + ds:
                 continue
             ref_z, ref_y, ref_x, score, area = _subpixel_refine_fixed_aperture(
@@ -734,11 +773,29 @@ def register_pair_3d_rbncc(
                 align_z=do_z,
                 noise_sigma=noise_sigma,
                 use_grad_hybrid=(not use_dog_refine),
+                fixed=top_psr < 3.5 and idx == len(selected) - 1,
             )
-            if score > best_rbncc and np.hypot(ref_y - nominal_dy, ref_x - nominal_dx) <= max_shift_px + 0.5:
-                best_rbncc = score
-                best_dz, best_dy, best_dx = ref_z, ref_y, ref_x
-                best_area = area
+            distance = np.hypot(ref_y - nominal_dy, ref_x - nominal_dx)
+            if area > 0 and np.isfinite(score) and score > 0 and distance <= max_shift_px + 0.5:
+                candidates.append((score, float(np.hypot(distance, ref_z - nominal_dz)), ref_z, ref_y, ref_x, area))
+
+        if not candidates:
+            return 0.0, 0.0, 0.0, 0.0, top_psr, 0, False, False
+        best = max(candidates, key=lambda c: c[0])
+        # Do not count two optimizers on the same broad lobe as two peaks.
+        # Use the same spatial exclusion radius as the coarse peak search.
+        rivals = [
+            c
+            for c in candidates
+            if c[0] >= 0.92 * best[0] and (np.hypot(c[3] - best[3], c[4] - best[4]) > 3 or abs(c[2] - best[2]) > 1.5)
+        ]
+        ambiguous = bool(rivals or top_psr < 3.5)
+        if ambiguous:
+            best = min((c for c in candidates if c[0] >= 0.92 * best[0]), key=lambda c: c[1])
+        elif candidates[0][0] >= 0.995 * best[0]:
+            # Within one peak keep the FFT seed's aperture for numerical ties.
+            best = candidates[0]
+        best_rbncc, _, best_dz, best_dy, best_dx, best_area = best
 
     shift_dz = float(best_dz - nominal_dz) if do_z else 0.0
     shift_dy = float(best_dy - nominal_dy)
@@ -747,13 +804,15 @@ def register_pair_3d_rbncc(
         np.hypot(shift_dy, shift_dx) <= max_shift_px and (not do_z or abs(shift_dz) <= max_shift_z + 0.5)
     )
     # RBNCC 与峰旁瓣比（PSR）联合双门控，自动过滤纯黑背景区与失配伪峰
-    accepted_score = bool(
-        best_rbncc >= min_rbncc or (best_rbncc >= max(0.05, 0.35 * min_rbncc) and top_psr >= min_psr)
+    # PSR 进入所有候选的接受判据。低 PSR 只能提供弱约束，不能凭高相关绕过检查。
+    confidence = min(1.0, top_psr / max(min_psr, 1e-6)) if min_psr > 0 else 1.0
+    accepted_score = best_rbncc * confidence >= min_rbncc or (
+        top_psr >= min_psr and best_rbncc >= max(0.05, 0.35 * min_rbncc)
     )
     valid = bool(within_bounds and accepted_score and best_area > 0)
     if not valid:
-        return 0.0, 0.0, 0.0, float(max(best_rbncc, 0.0)), float(top_psr), int(best_area), False
-    return shift_dz, shift_dy, shift_dx, float(np.clip(best_rbncc, 0.0, 1.0)), float(top_psr), int(best_area), True
+        return 0.0, 0.0, 0.0, float(max(best_rbncc, 0.0)), top_psr, int(best_area), False, ambiguous
+    return shift_dz, shift_dy, shift_dx, float(np.clip(best_rbncc, 0.0, 1.0)), top_psr, int(best_area), True, ambiguous
 
 
 def _coarse_pair_ncc_score(
@@ -1009,6 +1068,39 @@ def resolve_auto_scan_order(
     return best_order, best_xy, info
 
 
+def nominal_overlap_links(
+    positions: np.ndarray,
+    tile_hw: tuple[int, int],
+    min_overlap_px: int,
+) -> list[PairRegistration]:
+    """Known geometry for photometry. Zero RBNCC means no correlation was measured."""
+    h, w = tile_hw
+    links = []
+    min_area = max(min_overlap_px**2, int(0.05 * h * w))
+    for i in range(len(positions)):
+        for j in range(i + 1, len(positions)):
+            delta = positions[j] - positions[i]
+            dy, dx = map(float, delta[-2:])
+            oh, ow = h - abs(dy), w - abs(dx)
+            if min(oh, ow) < min_overlap_px or oh * ow < min_area:
+                continue
+            links.append(
+                PairRegistration(
+                    i=i,
+                    j=j,
+                    nominal_dy=dy,
+                    nominal_dx=dx,
+                    nominal_dz=float(delta[0]) if len(delta) == 3 else 0.0,
+                    shift_dy=0.0,
+                    shift_dx=0.0,
+                    rbncc=0.0,
+                    valid=True,
+                    overlap_area=int(oh * ow),
+                )
+            )
+    return links
+
+
 def register_overlapping_tiles(
     tiles: list[np.ndarray] | np.ndarray,
     nominal_positions: np.ndarray,
@@ -1029,51 +1121,41 @@ def register_overlapping_tiles(
     if pos.ndim != 2 or pos.shape[0] != n_tiles or pos.shape[1] not in (2, 3):
         raise ValueError(f"nominal_positions 形状必须为 ({n_tiles}, 2) 或 ({n_tiles}, 3)，当前为 {pos.shape}")
 
-    has_z_col = pos.shape[1] == 3
     z_dim, h, w = vols[0].shape
-    min_area = max(min_overlap_px * min_overlap_px, int(0.05 * h * w))
-
     links: list[PairRegistration] = []
-    for i in range(n_tiles):
-        for j in range(i + 1, n_tiles):
-            nom_dz = float(pos[j, 0] - pos[i, 0]) if has_z_col else 0.0
-            nom_dy = float(pos[j, 1] - pos[i, 1]) if has_z_col else float(pos[j, 0] - pos[i, 0])
-            nom_dx = float(pos[j, 2] - pos[i, 2]) if has_z_col else float(pos[j, 1] - pos[i, 1])
-
-            ov_h = min(h, h + nom_dy) - max(0.0, nom_dy)
-            ov_w = min(w, w + nom_dx) - max(0.0, nom_dx)
-            if ov_h < min_overlap_px or ov_w < min_overlap_px or (ov_h * ov_w) < min_area:
-                continue
-
-            s_dz, s_dy, s_dx, ncc, psr, area, valid = register_pair_3d_rbncc(
-                vols[i],
-                vols[j],
-                nom_dy,
-                nom_dx,
+    for pair in nominal_overlap_links(pos, (h, w), min_overlap_px):
+        i, j = pair.i, pair.j
+        nom_dz, nom_dy, nom_dx = pair.nominal_dz, pair.nominal_dy, pair.nominal_dx
+        s_dz, s_dy, s_dx, ncc, psr, area, valid, ambiguous = _register_pair(
+            vols[i],
+            vols[j],
+            nom_dy,
+            nom_dx,
+            nominal_dz=nom_dz,
+            modality=modality,
+            align_z=(align_z and z_dim >= 3),
+            max_shift_px=max_shift_px,
+            max_shift_z=max_shift_z,
+            min_overlap_px=min_overlap_px,
+            min_rbncc=min_rbncc,
+            min_psr=min_psr,
+            device=device,
+        )
+        links.append(
+            PairRegistration(
+                i=i,
+                j=j,
                 nominal_dz=nom_dz,
-                modality=modality,
-                align_z=(align_z and z_dim >= 3),
-                max_shift_px=max_shift_px,
-                max_shift_z=max_shift_z,
-                min_overlap_px=min_overlap_px,
-                min_rbncc=min_rbncc,
-                min_psr=min_psr,
-                device=device,
+                nominal_dy=nom_dy,
+                nominal_dx=nom_dx,
+                shift_dz=s_dz,
+                shift_dy=s_dy,
+                shift_dx=s_dx,
+                rbncc=ncc,
+                psr=psr,
+                overlap_area=area,
+                valid=valid,
+                ambiguous=ambiguous,
             )
-            links.append(
-                PairRegistration(
-                    i=i,
-                    j=j,
-                    nominal_dz=nom_dz,
-                    nominal_dy=nom_dy,
-                    nominal_dx=nom_dx,
-                    shift_dz=s_dz,
-                    shift_dy=s_dy,
-                    shift_dx=s_dx,
-                    rbncc=ncc,
-                    psr=psr,
-                    overlap_area=area,
-                    valid=valid,
-                )
-            )
+        )
     return links

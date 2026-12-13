@@ -7,7 +7,7 @@
 
 本模块严格复用 `tile_stitching` 的同一套核心物理算法（阶段 0 ~ 阶段 5 零重复实现），仅改变数据流调度：
 1. **自适应在焦块选层**：先快速抽样扫描全栈清晰度，若粗抽样无显著峰则自动加密补扫，
-   确保哪怕 64 层共聚焦只有单层在焦也不会漏检；
+   在粗采样间隙补测中点，避免无峰时额外遍历整栈；
 2. **单副本在焦块高精度标定**：仅把该在焦块载入内存（并就地替换平场副本省去双倍内存），
    运行阶段 0（模态识别与带全分辨率兜底的扫描拓扑判别）、阶段 1~3（3D RBNCC 配准与 Huber 位姿平差）
    和阶段 3.5（Z 对齐重叠区精修）；
@@ -23,6 +23,7 @@ import os
 import time
 from collections import deque
 from collections.abc import Callable, Sequence
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -32,9 +33,16 @@ import numpy as np
 import tifffile
 import torch
 
+from .axial_correction import (
+    anchor_indices,
+    axial_geometry,
+    estimate_axial_bowl,
+    phase_planes,
+    photometry_indices,
+    pose_radius_px,
+)
 from .flatfield_correction import (
     apply_vignetting_correction,
-    estimate_additive_bowl_from_overlaps,
     estimate_vignetting,
     estimate_vignetting_from_overlaps,
 )
@@ -42,7 +50,10 @@ from .grid_layout import (
     SUPPORTED_SCAN_ORDERS,
     build_nominal_grid_positions,
     cast_to_target_dtype,
+    geometric_coverage,
     infer_grid_shape,
+    interpolate_finite,
+    interpolate_volume_slice,
     largest_inscribed_valid_bbox,
 )
 from .modality import (
@@ -51,15 +62,20 @@ from .modality import (
     detect_imaging_modality,
     get_modality_policy,
     resolve_blend_mode,
+    resolve_uncertain_modality,
 )
 from .periodic_dewrap import (
     PeriodicRieszDewrapPlan,
     aggregate_per_slice_riesz_diagnostics,
-    evaluate_slice_periodic_riesz,
 )
-from .photometry_equalizer import PhotometryResult, apply_photometry, equalize_photometry
+from .photometry_equalizer import PhotometryResult, apply_photometry, equalize_photometry, smooth_offsets
 from .pose_optimization import optimize_pose_graph
-from .registration_3d import PairRegistration, register_overlapping_tiles, resolve_auto_scan_order
+from .registration_3d import (
+    PairRegistration,
+    nominal_overlap_links,
+    register_overlapping_tiles,
+    resolve_auto_scan_order,
+)
 from .seam_blending import assemble_tiles_stitch
 
 # 超过 3.0 GB 的输出自动启用 BigTIFF（标准 TIFF 协议上限为 4 GB）
@@ -294,6 +310,21 @@ class _SingleTileZAccessor:
             self._tf = None
 
 
+@contextmanager
+def _calibration_reader(path: Path, depth: int, resident: dict[Path, np.ndarray]):
+    """Retain only volumes which tifffile cannot decode one Z plane at a time."""
+    if path in resident:
+        yield resident[path].__getitem__
+        return
+    acc = _SingleTileZAccessor(path, depth)
+    try:
+        yield acc.read_plane_raw
+        if acc._decoded_vol is not None:
+            resident[path] = acc._decoded_vol
+    finally:
+        acc.close()
+
+
 class LazyZTileReader:
     """带受控滑动缓存的 3D TIFF 惰性切片读取器。
 
@@ -365,7 +396,7 @@ class LazyZTileReader:
         if wz < 1e-4 or z1 == z0:
             return s0, in_bounds
         s1 = self.get_slice(tile_idx, z1)
-        return ((1.0 - wz) * s0 + wz * s1).astype(np.float32), in_bounds
+        return interpolate_finite(s0, s1, wz), in_bounds
 
     def close(self) -> None:
         """立即释放所有文件句柄、内存映射与切片缓存。"""
@@ -393,6 +424,18 @@ def _plane_focus_score(plane: np.ndarray, border_crop_px: int, target_dim: int =
     gy = float(np.mean(fin_y)) if fin_y.size > 0 else 0.0
     gx = float(np.mean(fin_x)) if fin_x.size > 0 else 0.0
     return gy + gx
+
+
+def focus_anchor_in_slab(slabs: Sequence[np.ndarray]) -> int:
+    """Find the sharp plane inside the loaded registration slab, without any I/O."""
+    depth = len(slabs[0])
+    scores = np.median(
+        [[_plane_focus_score(plane, 0) for plane in tile] for tile in slabs],
+        axis=0,
+    )
+    if scores.max() <= 1.05 * np.median(scores):
+        return depth // 2
+    return int(np.argmax(scores))
 
 
 def _select_focus_slab_generic(
@@ -432,20 +475,27 @@ def _select_focus_slab_generic(
 
     agg_coarse, has_coarse_peak = _aggregate_and_check(raw_curves)
     if has_coarse_peak:
-        full_scores = np.interp(
-            np.arange(z_dim, dtype=np.float64), np.asarray(sample_zs, dtype=np.float64), agg_coarse
-        )
+        full_scores = np.interp(np.arange(z_dim, dtype=np.float64), np.asarray(sample_zs, dtype=np.float64), agg_coarse)
     else:
-        # 粗抽样未发现峰（可能是单层稀疏共聚焦落在抽样缝隙里）：加密补扫全部 Z 层（至多 3 个代表视野）
-        dense_tids = sample_tile_ids[: min(3, len(sample_tile_ids))]
-        all_zs = list(range(int(z_dim)))
-        dense_curves = np.zeros((len(dense_tids), z_dim), dtype=np.float64)
-        for t_pos, tid in enumerate(dense_tids):
-            dense_curves[t_pos] = read_score_batch(tid, all_zs, 128)
-        agg_dense, has_dense_peak = _aggregate_and_check(dense_curves)
+        # 粗抽样未发现峰（如 64 层共聚焦只有单个孤立焦层落在抽样缝隙中）：
+        # 对单个居中代表视野补扫全部未采样 Z 层，确保任意 Z=0..z_dim-1 绝不漏检，且仅增加最多 z_dim - 16 页 I/O。
+        sample_set = set(sample_zs)
+        extra = [z for z in range(int(z_dim)) if z not in sample_set]
+        if not extra:
+            mid_start = (z_dim - win) // 2
+            return mid_start, mid_start + win, True
+        rep_pos = len(sample_tile_ids) // 2
+        rep_tid = sample_tile_ids[rep_pos]
+        extra_scores = read_score_batch(rep_tid, extra, 128)
+        full_rep = np.empty(int(z_dim), dtype=np.float64)
+        for z_i, val in zip(sample_zs, raw_curves[rep_pos], strict=True):
+            full_rep[z_i] = val
+        for z_i, val in zip(extra, extra_scores, strict=True):
+            full_rep[z_i] = val
+        agg_dense, has_dense_peak = _aggregate_and_check(full_rep[None, :])
         if not has_dense_peak:
             mid_start = (z_dim - win) // 2
-            return int(mid_start), int(mid_start + win), True
+            return mid_start, mid_start + win, True
         full_scores = agg_dense
 
     cumsum = np.concatenate([[0.0], np.cumsum(full_scores)])
@@ -478,19 +528,19 @@ def _select_focus_z_slab_with_info(
     z_dim: int,
     border_crop_px: int = 0,
     max_reg_slices: int = 11,
+    resident: dict[Path, np.ndarray] | None = None,
 ) -> tuple[int, int, bool]:
     """自适应定位最在焦连续 Z 块，返回 `(z_start, z_end, used_uniform_fallback)`。"""
     paths = [Path(p) for p in tile_paths]
+    if resident is None:
+        resident = {}
 
     def _score_disk(tid: int, zs: Sequence[int], target_dim: int) -> np.ndarray:
-        acc = _SingleTileZAccessor(paths[tid], z_dim)
-        try:
+        with _calibration_reader(paths[tid], z_dim, resident) as read:
             return np.array(
-                [_plane_focus_score(acc.read_plane_raw(int(z)), border_crop_px, target_dim) for z in zs],
+                [_plane_focus_score(read(int(z)), border_crop_px, target_dim) for z in zs],
                 dtype=np.float64,
             )
-        finally:
-            acc.close()
 
     return _select_focus_slab_generic(len(paths), int(z_dim), _score_disk, max_reg_slices=max_reg_slices)
 
@@ -537,26 +587,6 @@ def connected_component_sizes(n_nodes: int, links: Sequence[PairRegistration]) -
         sizes.append(cnt)
     return sorted(sizes, reverse=True)
 
-
-def _compute_conservative_valid_bbox(
-    pos_xy_shifted: np.ndarray,
-    ht: int,
-    wt: int,
-    out_h: int,
-    out_w: int,
-) -> tuple[int, int, int, int]:
-    """在逐层写盘前，根据求解后的二维坐标预计算 100% 满覆盖的最大内接矩形。"""
-    cov = np.zeros((out_h, out_w), dtype=bool)
-    for k in range(pos_xy_shifted.shape[0]):
-        py = float(pos_xy_shifted[k, 0])
-        px = float(pos_xy_shifted[k, 1])
-        iy0 = max(0, int(np.ceil(py)))
-        ix0 = max(0, int(np.ceil(px)))
-        iy1 = min(out_h, int(np.floor(py)) + ht)
-        ix1 = min(out_w, int(np.floor(px)) + wt)
-        if iy1 > iy0 and ix1 > ix0:
-            cov[iy0:iy1, ix0:ix1] = True
-    return largest_inscribed_valid_bbox(cov)
 
 
 def _downsample_for_preview(plane_2d: np.ndarray, max_side: int = 2048) -> np.ndarray:
@@ -747,26 +777,33 @@ def run_streaming_3d_stitching(
     tile_hw = (ht, wt)
 
     # 步骤 1：自适应定位最清晰在焦 Z 块（粗扫无峰时自动加密补扫），仅将该块载入内存
+    resident: dict[Path, np.ndarray] = {}
     reg_z_start, reg_z_end, focus_uniform_fallback = _select_focus_z_slab_with_info(
-        paths, z_dim=z_dim, border_crop_px=crop, max_reg_slices=max_reg_slices
+        paths, z_dim=z_dim, border_crop_px=crop, max_reg_slices=max_reg_slices, resident=resident
     )
     slab_depth = reg_z_end - reg_z_start
     _emit(f"正在加载在焦配准块 z={reg_z_start}..{reg_z_end - 1}（共 {slab_depth}/{z_dim} 层，{n_tiles} 个视野）...")
 
     t_load0 = time.perf_counter()
     slab_tiles: list[np.ndarray] = []
+    # For short stacks every page is already in the registration slab.
+    # Reuse those raw samples for the anchors and fusion, including the rim.
+    reuse_slab = slab_depth == z_dim
     for p in paths:
-        acc = _SingleTileZAccessor(p, z_dim)
-        try:
-            pages = []
-            for z in range(reg_z_start, reg_z_end):
-                plane = acc.read_plane_raw(z)
-                if crop > 0:
-                    plane = plane[crop:-crop, crop:-crop]
-                pages.append(np.array(plane, dtype=orig_dtype, copy=True))
-            slab_tiles.append(np.stack(pages, axis=0))
-        finally:
-            acc.close()
+        if p in resident:
+            sample = resident[p][reg_z_start:reg_z_end]
+            slab_tiles.append(sample[:, crop:-crop, crop:-crop] if crop else sample)
+            continue
+        with _calibration_reader(p, z_dim, resident) as read:
+            hw = (raw_h, raw_w) if reuse_slab else tile_hw
+            slab = np.empty((slab_depth, *hw), dtype=orig_dtype)
+            for index, z in enumerate(range(reg_z_start, reg_z_end)):
+                plane = read(z)
+                slab[index] = plane[crop:-crop, crop:-crop] if crop and not reuse_slab else plane
+        if reuse_slab:
+            resident[p] = slab
+        slab_tiles.append(slab[:, crop:-crop, crop:-crop] if crop and reuse_slab else slab)
+        del slab, plane
     t_load_slab = time.perf_counter() - t_load0
 
     # 阶段 0b：自动判别成像模态并记录中位数用于 RI 物理标尺校验
@@ -777,7 +814,6 @@ def run_streaming_3d_stitching(
         resolved_modality = modality
         _, mod_stats = detect_imaging_modality(slab_tiles)
         slab_p50 = float(mod_stats.get("p50", 0.0))
-    modality_policy = get_modality_policy(resolved_modality)
 
     # 阶段 0c：解析扫描网格、物理步距与扫描拓扑顺序（低分/平局自动全分辨率复核）
     topology_check: dict[str, Any] = {"requested_scan_order": scan_order}
@@ -812,9 +848,7 @@ def run_streaming_3d_stitching(
                 resolved_grid, tile_hw, overlap=overlap, scan_order=resolved_scan_order, step_hw=eff_step_hw
             )
             topology_check["resolved_scan_order"] = resolved_scan_order
-        nominal_pos = (
-            np.column_stack([np.zeros(n_tiles, dtype=np.float64), nominal_xy]) if align_z else nominal_xy
-        )
+        nominal_pos = np.column_stack([np.zeros(n_tiles, dtype=np.float64), nominal_xy]) if align_z else nominal_xy
     else:
         pos_in = np.asarray(positions, dtype=np.float64)
         if pos_in.ndim != 2 or pos_in.shape[0] != n_tiles or pos_in.shape[1] not in (2, 3):
@@ -828,8 +862,22 @@ def run_streaming_3d_stitching(
         resolved_max_shift = float(32.0 if max_shift_px is None else max_shift_px)
         topology_check["resolved_scan_order"] = "explicit_positions"
 
+    requested_blend_mode = blend_mode
+    if modality == "auto" and mod_stats.get("confidence") == "low":
+        resolved_modality = resolve_uncertain_modality(slab_tiles, nominal_pos, resolved_modality, mod_stats)
+        if vignetting_mode == "auto":
+            vignetting_mode = "none"
+        if photometry_mode == "auto":
+            equalize_exposure = False
+        if blend_mode == "auto":
+            blend_mode = "overlap_cosine"
+    modality_policy = get_modality_policy(resolved_modality)
+
     # 阶段 1：在焦块均值初平场/初碗面校正，并逐视野替换以消除两份配准块同时驻留内存的峰值翻倍
     t_reg0 = time.perf_counter()
+    focus = (reg_z_start + reg_z_end) // 2
+    if resolved_modality == MODALITY_QUANTITATIVE_PHASE:
+        focus = reg_z_start + focus_anchor_in_slab(slab_tiles)
     slab_means = [np.mean(t, axis=0, dtype=np.float32) for t in slab_tiles]
     vig_profile = estimate_vignetting(
         slab_means,
@@ -842,8 +890,9 @@ def run_streaming_3d_stitching(
         dark_field=dark_field,
     )
     del slab_means
-    for k in range(n_tiles):
-        slab_tiles[k] = apply_vignetting_correction(slab_tiles[k], vig_profile)
+    if register:
+        for k in range(n_tiles):
+            slab_tiles[k] = apply_vignetting_correction(slab_tiles[k], vig_profile)
 
     # 阶段 2 & 3：3D RBNCC 相邻配准与多尺度 Huber 位姿图全局平差
     _emit(f"正在执行 3D 亚像素配准与全局位姿平差（模态：{modality_policy.label}，顺序：{resolved_scan_order}）...")
@@ -875,24 +924,12 @@ def run_streaming_3d_stitching(
         pose_diag = pose.diagnostics
     else:
         links = (
-            register_overlapping_tiles(
-                slab_tiles,
-                nominal_pos,
-                modality=resolved_modality,
-                align_z=False,
-                max_shift_px=resolved_max_shift,
-                min_overlap_px=min_overlap_px,
-                min_rbncc=min_rbncc,
-                min_psr=min_psr,
-                device=device,
-            )
-            if (equalize_exposure and n_tiles > 1)
-            else []
+            nominal_overlap_links(nominal_pos, tile_hw, min_overlap_px) if (equalize_exposure and n_tiles > 1) else []
         )
         opt_positions = nominal_pos.copy()
         loop_rms = loop_rms_xy = loop_rms_z = 0.0
         clipped_links = 0
-        pose_diag = {"num_links": len(links), "valid_links": sum(1 for lk in links if lk.valid)}
+        pose_diag = {"num_links": len(links), "valid_links": len(links), "source": "nominal_geometry"}
 
     # 配准完成后立刻释放配准块，将峰值主内存压到最低
     slab_tiles.clear()
@@ -903,41 +940,32 @@ def run_streaming_3d_stitching(
     valid_links = [lk for lk in links if lk.valid]
     comp_sizes = connected_component_sizes(n_tiles, links)
 
-    if align_z and opt_positions.shape[1] == 3:
-        pos_z_centered = opt_positions[:, 0] - float(np.median(opt_positions[:, 0]))
-        pos_xy_raw = opt_positions[:, 1:3]
-    else:
-        pos_z_centered = np.zeros(n_tiles, dtype=np.float64)
-        pos_xy_raw = opt_positions[:, 1:3] if opt_positions.shape[1] == 3 else opt_positions
+    source_z, valid_z = axial_geometry(opt_positions, z_dim)
+    pos_xy_raw = opt_positions[:, -2:]
 
     pos_xy_shifted = pos_xy_raw - np.min(pos_xy_raw, axis=0)
     out_h = int(np.ceil(np.max(pos_xy_shifted[:, 0]) + ht))
     out_w = int(np.ceil(np.max(pos_xy_shifted[:, 1]) + wt))
     if crop_to_valid:
-        y0, y1, x0, x1 = _compute_conservative_valid_bbox(pos_xy_shifted, ht, wt, out_h, out_w)
+        covered = geometric_coverage(pos_xy_shifted, ht, wt, out_h, out_w) > 1e-6
+        y0, y1, x0, x1 = largest_inscribed_valid_bbox(covered)
+        del covered
     else:
         y0, y1, x0, x1 = 0, out_h, 0, out_w
     valid_bbox = (int(y0), int(y1), int(x0), int(x1))
     out_crop_h, out_crop_w = int(y1 - y0), int(x1 - x0)
 
-    # 阶段 3.5：在焦块中央最多 5 层按 Z 位姿对齐，低内存完成样本无关重叠区精修
-    # - 定量相位模态（已知显式坐标或有效配准边 >= 2）对每层独立执行逐轴 2D Riesz 门控，
-    #   避免反号卷绕在 Z 均值上互相抵消；重叠区碗面精修与去卷绕启用状态彻底解耦。
-    # - 其它模态直接裁边读取均值平面，零额外开销。
-    n_avg = min(5, slab_depth)
-    mid_start = reg_z_start + (slab_depth - n_avg) // 2
+    # 稀疏采样标定，正式融合按 Z 单遍读取。
     can_refine_phase = bool(
         resolved_modality == MODALITY_QUANTITATIVE_PHASE
         and vig_profile.correction_kind == "additive"
         and flat_field is None
         and vignetting_mode != "none"
         and n_tiles >= 2
-        and ((register and len(valid_links) >= 2) or (not register and positions is not None))
+        and ((register and len(valid_links) >= min(2, n_tiles - 1)) or (not register and positions is not None))
     )
     shared_riesz_plan: PeriodicRieszDewrapPlan | None = (
-        PeriodicRieszDewrapPlan(raw_h, raw_w, device=device)
-        if (can_refine_phase and min(raw_h, raw_w) >= 64)
-        else None
+        PeriodicRieszDewrapPlan(raw_h, raw_w, device=device) if (can_refine_phase and min(raw_h, raw_w) >= 64) else None
     )
     riesz_diag: dict[str, Any] = (
         {"enabled": False, "scope": "per_z_slice", "active_axes_tb_lr": [False, False], "reason": "tile_too_small"}
@@ -945,57 +973,93 @@ def run_streaming_3d_stitching(
         else {"enabled": False, "active_axes_tb_lr": [False, False], "reason": "not_applicable"}
     )
 
-    z_aligned_means: list[np.ndarray] = [np.zeros((ht, wt), dtype=np.float32) for _ in range(n_tiles)]
-    if shared_riesz_plan is not None:
-        with LazyZTileReader(paths, z_dim=z_dim, border_crop_px=0, cache_slices=2) as s35_reader:
-            for z_out in range(mid_start, mid_start + n_avg):
-                raw_z: list[np.ndarray] = []
-                for k in range(n_tiles):
-                    if align_z:
-                        plane_k, _ = s35_reader.get_interpolated_slice(k, float(z_out) - float(pos_z_centered[k]))
-                    else:
-                        plane_k = s35_reader.get_slice(k, z_out)
-                    raw_z.append(plane_k)
-                use_tb, use_lr, cleaned_c, _ = evaluate_slice_periodic_riesz(
-                    raw_z, opt_positions, border_crop_px=crop, plan=shared_riesz_plan
-                )
-                if (use_tb or use_lr) and cleaned_c is not None:
-                    for k in range(n_tiles):
-                        z_aligned_means[k] += cleaned_c[k]
-                else:
-                    for k in range(n_tiles):
-                        z_aligned_means[k] += raw_z[k][crop:-crop, crop:-crop] if crop > 0 else raw_z[k]
-    else:
-        with LazyZTileReader(paths, z_dim=z_dim, border_crop_px=crop, cache_slices=2) as s35_reader:
-            for z_out in range(mid_start, mid_start + n_avg):
-                for k in range(n_tiles):
-                    if align_z:
-                        plane_k, _ = s35_reader.get_interpolated_slice(k, float(z_out) - float(pos_z_centered[k]))
-                    else:
-                        plane_k = s35_reader.get_slice(k, z_out)
-                    z_aligned_means[k] += plane_k
-    for k in range(n_tiles):
-        z_aligned_means[k] /= float(n_avg)
+    reader_crop = 0 if can_refine_phase else crop
 
+    def _open_reader():
+        if all(p in resident for p in paths):
+            return nullcontext(None)
+        return LazyZTileReader(paths, z_dim=z_dim, border_crop_px=reader_crop, cache_slices=2)
+
+    def _aligned_planes(reader: LazyZTileReader | None, z: int) -> tuple[list[np.ndarray], dict]:
+        raw = []
+        for k, path in enumerate(paths):
+            if path in resident:
+                plane = interpolate_volume_slice(resident[path], source_z[z, k])
+                raw.append(plane[crop:-crop, crop:-crop] if reader_crop else plane)
+            else:
+                assert reader is not None
+                raw.append(reader.get_interpolated_slice(k, source_z[z, k])[0])
+        if can_refine_phase:
+            return phase_planes(raw, opt_positions, valid_z[z], crop, shared_riesz_plan)
+        return raw, {}
+
+    model = None
     is_sparse_bg = bool(vig_profile.diagnostics.get("sparse_dark_bg", False))
-    if flat_field is None and vignetting_mode != "none":
-        if register and len(valid_links) >= 2 and resolved_modality == MODALITY_FLUORESCENCE:
+    refine_fluor = (
+        flat_field is None
+        and vignetting_mode != "none"
+        and register
+        and len(valid_links) >= 2
+        and resolved_modality == MODALITY_FLUORESCENCE
+    )
+    global_phot = (
+        equalize_exposure
+        and photometry_mode != "none"
+        and (resolved_modality != MODALITY_QUANTITATIVE_PHASE or photometry_mode in {"additive", "multiplicative"})
+    )
+    if not can_refine_phase:
+        focus = z_dim // 2
+    if can_refine_phase or photometry_mode == "additive":
+        candidates = anchor_indices(z_dim, focus)
+    else:
+        n_avg = min(5, slab_depth)
+        mid_start = reg_z_start + (slab_depth - n_avg) // 2
+        candidates = np.arange(mid_start, mid_start + n_avg)
+    sample_z = photometry_indices(candidates, valid_z)
+    observed = valid_z[sample_z].all(axis=0)
+    z_aligned_means = []
+    if global_phot or refine_fluor:
+        z_aligned_means = [np.zeros(tile_hw, dtype=np.float32) for _ in paths]
+
+    if can_refine_phase or z_aligned_means:
+        with _open_reader() as s35_reader:
+
+            def _read_anchor(z: int) -> list[np.ndarray]:
+                planes, _ = _aligned_planes(s35_reader, z)
+                if z_aligned_means and z in sample_z:
+                    for k in np.flatnonzero(observed):
+                        z_aligned_means[k] += planes[k]
+                return planes
+
+            if can_refine_phase:
+                model, vig_profile = estimate_axial_bowl(
+                    _read_anchor,
+                    opt_positions,
+                    valid_z,
+                    focus,
+                    pose_radius_px(register, loop_rms_xy, links),
+                    shading_normalization,
+                )
+            else:
+                for z in sample_z:
+                    _read_anchor(int(z))
+        for plane in z_aligned_means:
+            plane /= len(sample_z)
+        if model is not None and z_aligned_means:
+            for z in sample_z:
+                background = model.at(int(z)) / len(sample_z)
+                for k in np.flatnonzero(observed):
+                    z_aligned_means[k] -= background
+        if refine_fluor and np.count_nonzero(observed) >= 2:
             vig_profile = estimate_vignetting_from_overlaps(
-                z_aligned_means,
-                opt_positions,
+                [z_aligned_means[k] for k in np.flatnonzero(observed)],
+                opt_positions[observed],
                 dark_offset=vig_profile.dark_offset,
                 mode=vig_profile.mode,
                 modality=resolved_modality,
                 normalization=shading_normalization,
                 bounds=shading_bounds,
-                include_linear_tilt=(not is_sparse_bg),
-            )
-        elif can_refine_phase:
-            vig_profile = estimate_additive_bowl_from_overlaps(
-                z_aligned_means,
-                opt_positions,
-                modality=resolved_modality,
-                normalization=shading_normalization,
+                include_linear_tilt=not is_sparse_bg,
             )
 
     resolved_blend_mode = resolve_blend_mode(
@@ -1014,8 +1078,10 @@ def run_streaming_3d_stitching(
         resolved_phot_mode = "none"
 
     slab_phot: PhotometryResult
-    if resolved_phot_mode != "none":
-        z_aligned_corr = [apply_vignetting_correction(m, vig_profile) for m in z_aligned_means]
+    if resolved_phot_mode != "none" and z_aligned_means:
+        z_aligned_corr = z_aligned_means if model is not None else [
+            apply_vignetting_correction(m, vig_profile) for m in z_aligned_means
+        ]
         slab_mode = "additive" if resolved_phot_mode == "additive_per_slice" else resolved_phot_mode
         slab_phot = equalize_photometry(
             z_aligned_corr,
@@ -1023,6 +1089,7 @@ def run_streaming_3d_stitching(
             links=links,
             mode=slab_mode,
             modality=resolved_modality,
+            valid_tiles=observed,
         )
         del z_aligned_corr
     else:
@@ -1033,12 +1100,16 @@ def run_streaming_3d_stitching(
             residual_rms=0.0,
             diagnostics={"active_photometric_pairs": 0},
         )
-    del z_aligned_means
+    z_aligned_means.clear()
     gc.collect()
 
     # 步骤 2：逐层流式执行阶段 4 光度均衡（含 3 层滑动 Tikhonov Z 平滑）+ 阶段 5 融合，原子写入临时文件
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    apply_ri_u16 = bool(ri_to_uint16 and is_valid_refractive_index_scale(resolved_modality, orig_dtype, slab_p50))
+    apply_ri_u16 = bool(
+        ri_to_uint16
+        and not mod_stats.get("preserve_scale")
+        and is_valid_refractive_index_scale(resolved_modality, orig_dtype, slab_p50)
+    )
     target_dtype = np.dtype(np.uint16 if apply_ri_u16 else (orig_dtype if output_dtype is None else output_dtype))
     est_out_bytes = int(z_dim) * int(out_crop_h) * int(out_crop_w) * int(target_dtype.itemsize)
     use_bigtiff = est_out_bytes >= BIGTIFF_THRESHOLD_BYTES
@@ -1053,9 +1124,7 @@ def run_streaming_3d_stitching(
         )
         else 0.0
     )
-    use_median_fill = (fill_mode == "median") or (
-        fill_mode == "auto" and modality_policy.default_fill_mode == "median"
-    )
+    use_median_fill = (fill_mode == "median") or (fill_mode == "auto" and modality_policy.default_fill_mode == "median")
     min_active_pairs_for_slice = max(2, len(valid_links) // 4)
     preview_z = int(np.clip((reg_z_start + reg_z_end) // 2, 0, z_dim - 1))
     preview_slice_2d: np.ndarray | None = None
@@ -1074,56 +1143,26 @@ def run_streaming_3d_stitching(
     use_3pt_z_smooth = bool(resolved_phot_mode == "additive_per_slice" and z_dim >= 3)
     # 3 层滑动光度平滑已将 z-1 的偏移缓存在 raw_add_phot_cache 中，reader 只需缓存最近 2 层
     # （满足亚层插值 floor/ceil 与 z+1 复用），可立即为大视野栈节省一整层未裁边原始切片内存。
-    reader_cache_slices = 2
     is_cuda_dev = bool(str(device).startswith("cuda") and torch.cuda.is_available())
     tmp_path = _make_sibling_temp_path(out_path)
 
     riesz_slice_records: dict[int, dict[str, Any]] = {}
     try:
-        with LazyZTileReader(
-            paths,
-            z_dim=z_dim,
-            border_crop_px=(0 if shared_riesz_plan is not None else crop),
-            cache_slices=reader_cache_slices,
-        ) as reader:
+        with _open_reader() as reader:
 
             def _load_corrected_slice(z_idx: int) -> tuple[list[np.ndarray], list[float]]:
-                tw_list: list[float] = []
-                if shared_riesz_plan is not None:
-                    raw_z: list[np.ndarray] = []
-                    for k in range(n_tiles):
-                        if align_z:
-                            plane_k, in_b = reader.get_interpolated_slice(k, float(z_idx) - float(pos_z_centered[k]))
-                            tw_list.append(1.0 if in_b else 1e-3)
-                        else:
-                            plane_k = reader.get_slice(k, z_idx)
-                            tw_list.append(1.0)
-                        raw_z.append(plane_k)
-                    use_tb, use_lr, cleaned_c, s_diag = evaluate_slice_periodic_riesz(
-                        raw_z, opt_positions, border_crop_px=crop, plan=shared_riesz_plan
-                    )
-                    riesz_slice_records[int(z_idx)] = s_diag
-                    if (use_tb or use_lr) and cleaned_c is not None:
-                        del raw_z
-                        # cleaned_c 为本层独占的 float32 缓冲，直接就地扣除加性碗面避免额外拷贝
-                        return [apply_vignetting_correction(p, vig_profile, inplace=True) for p in cleaned_c], tw_list
-                    corr_list = [
-                        apply_vignetting_correction(p[crop:-crop, crop:-crop] if crop > 0 else p, vig_profile)
-                        for p in raw_z
-                    ]
-                    del raw_z
-                    return corr_list, tw_list
-
-                corr_list = []
-                for k in range(n_tiles):
-                    if align_z:
-                        plane_k, in_b = reader.get_interpolated_slice(k, float(z_idx) - float(pos_z_centered[k]))
-                        tw_list.append(1.0 if in_b else 1e-3)
-                    else:
-                        plane_k = reader.get_slice(k, z_idx)
-                        tw_list.append(1.0)
-                    corr_list.append(apply_vignetting_correction(plane_k, vig_profile))
-                return corr_list, tw_list
+                planes, diag = _aligned_planes(reader, z_idx)
+                weights = np.where(valid_z[z_idx], 1.0, 1e-3).tolist()
+                if model is None:
+                    return [apply_vignetting_correction(p, vig_profile) for p in planes], weights
+                riesz_slice_records[z_idx] = diag
+                background = model.at(z_idx)
+                # 未启用去卷绕的平面可能引用读取缓存，不能原地修改。
+                if diag["enabled"]:
+                    for plane in planes:
+                        plane -= background
+                    return planes, weights
+                return [p - background for p in planes], weights
 
             # 3 层滑动缓存 + 单层前瞻复用，使 additive_per_slice 既具备对称 Tikhonov Z 平滑，
             # 又避免 z+1 层被重复插值与平场校正两次（结果完全比特一致）。
@@ -1140,7 +1179,8 @@ def run_streaming_3d_stitching(
                         prefetched_slice[z_idx] = _load_corrected_slice(z_idx)
                     corr_src = prefetched_slice[z_idx][0]
                 res_p = equalize_photometry(
-                    corr_src, pos_xy_shifted, links=links, mode="additive", modality=resolved_modality
+                    corr_src, pos_xy_shifted, links=links, mode="additive", modality=resolved_modality,
+                    valid_tiles=valid_z[z_idx],
                 )
                 raw_add_phot_cache[z_idx] = res_p
                 return res_p
@@ -1155,21 +1195,7 @@ def run_streaming_3d_stitching(
                     elif resolved_phot_mode == "additive_per_slice":
                         p_cur = _get_raw_additive_phot(z_out, preloaded_corr=corr_z)
                         if use_3pt_z_smooth:
-                            if z_out == 0:
-                                p_next = _get_raw_additive_phot(1)
-                                sm_off = (0.75 * p_cur.offsets + 0.25 * p_next.offsets).astype(np.float32)
-                            elif z_out == z_dim - 1:
-                                p_prev = _get_raw_additive_phot(z_out - 1)
-                                sm_off = (0.25 * p_prev.offsets + 0.75 * p_cur.offsets).astype(np.float32)
-                            else:
-                                p_prev = _get_raw_additive_phot(z_out - 1)
-                                p_next = _get_raw_additive_phot(z_out + 1)
-                                sm_off = (
-                                    (1.0 / 6.0) * p_prev.offsets
-                                    + (4.0 / 6.0) * p_cur.offsets
-                                    + (1.0 / 6.0) * p_next.offsets
-                                ).astype(np.float32)
-                            # 清理已过时的旧层缓存
+                            sm_off = smooth_offsets(z_out, valid_z, _get_raw_additive_phot)
                             raw_add_phot_cache.pop(z_out - 2, None)
                             phot_z = PhotometryResult(
                                 gains=p_cur.gains,
@@ -1188,7 +1214,8 @@ def run_streaming_3d_stitching(
                         phot_rms_list.append(float(slab_phot.residual_rms))
                     else:
                         phot_z = equalize_photometry(
-                            corr_z, pos_xy_shifted, links=links, mode="multiplicative", modality=resolved_modality
+                            corr_z, pos_xy_shifted, links=links, mode="multiplicative", modality=resolved_modality,
+                            valid_tiles=valid_z[z_out],
                         )
                         if int(phot_z.diagnostics.get("active_photometric_pairs", 0)) < min_active_pairs_for_slice:
                             phot_z = slab_phot
@@ -1201,7 +1228,7 @@ def run_streaming_3d_stitching(
                         feather_fraction=feather_fraction,
                         mode=resolved_blend_mode,
                         pyramid_levels=pyramid_levels,
-                        tile_weights=tile_weights_z if align_z else None,
+                        tile_weights=tile_weights_z,
                         device=device,
                     )
                     del eq_z, corr_z
@@ -1302,7 +1329,7 @@ def run_streaming_3d_stitching(
             "offsets": offsets_out,
             "photometry_mode": resolved_phot_mode,
             "blend_mode": resolved_blend_mode,
-            "requested_blend_mode": blend_mode,
+            "requested_blend_mode": requested_blend_mode,
             "vignetting_mode": vig_profile.mode,
             "vignetting_kind": vig_profile.correction_kind,
             "shading": vig_profile.shading.copy(),
@@ -1344,6 +1371,7 @@ def run_streaming_3d_stitching(
                     "shift_dx": lk.shift_dx,
                     "rbncc": lk.rbncc,
                     "psr": lk.psr,
+                    "ambiguous": lk.ambiguous,
                     "valid": lk.valid,
                 }
                 for lk in links

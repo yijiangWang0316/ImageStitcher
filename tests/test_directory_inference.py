@@ -545,16 +545,18 @@ def test_streaming_single_ifd_z_boundary_weight_atomic_write_and_sparse_64z(
     assert existing_out.read_bytes() == sentinel
     assert list(tmp_path.glob("*.tmp.tif")) == []
 
-    # 5. 64 层稀疏共聚焦仅 Z=2 有结构：自适应焦带加密补扫必须命中 Z=2
+    # 5. 64 层稀疏共聚焦仅单层（含非中点 Z=1/2/3/11）有结构：自适应焦带加密补扫必须全部命中
     sparse64_dir = tmp_path / "sparse64"
     sparse64_dir.mkdir()
     yy, xx = np.mgrid[0:64, 0:64].astype(np.float32)
-    s64 = np.zeros((64, 64, 64), dtype=np.uint16)
-    s64[2] = np.clip(np.rint(1200.0 * np.exp(-0.5 * (((yy - 32.0) / 3.0) ** 2 + ((xx - 32.0) / 3.0) ** 2))), 0, 65535)
-    p_s64 = sparse64_dir / "t0.tif"
-    tifffile.imwrite(str(p_s64), s64)
-    z0, z1 = select_focus_z_slab([p_s64], z_dim=64, max_reg_slices=11)
-    assert z0 <= 2 < z1, f"64 层孤立焦层 Z=2 漏检: [{z0}, {z1})"
+    blob = np.clip(np.rint(1200.0 * np.exp(-0.5 * (((yy - 32.0) / 3.0) ** 2 + ((xx - 32.0) / 3.0) ** 2))), 0, 65535)
+    for z_hit in (1, 2, 3, 11):
+        s64 = np.zeros((64, 64, 64), dtype=np.uint16)
+        s64[z_hit] = blob
+        p_s64 = sparse64_dir / f"t_z{z_hit}.tif"
+        tifffile.imwrite(str(p_s64), s64)
+        z0, z1 = select_focus_z_slab([p_s64], z_dim=64, max_reg_slices=11)
+        assert z0 <= z_hit < z1, f"64 层孤立焦层 Z={z_hit} 漏检: [{z0}, {z1})"
 
     # 6. 碎片化位姿图 [2, 1, 1]（仅 1/6 边）必须判定为 WARN 而非 OK
     qa_bad = _build_quality_assessment(
@@ -711,3 +713,136 @@ def test_single_channel_leaf_dir_preserved_and_context_modality_priority(tmp_pat
         save_preview=False,
     )
     assert res["summary"]["modality"] == MODALITY_BRIGHTFIELD
+
+
+def test_phase1_channel_with_accessories(tmp_path):
+    ch = tmp_path / "488nm"
+    (ch / "metadata").mkdir(parents=True)
+    for k in range(2):
+        tifffile.imwrite(ch / f"原片{k}.tif", np.full((48, 48), k + 50, np.uint16))
+    for with_context in (False, True):
+        if with_context:
+            (ch / "stitch_context.json").write_text("{}", encoding="utf-8")
+        assert list_channel_directories(tmp_path) == [ch]
+        assert discover_tile_files(tmp_path)[0] == discover_tile_files(tmp_path, channel="488nm")[0] == ch
+    assert cli_main([str(tmp_path), "--channel", "all", "--device", "cpu", "--quiet"]) == 0
+
+
+@pytest.mark.parametrize("streaming", ["always", "never"])
+def test_phase1_ambiguous_encoding_preserves_scale(tmp_path, streaming):
+    from image_stitcher.tile_stitching import detect_imaging_modality as detect
+
+    fl = np.full((100, 100), 20, dtype=np.float32)
+    fl[-10:] = 250
+    fl[4, 8] = -0.1
+    assert detect([fl])[0] == MODALITY_FLUORESCENCE
+    fl[:10] = -0.1
+    assert detect([fl])[0] == MODALITY_QUANTITATIVE_PHASE
+    root = tmp_path / "无元数据"
+    root.mkdir()
+    for peak in (1.353, 1.312):
+        ri = np.full((100, 100), 1.333, np.float32)
+        ri[:5] = peak
+        coded = np.rint((ri - 1) * 65535).astype(np.uint16)
+        assert detect([coded])[1]["confidence"] == "low"
+        assert detect([coded], encoding_hint="ri_uint16")[0] == MODALITY_QUANTITATIVE_PHASE
+        for i in range(2):
+            tifffile.imwrite(root / f"tile{i}.tif", np.stack([coded] * 3), photometric="minisblack")
+        out = tmp_path / "out.tif"
+        stitch_directory(
+            root,
+            out,
+            positions=np.array([[0, 0], [0, 75]]),
+            register=False,
+            streaming=streaming,
+            device="cpu",
+            ri_to_uint16=True,
+            save_preview=False,
+        )
+        image = tifffile.imread(out)
+        assert image.dtype == coded.dtype
+        np.testing.assert_array_equal(image[0, :, :100], coded)
+
+    # A low-confidence floating point baseline would actually be eligible for
+    # RI conversion by dtype and median alone. It must stay in its input units.
+    ambiguous = np.full((3, 100, 100), 1.333, "f")
+    ambiguous[:, :5] *= 0.965
+    for i in range(2):
+        tifffile.imwrite(root / f"tile{i}.tif", ambiguous, photometric="minisblack")
+    dest = tmp_path / "preserved.tif"
+    stitch_directory(
+        root,
+        dest,
+        positions=np.array([[0, 0], [0, 75]]),
+        register=False,
+        streaming=streaming,
+        device="cpu",
+        ri_to_uint16=True,
+        save_preview=False,
+    )
+    image = tifffile.imread(dest)
+    assert image.dtype == np.float32
+    np.testing.assert_allclose(image[:, :, :100], ambiguous, rtol=0, atol=1e-6)
+
+
+@pytest.mark.parametrize("model", ["additive", "multiplicative"])
+def test_phase1_uncertain_overlap_evidence_does_not_change_units(model):
+    from image_stitcher.tile_stitching import run_tile_stitching
+
+    v = np.random.default_rng(22).integers(1960, 2040, (128, 220), dtype=np.uint16)
+    a, b = v[:, :128], v[:, 92:]
+    shifted = b + 50 if model == "additive" else np.rint(b * 1.025).astype(np.uint16)
+    result = run_tile_stitching(
+        [a, shifted],
+        positions=np.array([[0, 0], [0, 92]]),
+        register=False,
+        blend_mode="auto",
+    )
+    d = result["diagnostics"]
+    assert d["modality_stats"]["confidence"] == "low"
+    assert d["modality_stats"]["overlap_evidence"] == model
+    assert d["photometry_mode"] == d["vignetting_mode"] == "none"
+    assert d["blend_mode"] == "overlap_cosine"
+    np.testing.assert_array_equal(result["outputs"]["image"][:, :92], a[:, :92])
+    np.testing.assert_array_equal(result["outputs"]["image"][:, 128:], shifted[:, 36:])
+
+
+def test_phase1_single_ifd_fallback_decodes_each_compressed_volume_once(tmp_path, monkeypatch):
+    from image_stitcher.tile_stitching import run_streaming_3d_stitching
+
+    paths = [tmp_path / f"视野{i}.tif" for i in range(2)]
+    volume = np.full((24, 64, 64), 1.333, "f")
+    for path in paths:
+        tifffile.imwrite(
+            path,
+            volume,
+            volumetric=True,
+            photometric="minisblack",
+            compression="deflate",
+            metadata={"axes": "ZYX"},
+        )
+        with tifffile.TiffFile(path) as tif:
+            assert len(tif.pages) == 1
+
+    decode = tifffile.TiffPageSeries.asarray
+    reads = []
+
+    def counted(series, *args, **kwargs):
+        reads.append(series.shape)
+        return decode(series, *args, **kwargs)
+
+    monkeypatch.setattr(tifffile.TiffPageSeries, "asarray", counted)
+    out = tmp_path / "merged.tif"
+    run_streaming_3d_stitching(
+        paths,
+        out,
+        positions=np.array([[0, 0], [0, 48]]),
+        register=False,
+        equalize_exposure=True,
+        border_crop_px=2,
+        modality=MODALITY_QUANTITATIVE_PHASE,
+        blend_mode="overlap_cosine",
+        device="cpu",
+    )
+    assert reads.count(volume.shape) == len(paths)
+    np.testing.assert_allclose(tifffile.imread(out), 1.333, rtol=0, atol=1e-6)
