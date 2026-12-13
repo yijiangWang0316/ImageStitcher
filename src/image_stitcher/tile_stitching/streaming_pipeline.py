@@ -1072,7 +1072,10 @@ def run_streaming_3d_stitching(
     phot_rms_list: list[float] = []
     per_slice_offsets: list[np.ndarray] = []
     use_3pt_z_smooth = bool(resolved_phot_mode == "additive_per_slice" and z_dim >= 3)
-    reader_cache_slices = 3 if use_3pt_z_smooth else 2
+    # 3 层滑动光度平滑已将 z-1 的偏移缓存在 raw_add_phot_cache 中，reader 只需缓存最近 2 层
+    # （满足亚层插值 floor/ceil 与 z+1 复用），可立即为大视野栈节省一整层未裁边原始切片内存。
+    reader_cache_slices = 2
+    is_cuda_dev = bool(str(device).startswith("cuda") and torch.cuda.is_available())
     tmp_path = _make_sibling_temp_path(out_path)
 
     riesz_slice_records: dict[int, dict[str, Any]] = {}
@@ -1101,12 +1104,14 @@ def run_streaming_3d_stitching(
                     )
                     riesz_slice_records[int(z_idx)] = s_diag
                     if (use_tb or use_lr) and cleaned_c is not None:
+                        del raw_z
                         # cleaned_c 为本层独占的 float32 缓冲，直接就地扣除加性碗面避免额外拷贝
                         return [apply_vignetting_correction(p, vig_profile, inplace=True) for p in cleaned_c], tw_list
                     corr_list = [
                         apply_vignetting_correction(p[crop:-crop, crop:-crop] if crop > 0 else p, vig_profile)
                         for p in raw_z
                     ]
+                    del raw_z
                     return corr_list, tw_list
 
                 corr_list = []
@@ -1200,6 +1205,10 @@ def run_streaming_3d_stitching(
                         device=device,
                     )
                     del eq_z, corr_z
+                    # Windows WDDM 下大画幅 Poisson 的 PyTorch CUDA 缓存块会占满等价虚拟提交内存；
+                    # 释放 >2 GiB 闲置显存缓存可避免下一层 CPU 切片分配触发 ArrayMemoryError。
+                    if is_cuda_dev and torch.cuda.memory_reserved() > 2 * (1024**3):
+                        torch.cuda.empty_cache()
 
                     covered = weight_map > 1e-6
                     if pedestal_scalar > 0.0:
