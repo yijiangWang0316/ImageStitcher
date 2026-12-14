@@ -45,20 +45,37 @@ def _extract_xy_positions(positions: np.ndarray) -> np.ndarray:
 
 
 def _estimate_hf_noise_sigma(planes: list[np.ndarray]) -> float:
-    """用高频相邻像素差分 MAD 估计本底读出/散粒噪声标准差，防止纯空白暗背景噪声进入对数比值。"""
+    """Robust orthonormal Haar HH noise scale. Retain zeros (sparse counts)."""
     sigs: list[float] = []
     step = max(1, len(planes) // 16)
     for plane in planes[::step]:
-        sub = plane[::2, ::2]
-        if sub.shape[1] < 4:
-            continue
-        dh = np.abs(sub[:, 1:] - sub[:, :-1])
-        fin = dh[np.isfinite(dh)]
-        if fin.size < 64:
-            continue
-        nz = fin[fin > 0.0]
-        arr = nz if nz.size >= 64 else fin
-        sigs.append(float(np.median(arr)) * 1.4826 / float(np.sqrt(2.0)))
+        h, w = plane.shape
+        sub = np.asarray(plane[: h - h % 2, : w - w % 2], dtype=np.float32)
+        with np.errstate(invalid="ignore"):
+            dh = sub[::2, ::2] - sub[1::2, ::2] - (sub[::2, 1::2] - sub[1::2, 1::2])
+        fin = np.abs(dh[np.isfinite(dh)])
+        if fin.size >= 64:
+            # A median alone is quantized to half-count steps. Winsorize the
+            # HH second moment to reject edges without discarding zero counts.
+            median = float(np.median(fin))
+            cap = 4.0 * 1.4826 * median if median else 2.0 * float(np.percentile(fin, 90))
+            if cap > 0.0:
+                clipped = np.minimum(fin, cap)
+                sigs.append(0.5 * float(np.sqrt(np.mean(clipped**2, dtype=np.float64))))
+            elif float(np.max(fin)) > 0.0:
+                # 极低光子稀疏计数（如 0.003–0.02 photons/px）下 median 与 p90 均为 0：
+                # 仅在离散非负计数图像上采用泊松零事件率估计 sigma = sqrt(-ln P(X=0))。
+                fin_sub = sub[np.isfinite(sub)]
+                if fin_sub.size >= 64 and float(np.min(fin_sub)) >= 0.0:
+                    p_zero = float(np.mean(fin_sub == 0.0))
+                    if 0.0 < p_zero < 1.0:
+                        sigs.append(float(np.sqrt(max(-np.log(p_zero), 0.0))))
+                    else:
+                        sigs.append(0.5 * float(np.sqrt(np.mean(fin.astype(np.float64) ** 2))))
+                else:
+                    sigs.append(0.5 * float(np.sqrt(np.mean(fin.astype(np.float64) ** 2))))
+            else:
+                sigs.append(0.0)
     return float(np.median(sigs)) if sigs else 0.0
 
 

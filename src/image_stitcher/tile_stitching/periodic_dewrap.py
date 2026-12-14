@@ -186,55 +186,56 @@ class PeriodicRieszDewrapPlan:
                     )
                 return out
 
-            n_batch = x_in.shape[0]
-            m = self.band_px
-            # 先扣除每张切片自身均值，避免 1.333 +/- 0.005 标尺下的 float32 有效位损失
-            x_mean = x_in.mean(dim=(-2, -1), keepdim=True)
-            x0 = x_in - x_mean
-            spec = torch.fft.rfft2(x0)
-            src = torch.fft.irfft2(spec * self._kr[None, :, :], s=(self.height, self.width))
+            return self._dewrap_from_boundary(x_in, self._boundary(self._source(x_in)), use_tb, use_lr)
 
-            f_total: torch.Tensor | None = None
+    def _source(self, x: torch.Tensor) -> torch.Tensor:
+        """One mean-free forward model, shared by detection and all axis candidates."""
+        spec = torch.fft.rfft2(x - x.mean(dim=(-2, -1), keepdim=True))
+        spec.mul_(self._kr)
+        return torch.fft.irfft2(spec, s=(self.height, self.width))
+
+    def _boundary(self, src: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        # These two narrow sufficient statistics do not retain the full source.
+        m = self.band_px
+        tb = _common_impulse(
+            src[:, :m] - src[:, 2 * m : 3 * m].mean(dim=1, keepdim=True),
+            (src[:, -m:] - src[:, -3 * m : -2 * m].mean(dim=1, keepdim=True)).flip(1),
+        )
+        lr = _common_impulse(
+            src[:, :, :m] - src[:, :, 2 * m : 3 * m].mean(dim=2, keepdim=True),
+            (src[:, :, -m:] - src[:, :, -3 * m : -2 * m].mean(dim=2, keepdim=True)).flip(2),
+        )
+        return tb, lr
+
+    def _dewrap_from_boundary(self, x_in, boundary, use_tb, use_lr):
+        tb, lr = boundary
+        m = self.band_px
+        # The corner continuation is joint, not the sum of independent corrections.
+        if use_tb and use_lr:
+            tb, lr = tb.clone(), lr.clone()
+            tb[:, :, :m] = tb[:, :, m : 2 * m].mean(dim=2, keepdim=True)
+            tb[:, :, -m:] = tb[:, :, -2 * m : -m].mean(dim=2, keepdim=True)
+            lr[:, :m] = lr[:, m : 2 * m].mean(dim=1, keepdim=True)
+            lr[:, -m:] = lr[:, -2 * m : -m].mean(dim=1, keepdim=True)
+
+        layer = torch.zeros_like(x_in)
+        total = None
+        if use_tb:
+            layer[:, :m] = tb
+            layer[:, -m:] = tb.flip(1)
+            total = torch.fft.rfft2(layer).mul_(self._inv_kr)
+            total[:, 0, :] = 0.0
+        if use_lr:
             if use_tb:
-                ref_t = src[:, 2 * m : 3 * m, :].mean(dim=1, keepdim=True)
-                ref_b = src[:, -3 * m : -2 * m, :].mean(dim=1, keepdim=True)
-                tb = _common_impulse((src[:, :m, :] - ref_t), (src[:, -m:, :] - ref_b).flip(1))
-                if use_lr:
-                    # 仅当双轴同时扣除时在四角用邻边外推，避免横纵边界片在角点 m×m 重复计数
-                    tb[:, :, :m] = tb[:, :, m : 2 * m].mean(dim=2, keepdim=True)
-                    tb[:, :, -m:] = tb[:, :, -2 * m : -m].mean(dim=2, keepdim=True)
-                sb_tb = torch.zeros_like(src)
-                sb_tb[:, :m, :] = tb
-                sb_tb[:, -m:, :] = tb.flip(1)
-                # 精确代数零轴约束：上下跳变在 k_y == 0 处严格为零
-                f_tb = torch.fft.rfft2(sb_tb) * self._inv_kr[None, :, :]
-                f_tb[:, 0, :] = 0.0
-                f_total = f_tb
-
-            if use_lr:
-                if use_tb:
-                    ref_l = src[:, m:-m, 2 * m : 3 * m].mean(dim=2, keepdim=True)
-                    ref_r = src[:, m:-m, -3 * m : -2 * m].mean(dim=2, keepdim=True)
-                    lr_mid = _common_impulse((src[:, m:-m, :m] - ref_l), (src[:, m:-m, -m:] - ref_r).flip(2))
-                    lr = torch.empty((n_batch, self.height, m), device=self.device, dtype=torch.float32)
-                    lr[:, m:-m, :] = lr_mid
-                    lr[:, :m, :] = lr_mid[:, :m, :].mean(dim=1, keepdim=True)
-                    lr[:, -m:, :] = lr_mid[:, -m:, :].mean(dim=1, keepdim=True)
-                else:
-                    ref_l = src[:, :, 2 * m : 3 * m].mean(dim=2, keepdim=True)
-                    ref_r = src[:, :, -3 * m : -2 * m].mean(dim=2, keepdim=True)
-                    lr = _common_impulse((src[:, :, :m] - ref_l), (src[:, :, -m:] - ref_r).flip(2))
-                sb_lr = torch.zeros_like(src)
-                sb_lr[:, :, :m] = lr
-                sb_lr[:, :, -m:] = lr.flip(2)
-                # 精确代数零轴约束：左右跳变在 k_x == 0 处严格为零
-                f_lr = torch.fft.rfft2(sb_lr) * self._inv_kr[None, :, :]
-                f_lr[:, :, 0] = 0.0
-                f_total = f_lr if f_total is None else (f_total + f_lr)
-
-            assert f_total is not None
-            err = torch.fft.irfft2(f_total, s=(self.height, self.width))
-            return x_in - err
+                layer.zero_()
+            layer[:, :, :m] = lr
+            layer[:, :, -m:] = lr.flip(2)
+            f_lr = torch.fft.rfft2(layer).mul_(self._inv_kr)
+            f_lr[:, :, 0] = 0.0
+            total = f_lr if total is None else total.add_(f_lr)
+            del f_lr
+        del layer
+        return x_in - torch.fft.irfft2(total, s=(self.height, self.width))
 
     def dewrap_plane(
         self,
@@ -301,6 +302,11 @@ def detect_periodic_riesz_boundary_artifact(
     plan: PeriodicRieszDewrapPlan | None = None,
 ) -> tuple[bool, dict[str, Any]]:
     """门控 1：逐轴检测原始未裁边二维切片是否存在**双侧同号**周期 FFT Riesz 重建边界尖点脉冲。"""
+    del max_samples
+    return _detect_riesz(raw_planes, device, plan, None)
+
+
+def _detect_riesz(raw_planes, device, plan, boundaries):
     if not raw_planes:
         return False, {"detected": False, "axis_hit_tb_lr": [False, False], "reason": "empty_input"}
 
@@ -324,9 +330,9 @@ def detect_periodic_riesz_boundary_artifact(
     ref_w = min(8, max(2, m_int_w // 2))
 
     # 保留旧签名兼容调用方，截取前 N 块会破坏排列不变性。
-    del max_samples
 
     valid_arrs: list[np.ndarray] = []
+    valid_ids = []
     nonfinite_tiles: list[int] = []
     c_tb_list: list[float] = []
     c_lr_list: list[float] = []
@@ -365,6 +371,7 @@ def detect_periodic_riesz_boundary_artifact(
         r_tb_list.append(d0_y / dref_y)
         r_lr_list.append(d0_x / dref_x)
         valid_arrs.append(arr)
+        valid_ids.append(idx_s)
 
     if not valid_arrs:
         info_empty: dict[str, Any] = {
@@ -397,38 +404,36 @@ def detect_periodic_riesz_boundary_artifact(
         return False, info_fast
 
     # 第二步：仅当至少一轴通过 1D 预筛时，计算半拉普拉斯域双侧同号 Dirac 脉冲显著度
-    if plan is not None and plan.height == h and plan.width == w:
-        dev = plan.device
-        kr = plan._kr
-    else:
-        dev = torch.device(device)
-        if dev.type == "cuda" and not torch.cuda.is_available():
-            dev = torch.device("cpu")
-        ky = torch.fft.fftfreq(h, device=dev, dtype=torch.float32)[:, None]
-        kx = torch.fft.rfftfreq(w, device=dev, dtype=torch.float32)[None, :]
-        kr = torch.sqrt(ky * ky + kx * kx)
+    if plan is None or (plan.height, plan.width) != (h, w):
+        plan = PeriodicRieszDewrapPlan(h, w, device=device)
 
     z_tb_list: list[float] = []
     z_lr_list: list[float] = []
+    chunk = _auto_chunk_z(h, w)
     with torch.no_grad():
-        for arr in valid_arrs:
-            t = torch.from_numpy(np.ascontiguousarray(arr)).to(device=dev, dtype=torch.float32)
-            t0 = t - t.mean()
-            src = torch.fft.irfft2(torch.fft.rfft2(t0) * kr, s=(h, w))
-            rm = src[:, m_pad_w:-m_pad_w].mean(dim=1).cpu().numpy()
-            cm = src[m_pad_h:-m_pad_h, :].mean(dim=0).cpu().numpy()
-            int_r = rm[m_int_h:-m_int_h]
-            int_c = cm[m_int_w:-m_int_w]
-            med_r = float(np.median(int_r))
-            med_c = float(np.median(int_c))
-            mad_r = max(1.4826 * float(np.median(np.abs(int_r - med_r))), 1e-12)
-            mad_c = max(1.4826 * float(np.median(np.abs(int_c - med_c))), 1e-12)
-
-            # 要求对边脉冲同号且双侧均显著（min(|s_0|, |s_{-1}|) / MAD），彻底拒识单侧边脉冲
-            rt0, rt1 = float(rm[0]) - med_r, float(rm[-1]) - med_r
-            cl0, cl1 = float(cm[0]) - med_c, float(cm[-1]) - med_c
-            z_tb_list.append((min(abs(rt0), abs(rt1)) / mad_r) if (rt0 * rt1 > 0.0) else 0.0)
-            z_lr_list.append((min(abs(cl0), abs(cl1)) / mad_c) if (cl0 * cl1 > 0.0) else 0.0)
+        for start in range(0, len(valid_arrs), chunk):
+            batch = torch.from_numpy(np.stack(valid_arrs[start : start + chunk])).to(plan.device)
+            src = plan._source(batch)
+            del batch
+            rows = src[:, :, m_pad_w:-m_pad_w].mean(dim=2).cpu().numpy()
+            cols = src[:, m_pad_h:-m_pad_h, :].mean(dim=1).cpu().numpy()
+            if boundaries is not None:
+                tb, lr = plan._boundary(src)
+                for j in range(len(src)):
+                    boundaries[valid_ids[start + j]] = (tb[j : j + 1], lr[j : j + 1])
+            del src
+            for rm, cm in zip(rows, cols, strict=True):
+                int_r = rm[m_int_h:-m_int_h]
+                int_c = cm[m_int_w:-m_int_w]
+                med_r = float(np.median(int_r))
+                med_c = float(np.median(int_c))
+                mad_r = max(1.4826 * float(np.median(np.abs(int_r - med_r))), 1e-12)
+                mad_c = max(1.4826 * float(np.median(np.abs(int_c - med_c))), 1e-12)
+                # 要求对边脉冲同号且双侧均显著（min(|s_0|, |s_{-1}|) / MAD），彻底拒识单侧边脉冲
+                rt0, rt1 = float(rm[0]) - med_r, float(rm[-1]) - med_r
+                cl0, cl1 = float(cm[0]) - med_c, float(cm[-1]) - med_c
+                z_tb_list.append((min(abs(rt0), abs(rt1)) / mad_r) if (rt0 * rt1 > 0.0) else 0.0)
+                z_lr_list.append((min(abs(cl0), abs(cl1)) / mad_c) if (cl0 * cl1 > 0.0) else 0.0)
 
     z_tb = float(np.median(z_tb_list))
     z_lr = float(np.median(z_lr_list))
@@ -663,7 +668,9 @@ def evaluate_slice_periodic_riesz(
         order = order[np.asarray(valid_tiles, dtype=bool)[order]]
     active = [raw_planes[k] for k in order]
     positions_yx = pos[order]
-    detected, det_info = detect_periodic_riesz_boundary_artifact(active, device=plan.device, plan=plan)
+    # Per-plane cache scoped to this Z and the valid, spatially sorted views.
+    boundaries = {}
+    detected, det_info = _detect_riesz(active, plan.device, plan, boundaries)
     if "nonfinite_tile_indices" in det_info:
         det_info["nonfinite_tile_indices"] = [int(order[i]) for i in det_info["nonfinite_tile_indices"]]
     if not detected:
@@ -677,21 +684,44 @@ def evaluate_slice_periodic_riesz(
     lower, upper = positions_yx.min(axis=0), positions_yx.max(axis=0)
 
     def _check(en_tb: bool, en_lr: bool, orient: str) -> tuple[bool, list[np.ndarray], dict[str, Any]]:
-        cleaned_c = []
-        for p, (y, x) in zip(raw_f32, positions_yx, strict=True):
-            probe = p
-            if c < 2 and np.isfinite(p).all():
-                sides = (
-                    en_tb and y == lower[0] < upper[0],
-                    en_tb and y == upper[0] > lower[0],
-                    en_lr and x == lower[1] < upper[1],
-                    en_lr and x == upper[1] > lower[1],
-                )
-                probe = _protect_outer_ridge(p, sides)
-            out = plan.dewrap_plane(probe, enable_tb=en_tb, enable_lr=en_lr)
-            if probe is not p:
-                out += p - probe
-            cleaned_c.append(np.ascontiguousarray(out[c:-c, c:-c] if c > 0 else out))
+        cleaned_c = list(before_cropped)
+        valid = list(boundaries)
+        chunk = _auto_chunk_z(plan.height, plan.width)
+        for start in range(0, len(valid), chunk):
+            ids = valid[start : start + chunk]
+            probes = []
+            changed = []
+            for i in ids:
+                p = probe = raw_f32[i]
+                if c < 2:
+                    y, x = positions_yx[i]
+                    probe = _protect_outer_ridge(
+                        p,
+                        (
+                            en_tb and y == lower[0] < upper[0],
+                            en_tb and y == upper[0] > lower[0],
+                            en_lr and x == lower[1] < upper[1],
+                            en_lr and x == upper[1] > lower[1],
+                        ),
+                    )
+                if probe is not p:
+                    changed.append(len(probes))
+                probes.append(probe)
+            batch = torch.from_numpy(np.stack(probes)).to(plan.device)
+            tb, lr = (torch.cat(items) for items in zip(*(boundaries[i] for i in ids), strict=True))
+            if changed:
+                # Ridge protection changes the source. Recompute only these probes.
+                tb[changed], lr[changed] = plan._boundary(plan._source(batch[changed]))
+            out = plan._dewrap_from_boundary(batch, (tb, lr), en_tb, en_lr).cpu().numpy()
+            for j, i in enumerate(ids):
+                if probes[j] is not raw_f32[i]:
+                    out[j] += raw_f32[i] - probes[j]
+                cleaned_c[i] = np.ascontiguousarray(out[j, c:-c, c:-c] if c else out[j])
+            del batch, tb, lr, out
+        # Non-finite and flat planes bypass FFT. Own their memory for in-place bowl correction.
+        for i, plane in enumerate(cleaned_c):
+            if i not in boundaries:
+                cleaned_c[i] = plane.copy()
         ok_all, info_all = _verify_dewrap_on_overlaps(before_cropped, cleaned_c, positions_yx, orientation="all")
         if orient in {"tb", "lr"}:
             ok_dir, info_dir = _verify_dewrap_on_overlaps(before_cropped, cleaned_c, positions_yx, orientation=orient)

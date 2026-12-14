@@ -27,6 +27,7 @@ from .axial_correction import (
 )
 from .flatfield_correction import (
     _fit_overlap_bowl,
+    _project_lateral,
     apply_vignetting_correction,
     estimate_vignetting,
     estimate_vignetting_from_overlaps,
@@ -62,7 +63,7 @@ from .registration_3d import (
     score_scan_topology,
 )
 from .seam_blending import assemble_tiles_stitch
-from .streaming_pipeline import focus_anchor_in_slab, select_focus_z_slab_from_volumes
+from .streaming_pipeline import calibration_indices, focus_anchor_in_slab, select_focus_z_slab_from_volumes
 
 
 def run_tile_stitching(
@@ -194,8 +195,13 @@ def run_tile_stitching(
     modality_policy = get_modality_policy(resolved_modality)
 
     # 阶段 1：多模态平场暗角与加性背景碗面初校正
+    fluor_volume = is_3d and resolved_modality == MODALITY_FLUORESCENCE
+    calibration_tiles = tile_list
+    if fluor_volume:
+        slab_start, slab_end, _ = select_focus_z_slab_from_volumes(raw_tiles, border_crop_px=crop)
+        calibration_tiles = [_project_lateral(t[slab_start:slab_end]) for t in tile_list]
     vig_profile = estimate_vignetting(
-        tile_list,
+        calibration_tiles,
         mode=vignetting_mode,
         modality=resolved_modality,
         normalization=shading_normalization,
@@ -204,6 +210,8 @@ def run_tile_stitching(
         flat_field=flat_field,
         dark_field=dark_field,
     )
+    del calibration_tiles
+    is_sparse_bg = bool(vig_profile.diagnostics.get("sparse_dark_bg", False))
     corrected_tiles = [apply_vignetting_correction(t, vig_profile) for t in tile_list]
 
     # 阶段 2 与阶段 3：GPU/CPU 2D/3D 尺度不变 RBNCC 相邻配准 + 多尺度 Huber 弹簧网络位姿图平差
@@ -294,6 +302,18 @@ def run_tile_stitching(
     pre_z_aligned = False
     focus = z_dim // 2
     pose_radius = pose_radius_px(register, loop_rms_xy, links)
+    if fluor_volume:
+        sample = (
+            photometry_indices(anchor_indices(z_dim, focus), valid_z)
+            if photometry_mode == "additive"
+            else calibration_indices(slab_start, slab_end, valid_z)
+        )
+        observed = valid_z[sample].all(axis=0)
+        means = [np.zeros(tile_hw, dtype=np.float32) for _ in tile_list]
+        for k in np.flatnonzero(observed):
+            for z in sample:
+                means[k] += interpolate_volume_slice(tile_list[k], source_z[z, k])
+            means[k] /= len(sample)
 
     if (
         resolved_modality == MODALITY_FLUORESCENCE
@@ -302,18 +322,20 @@ def run_tile_stitching(
         and n_tiles >= 2
         and ((register and valid_link_count >= 2) or (not register and positions is not None))
     ):
-        is_sparse_bg = bool(vig_profile.diagnostics.get("sparse_dark_bg", False))
-        vig_profile = estimate_vignetting_from_overlaps(
-            tile_list,
-            opt_positions,
-            dark_offset=vig_profile.dark_offset,
-            mode=vig_profile.mode,
-            modality=resolved_modality,
-            normalization=shading_normalization,
-            bounds=shading_bounds,
-            include_linear_tilt=(not is_sparse_bg),
-        )
-        # 先释放旧副本再重新校正，避免两份大三维体同时驻留主内存
+        if not fluor_volume or np.count_nonzero(observed) >= 2:
+            obs_idx = np.flatnonzero(observed) if fluor_volume else None
+            vig_profile = estimate_vignetting_from_overlaps(
+                [means[k] for k in obs_idx] if obs_idx is not None else tile_list,
+                opt_positions[obs_idx] if obs_idx is not None else opt_positions,
+                dark_offset=vig_profile.dark_offset,
+                mode=vig_profile.mode,
+                modality=resolved_modality,
+                normalization=shading_normalization,
+                bounds=shading_bounds,
+                include_linear_tilt=not is_sparse_bg,
+                tile_indices=obs_idx,
+                dark_is_calibrated=(dark_field is not None),
+            )
         del corrected_tiles
         corrected_tiles = [apply_vignetting_correction(t, vig_profile) for t in tile_list]
     elif (
@@ -373,7 +395,11 @@ def run_tile_stitching(
         for k, tile in enumerate(corrected_tiles):
             aligned = np.empty_like(tile)
             for z in range(z_dim):
-                aligned[z] = interpolate_volume_slice(tile, source_z[z, k])
+                if fluor_volume:
+                    raw = interpolate_volume_slice(tile_list[k], source_z[z, k])
+                    aligned[z] = apply_vignetting_correction(raw, vig_profile)
+                else:
+                    aligned[z] = interpolate_volume_slice(tile, source_z[z, k])
             corrected_tiles[k] = aligned
     pos_for_stage45 = opt_positions[:, -2:]
     tile_weights_per_z = np.where(valid_z, 1.0, 1e-3).astype(np.float32) if shifted else None
@@ -382,7 +408,11 @@ def run_tile_stitching(
     if equalize_exposure and n_tiles > 1:
         phot_tiles = corrected_tiles
         phot_valid = valid_z if is_3d else None
-        if is_3d and photometry_mode == "additive":
+        use_slab = fluor_volume and photometry_mode in {"auto", "multiplicative", "additive"}
+        if use_slab:
+            phot_tiles = [apply_vignetting_correction(t, vig_profile) for t in means]
+            phot_valid = observed
+        elif is_3d and photometry_mode == "additive":
             sample = photometry_indices(anchor_indices(z_dim, focus), valid_z)
             phot_tiles = [t[sample].mean(axis=0) for t in corrected_tiles]
             phot_valid = valid_z[sample].all(axis=0)
@@ -395,7 +425,23 @@ def run_tile_stitching(
             valid_tiles=phot_valid,
         )
         del phot_tiles
-        equalized_tiles = apply_photometry(corrected_tiles, phot, inplace=True)
+        if use_slab and phot.mode == "multiplicative" and not is_sparse_bg:
+            equalized_tiles = corrected_tiles
+            for z in range(z_dim):
+                planes = [t[z] for t in corrected_tiles]
+                local = equalize_photometry(
+                    planes,
+                    pos_for_stage45,
+                    links,
+                    mode="multiplicative",
+                    modality=resolved_modality,
+                    valid_tiles=valid_z[z],
+                )
+                if local.diagnostics.get("active_photometric_pairs", 0) < max(2, valid_link_count // 4):
+                    local = phot
+                apply_photometry(planes, local, inplace=True)
+        else:
+            equalized_tiles = apply_photometry(corrected_tiles, phot, inplace=True)
         gains = phot.gains
         offsets = phot.offsets
         phot_rms = phot.residual_rms
@@ -408,12 +454,15 @@ def run_tile_stitching(
         phot_mode_used = "none"
 
     # 阶段 5：GPU/CPU 2D/3D 亚像素接缝融合
+    if fluor_volume:
+        del means
     resolved_blend_mode = resolve_blend_mode(
         blend_mode,
         resolved_modality,
         n_tiles=n_tiles,
-        is_sparse_bg=bool(vig_profile.diagnostics.get("sparse_dark_bg", False)),
+        is_sparse_bg=is_sparse_bg,
     )
+    enforce_nonneg = bool(resolved_modality == MODALITY_FLUORESCENCE and mod_stats.get("confidence") != "low")
     canvas_float, weight_map = assemble_tiles_stitch(
         equalized_tiles,
         pos_for_stage45,
@@ -422,6 +471,7 @@ def run_tile_stitching(
         pyramid_levels=pyramid_levels,
         tile_weights_per_z=tile_weights_per_z,
         device=device,
+        nonnegative=enforce_nonneg,
     )
     del equalized_tiles, corrected_tiles
 

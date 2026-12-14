@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -114,7 +115,29 @@ def _design_matrix(u: np.ndarray, v: np.ndarray, basis: str) -> tuple[np.ndarray
     return mat, reg
 
 
-def _estimate_pedestal_from_radial_floor(stack: np.ndarray, dark_quantile: float) -> float:
+def _has_independent_empty_tile_floor(stack: np.ndarray) -> bool:
+    """检查多视野荧光堆栈是否存在独立低信号空白背景视野（抗致密组织内少量亮点干扰）。
+
+    当照明平坦（无径向暗角调制）时，均匀致密组织与相机暗底 DC 不可辨识；只有当至少一个视野
+    整体（95% 分位）落在低底噪区且与含样本视野的 95% 分位存在 >= 2x 分离时，才认为存在真实空白背景。
+    """
+    if stack.ndim != 3 or stack.shape[0] < 2:
+        return False
+    step_y = max(1, stack.shape[1] // 96)
+    step_x = max(1, stack.shape[2] // 96)
+    sub = stack[:, ::step_y, ::step_x]
+    tile_p95 = np.percentile(sub, 95.0, axis=(1, 2))
+    lo_p95 = float(np.min(tile_p95))
+    hi_p95 = float(np.max(tile_p95))
+    return bool(hi_p95 >= 2.0 * max(lo_p95, 1e-6) and (hi_p95 - lo_p95) > 1e-3)
+
+
+def _estimate_pedestal_from_radial_floor(
+    stack: np.ndarray,
+    dark_quantile: float,
+    *,
+    require_empty_tile_when_flat: bool = False,
+) -> float:
     """利用中心环与外环的背景底噪及前景对比度衰减比，分离相机电子暗偏置 D 与受暗角调制的漫反射背景。"""
     _, h, w = stack.shape
     abs_min = float(np.percentile(stack, max(dark_quantile * 0.5, 0.3)))
@@ -140,8 +163,11 @@ def _estimate_pedestal_from_radial_floor(stack: np.ndarray, dark_quantile: float
     f_in_tiles = np.percentile(sm_tiles[:, inner_mask], max(dark_quantile, 3.0), axis=1)
     f_out_tiles = np.percentile(sm_tiles[:, outer_mask], max(dark_quantile, 3.0), axis=1)
 
-    # 若中心与边缘底噪基本持平，则几乎无暗角调制背景，直接取外环极小值作为暗偏置
+    # 若中心与边缘底噪基本持平，则几乎无暗角调制背景；此时无径向暗角可辨识性，
+    # 若开启致密组织保护则仅在存在独立空白背景视野证据时估计暗底，否则保守返回 0 保留未知 DC。
     if float(np.median(f_in_tiles)) <= 1.035 * max(float(np.median(f_out_tiles)), 1e-6):
+        if require_empty_tile_when_flat and not _has_independent_empty_tile_floor(stack):
+            return 0.0
         return float(np.clip(np.min(f_out_tiles), 0.0, abs_min))
 
     # 由前后景动态范围比值 lam = C_out / C_in 近似外环暗角衰减，反解 D = (F_out - lam * F_in) / (1 - lam)
@@ -160,6 +186,8 @@ def _estimate_pedestal_from_radial_floor(stack: np.ndarray, dark_quantile: float
             d_est = float(np.median(d_candidates))
             return float(np.clip(d_est, 0.0, float(np.min(f_out_tiles)) * 0.80))
 
+    if require_empty_tile_when_flat and not _has_independent_empty_tile_floor(stack):
+        return 0.0
     return float(np.clip(0.25 * float(np.min(f_out_tiles)), 0.0, float(np.min(f_out_tiles)) * 0.50))
 
 
@@ -455,29 +483,84 @@ def _estimate_sparse_fg_shading(
     )
 
 
+def _stationary_contrast_field(
+    field: np.ndarray,
+    positions: np.ndarray,
+    tile_hw: tuple[int, int],
+) -> np.ndarray | None:
+    """Fit smooth detector variation from differences, never from shared specimen levels.
+
+    A specimen periodic at the scan step is in the difference operator's null
+    space. When views repeat, fitting its intensity envelope is unsafe. A small
+    polynomial basis on measured differences excludes that periodic component.
+    """
+    h, w = tile_hw
+    dh, dw = field.shape
+    yy, xx = np.mgrid[:dh, :dw]
+
+    def basis(y, x):
+        u, v = 2 * y / (dh - 1) - 1, 2 * x / (dw - 1) - 1
+        return np.stack([u**i * v ** (k - i) for k in range(1, 5) for i in range(k + 1)], axis=-1)
+
+    features = basis(yy, xx)
+    blocks, targets = [], []
+    steps = set()
+    for i, origin in enumerate(positions):
+        for dy, dx in positions[i + 1 :] - origin:
+            if abs(dy) > h - 12 or abs(dx) > w - 12:
+                continue
+            key = (round(dy), round(dx))
+            if key in steps:
+                continue
+            steps.add(key)
+            y, x = yy - dy * dh / h, xx - dx * dw / w
+            ok = (y >= 0) & (y <= dh - 1) & (x >= 0) & (x <= dw - 1)
+            sel = np.flatnonzero(ok)[:: max(1, int(ok.sum()) // 2048)]
+            j, k = np.unravel_index(sel, ok.shape)
+            ys, xs = y[j, k], x[j, k]
+            blocks.append(features[j, k] - basis(ys, xs))
+            targets.append(field[j, k] - map_coordinates(field, [ys, xs], order=1))
+    if not blocks:
+        return None
+    design = np.vstack(blocks)
+    rhs = np.concatenate(targets)
+    u_svd, s_svd, vt_svd = np.linalg.svd(design, full_matrices=False)
+    if s_svd.size == 0 or s_svd[0] <= 1e-12:
+        return None
+    keep = s_svd >= (1e-2 * float(s_svd[0]))
+    if not np.any(keep):
+        return None
+    coef = vt_svd[keep].T @ ((u_svd[:, keep].T @ rhs) / s_svd[keep])
+    return (features @ coef).astype(np.float32)
+
+
 def _estimate_stationary_2d_dark_stray(
     raw_planes: list[np.ndarray],
     planes: list[np.ndarray],
     pos_yx: np.ndarray,
     base_dark: np.ndarray,
+    *,
+    dark_is_calibrated: bool = False,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """从大网格（>= 12 视野）荧光数据中估计经重叠差分闭环验证的非对称 2D 静止杂散光/暗场偏移 D(y, x)。
 
     物理根因（转盘共聚焦 / 宽场荧光）：
         I_k(u) = g_k * S(u) * F(p) + D(u)
-    当仪器存在针孔盘激光背反射或分光镜静止杂散光晕（通常偏心、非中心对称）时，纯标量暗底与乘性平场无法消除
-    空白背景区上的重复棋盘格，反而在长条扫描中诱发光度均衡指数漂移。本函数用跨视野低分位（p15）提取候选
-    静止背景形态，但**严格在逐对去均值重叠差分上执行四重可辨识门控**（免疫逐视野曝光漂移、线性斜坡零空间
-    与同周期真实样本）：
-    1. 重叠观测能量比 `obs_ratio >= 0.20`；
-    2. 2-fold 留出重叠边交叉验证，两折均须满足 `alpha_fold in [0.25, 1.35]` 且留出 Huber 损失下降 >= 3%；
-    3. 全量 Huber IRLS 标定 `alpha in [0.30, 1.30]` 且总体重叠 Huber 损失下降 >= 5%；
-    4. ±1.0 px 候选场与联合几何扰动稳定性 `>= 0.50`。
+    为彻底阻断周期等于扫描步距的真实样本（AT=0，即使叠加任意逐视野基座偏移 a_k）泄漏进非参数 p15 候选，
+    统一采用可辨识分量分解 C = alpha_p * C_poly + alpha_r * R_nonpoly：
+    1. C_poly 严格由重叠差分空间 SVD 拟合，天然正交于所有同周期样本零空间；
+    2. 非多项式残余 R_nonpoly 必须在去除 C_poly 后的重叠残差上独立通过 obs_ratio >= 0.35、
+       2-fold 留出 CV（额外增益 >= 5%）、全量 Huber IRLS 与 ±1 px 位姿扰动四重门控后才允许叠加；
+    3. 仅当未提供人工标定暗场且去杂散光后存在独立空白背景视野时，才在干净堆栈上复核相机标量暗底。
     """
     n_tiles = len(planes)
     h, w = planes[0].shape
     if n_tiles < 12 or min(h, w) < 32:
         return base_dark, {"enabled": False, "reason": "too_few_tiles"}
+    if np.ptp(base_dark) > 0:
+        # A measured detector map already contains the stationary structure.
+        # Fitting the raw overlaps again would subtract its contrast twice.
+        return base_dark, {"enabled": False, "reason": "calibrated_dark_map"}
 
     ds_h, ds_w = min(h, 192), min(w, 192)
     stack = np.stack([cv2.resize(p, (ds_w, ds_h), interpolation=cv2.INTER_AREA) for p in planes], axis=0)
@@ -487,16 +570,23 @@ def _estimate_stationary_2d_dark_stray(
     p15_full = (
         cv2.resize(smooth_ds, (w, h), interpolation=cv2.INTER_CUBIC) if (ds_h != h or ds_w != w) else smooth_ds
     )
-    cand = (p15_full - float(np.mean(p15_full))).astype(np.float32)
-    cand_std = float(np.std(cand))
-    if not np.isfinite(cand_std) or cand_std <= 1e-6:
+    cand_full = (p15_full - float(np.mean(p15_full))).astype(np.float32)
+    cand_full_std = float(np.std(cand_full))
+    if not np.isfinite(cand_full_std) or cand_full_std <= 1e-6:
         return base_dark, {"enabled": False, "reason": "flat_candidate"}
+
+    poly_ds = _stationary_contrast_field(smooth_ds, pos_yx, (h, w))
+    cand_poly: np.ndarray | None = None
+    if poly_ds is not None:
+        poly_full = cv2.resize(poly_ds, (w, h), interpolation=cv2.INTER_CUBIC) if (ds_h != h or ds_w != w) else poly_ds
+        poly_zm = (poly_full - float(np.mean(poly_full))).astype(np.float32)
+        if np.isfinite(float(np.std(poly_zm))) and float(np.std(poly_zm)) > 1e-6:
+            cand_poly = poly_zm
 
     rows_coords: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
     rows_pair_ij: list[tuple[int, int]] = []
     rows_vi: list[np.ndarray] = []
     rows_y: list[np.ndarray] = []
-    rows_x: list[np.ndarray] = []
     rows_p: list[np.ndarray] = []
     pid = 0
     for i in range(n_tiles):
@@ -521,138 +611,226 @@ def _estimate_stationary_2d_dark_stray(
             if int(np.count_nonzero(fin)) < 24:
                 continue
             gi_f, gj_f, yj_f, xj_f = gi.ravel()[fin], gj.ravel()[fin], yj.ravel()[fin], xj.ravel()[fin]
-            ci = map_coordinates(cand, [gi_f, gj_f], order=1, mode="nearest")
-            cj = map_coordinates(cand, [yj_f, xj_f], order=1, mode="nearest")
             yv = diff[fin].astype(np.float64)
-            xv = (ci - cj).astype(np.float64)
             rows_coords.append((gi_f, gj_f, yj_f, xj_f))
             rows_pair_ij.append((i, j))
             rows_vi.append(vi.ravel()[fin])
             rows_y.append(yv - float(np.mean(yv)))
-            rows_x.append(xv - float(np.mean(xv)))
             rows_p.append(np.full(yv.size, pid, dtype=np.int32))
             pid += 1
 
     if pid < 4:
         return base_dark, {"enabled": False, "reason": "insufficient_overlaps", "overlap_pairs": int(pid)}
 
-    y = np.concatenate(rows_y)
-    x = np.concatenate(rows_x)
+    y_raw = np.concatenate(rows_y)
     p_all = np.concatenate(rows_p)
     counts = np.bincount(p_all)
 
     def _center_p(vec: np.ndarray) -> np.ndarray:
         return vec - (np.bincount(p_all, weights=vec) / counts)[p_all]
 
-    obs_ratio = float(np.std(x) / max(cand_std, 1e-12))
-    if obs_ratio < 0.20:
-        return base_dark, {"enabled": False, "reason": "low_obs_ratio", "obs_ratio": round(obs_ratio, 4)}
-
-    delta = 1.5 * (1.4826 * float(np.median(np.abs(y - float(np.median(y))))) + 1e-6)
-
-    def _huber(r: np.ndarray) -> float:
-        a = np.abs(r)
-        return float(np.mean(np.where(a <= delta, 0.5 * a * a, delta * (a - 0.5 * delta))))
-
-    l0 = _huber(y)
-    if not np.isfinite(l0) or l0 <= 1e-18:
-        return base_dark, {"enabled": False, "reason": "no_overlap_residual"}
-
-    # 2-fold 留出重叠边验证：要求两折均呈现一致且显著的杂散光残差下降
-    fold_stats: list[list[float]] = []
-    for fold in (0, 1):
-        tr = (p_all % 2) == fold
-        va = ~tr
-        den_tr = float(x[tr] @ x[tr])
-        if den_tr <= 1e-24:
-            return base_dark, {"enabled": False, "reason": "degenerate_fold"}
-        af = float((x[tr] @ y[tr]) / den_tr)
-        l_va0 = _huber(y[va])
-        gf = 1.0 - _huber(y[va] - af * x[va]) / max(l_va0, 1e-24)
-        fold_stats.append([round(af, 4), round(100.0 * gf, 2)])
-        if not (0.25 <= af <= 1.35) or gf < 0.03:
-            return base_dark, {
-                "enabled": False,
-                "reason": "failed_heldout_cv",
-                "obs_ratio": round(obs_ratio, 4),
-                "folds": fold_stats,
-            }
-
-    # 全量 Huber IRLS 标定唯一标量幅值 alpha
-    w_irls = np.ones_like(y)
-    alpha = 0.0
-    for _ in range(6):
-        den = float(np.sum(w_irls * x * x))
-        if den <= 1e-18:
-            alpha = 0.0
-            break
-        alpha = float(np.clip(float(np.sum(w_irls * x * y)) / den, 0.0, 1.3))
-        r_cur = y - alpha * x
-        mad = 1.4826 * float(np.median(np.abs(r_cur - float(np.median(r_cur))))) + 1e-6
-        w_irls = np.minimum(1.0, 1.35 * mad / np.maximum(np.abs(r_cur), 1e-9))
-
-    gain_all = 1.0 - _huber(y - alpha * x) / max(l0, 1e-24)
-    if not (0.30 <= alpha <= 1.30) or gain_all < 0.05:
-        return base_dark, {
-            "enabled": False,
-            "reason": "weak_gain",
-            "alpha": round(alpha, 4),
-            "gain_pct": round(100.0 * gain_all, 2),
-        }
-
-    # 联合 ±1.0 px 几何扰动稳定性检验（阻断周期样本亚像素抖动误扣）
-    a0 = float((x @ y) / max(float(x @ x), 1e-24))
-    if a0 <= 0.0:
-        return base_dark, {"enabled": False, "reason": "nonpositive_ls"}
-    min_stab = 1.0
-    for ddy, ddx in ((1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)):
-        xp = _center_p(
+    def _sample_diff(field_2d: np.ndarray, ddy: float = 0.0, ddx: float = 0.0) -> np.ndarray:
+        return _center_p(
             np.concatenate(
                 [
-                    map_coordinates(cand, [gi_f, gj_f], order=1, mode="nearest")
-                    - map_coordinates(cand, [yj_f + ddy, xj_f + ddx], order=1, mode="nearest")
+                    map_coordinates(field_2d, [gi_f, gj_f], order=1, mode="nearest")
+                    - map_coordinates(field_2d, [yj_f + ddy, xj_f + ddx], order=1, mode="nearest")
                     for gi_f, gj_f, yj_f, xj_f in rows_coords
                 ]
             ).astype(np.float64)
         )
-        yp = _center_p(
-            np.concatenate(
-                [
-                    vi_p - map_coordinates(planes[j_idx], [yj_f + ddy, xj_f + ddx], order=1, mode="nearest")
-                    for (_, j_idx), vi_p, (_, _, yj_f, xj_f) in zip(rows_pair_ij, rows_vi, rows_coords, strict=True)
-                ]
-            ).astype(np.float64)
-        )
-        dp = float(xp @ xp)
-        if dp <= 1e-24:
-            return base_dark, {"enabled": False, "reason": "degenerate_perturbation"}
-        ap = float((xp @ yp) / dp)
-        min_stab = min(min_stab, ap / a0)
-    if min_stab < 0.50:
-        return base_dark, {
-            "enabled": False,
-            "reason": "unstable_under_pose_perturbation",
+
+    yp_shifted: list[np.ndarray] | None = None
+
+    def _get_yp_shifted() -> list[np.ndarray]:
+        nonlocal yp_shifted
+        if yp_shifted is None:
+            yp_shifted = [
+                _center_p(
+                    np.concatenate(
+                        [
+                            vi_p - map_coordinates(planes[j_idx], [yj_f + ddy, xj_f + ddx], order=1, mode="nearest")
+                            for (_, j_idx), vi_p, (_, _, yj_f, xj_f) in zip(
+                                rows_pair_ij, rows_vi, rows_coords, strict=True
+                            )
+                        ]
+                    ).astype(np.float64)
+                )
+                for ddy, ddx in ((1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0))
+            ]
+        return yp_shifted
+
+    def _validate_candidate(
+        cand_map: np.ndarray,
+        target_y: np.ndarray,
+        *,
+        min_obs: float,
+        min_cv_gain: float,
+        min_full_gain: float,
+        base_field: np.ndarray | None = None,
+    ) -> tuple[bool, float, np.ndarray, dict[str, Any]]:
+        c_std = float(np.std(cand_map))
+        if not np.isfinite(c_std) or c_std <= 1e-6:
+            return False, 0.0, np.zeros_like(target_y), {"reason": "flat_candidate"}
+        x_vec = _sample_diff(cand_map)
+        obs_ratio = float(np.std(x_vec) / max(c_std, 1e-12))
+        if obs_ratio < min_obs:
+            return False, 0.0, x_vec, {"reason": "low_obs_ratio", "obs_ratio": round(obs_ratio, 4)}
+
+        delta = 1.5 * (1.4826 * float(np.median(np.abs(target_y - float(np.median(target_y))))) + 1e-6)
+
+        def _huber(r: np.ndarray) -> float:
+            a = np.abs(r)
+            return float(np.mean(np.where(a <= delta, 0.5 * a * a, delta * (a - 0.5 * delta))))
+
+        l0 = _huber(target_y)
+        if not np.isfinite(l0) or l0 <= 1e-18:
+            return False, 0.0, x_vec, {"reason": "no_overlap_residual"}
+
+        fold_stats: list[list[float]] = []
+        for fold in (0, 1):
+            tr = (p_all % 2) == fold
+            va = ~tr
+            den_tr = float(x_vec[tr] @ x_vec[tr])
+            if den_tr <= 1e-24:
+                return False, 0.0, x_vec, {"reason": "degenerate_fold"}
+            af = float((x_vec[tr] @ target_y[tr]) / den_tr)
+            l_va0 = _huber(target_y[va])
+            gf = 1.0 - _huber(target_y[va] - af * x_vec[va]) / max(l_va0, 1e-24)
+            fold_stats.append([round(af, 4), round(100.0 * gf, 2)])
+            if not (0.25 <= af <= 1.35) or gf < min_cv_gain:
+                return False, 0.0, x_vec, {
+                    "reason": "failed_heldout_cv",
+                    "obs_ratio": round(obs_ratio, 4),
+                    "folds": fold_stats,
+                }
+
+        w_irls = np.ones_like(target_y)
+        alpha = 0.0
+        for _ in range(6):
+            den = float(np.sum(w_irls * x_vec * x_vec))
+            if den <= 1e-18:
+                alpha = 0.0
+                break
+            alpha = float(np.clip(float(np.sum(w_irls * x_vec * target_y)) / den, 0.0, 1.3))
+            r_cur = target_y - alpha * x_vec
+            mad = 1.4826 * float(np.median(np.abs(r_cur - float(np.median(r_cur))))) + 1e-6
+            w_irls = np.minimum(1.0, 1.35 * mad / np.maximum(np.abs(r_cur), 1e-9))
+
+        gain_all = 1.0 - _huber(target_y - alpha * x_vec) / max(l0, 1e-24)
+        if not (0.30 <= alpha <= 1.30) or gain_all < min_full_gain:
+            return False, 0.0, x_vec, {
+                "reason": "weak_gain",
+                "alpha": round(alpha, 4),
+                "gain_pct": round(100.0 * gain_all, 2),
+            }
+
+        a0 = float((x_vec @ target_y) / max(float(x_vec @ x_vec), 1e-24))
+        if a0 <= 0.0:
+            return False, 0.0, x_vec, {"reason": "nonpositive_ls"}
+        min_stab = 1.0
+        y_shifts = _get_yp_shifted()
+        for (ddy, ddx), yp_base in zip(((1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)), y_shifts, strict=True):
+            xp = _sample_diff(cand_map, ddy, ddx)
+            yp = yp_base if base_field is None else (yp_base - _sample_diff(base_field, ddy, ddx))
+            dp = float(xp @ xp)
+            if dp <= 1e-24:
+                return False, 0.0, x_vec, {"reason": "degenerate_perturbation"}
+            ap = float((xp @ yp) / dp)
+            min_stab = min(min_stab, ap / a0)
+        if min_stab < 0.50:
+            return False, 0.0, x_vec, {
+                "reason": "unstable_under_pose_perturbation",
+                "stability": round(min_stab, 4),
+            }
+        return True, alpha, x_vec, {
+            "alpha": round(alpha, 4),
+            "obs_ratio": round(obs_ratio, 4),
+            "gain_pct": round(100.0 * gain_all, 2),
             "stability": round(min_stab, 4),
+            "folds": fold_stats,
         }
 
-    delta_2d = (np.float32(alpha) * cand).astype(np.float32)
-    base_scalar = float(np.mean(base_dark))
-    # 物理杂散光相对暗底最暗角非负叠加：D_2d(y,x) = D_cam + max(delta_2d - p1(delta_2d), 0)。
-    # 当阶段 1 径向斜率外推受强非对称杂散光干扰而严重低估基座（如跌至 34 cts 而全图 p1 实为 162 cts）时，
-    # 用下采样多视野 stack 的 1% 分位托底，既不误扣致密组织荧光，也阻止百级暗底漏入下游乘性均衡导致跨列漂移。
+    # 第一级：严格在重叠差分空间可辨识的光滑多项式分量（对任意周期纹理 + 逐视野基座偏移天然免疫）
+    delta_2d: np.ndarray | None = None
+    best_stats: dict[str, Any] = {"reason": "no_identifiable_candidate"}
+    residual_accepted = False
+    model_used = "none"
+
+    if cand_poly is not None:
+        ok_p, alpha_p, x_poly, stats_p = _validate_candidate(
+            cand_poly, y_raw, min_obs=0.20, min_cv_gain=0.03, min_full_gain=0.05
+        )
+        best_stats = stats_p
+        if ok_p:
+            delta_poly = (np.float32(alpha_p) * cand_poly).astype(np.float32)
+            delta_2d = delta_poly
+            model_used = "poly_diff"
+            # 第二级：仅对超出多项式子空间的非多项式残余独立检验可观测率与留出增量，阻断同周期纹理零空间泄漏
+            cand_resid = (cand_full - delta_poly).astype(np.float32)
+            cand_resid -= float(np.mean(cand_resid))
+            y_rem = y_raw - alpha_p * x_poly
+            ok_r, alpha_r, _, stats_r = _validate_candidate(
+                cand_resid,
+                y_rem,
+                min_obs=0.35,
+                min_cv_gain=0.05,
+                min_full_gain=0.05,
+                base_field=delta_poly,
+            )
+            if ok_r:
+                delta_2d = (delta_poly + np.float32(alpha_r) * cand_resid).astype(np.float32)
+                residual_accepted = True
+                model_used = "poly_plus_residual"
+                best_stats["residual_alpha"] = stats_r["alpha"]
+                best_stats["residual_obs_ratio"] = stats_r["obs_ratio"]
+                best_stats["residual_gain_pct"] = stats_r["gain_pct"]
+
+    if delta_2d is None:
+        # 多项式未能解释（如高度局域化的非多项式光斑）时，先扣除逐视野中位数再检查跨视野变化，
+        # 彻底防止“周期样本 + 逐视野基座漂移”绕过非参数分支。
+        tile_meds_ds = np.median(stack, axis=(1, 2), keepdims=True)
+        centered_stack = stack - tile_meds_ds
+        spread_c = np.percentile(centered_stack, 85.0, axis=0) - np.percentile(centered_stack, 15.0, axis=0)
+        if float(np.percentile(spread_c, 90.0)) < 1.5 * float(np.std(smooth_ds)):
+            return base_dark, {"enabled": False, "reason": "unobservable_stationary_field", **best_stats}
+        ok_f, alpha_f, _, stats_f = _validate_candidate(
+            cand_full, y_raw, min_obs=0.35, min_cv_gain=0.04, min_full_gain=0.05
+        )
+        if not ok_f:
+            return base_dark, {"enabled": False, **stats_f}
+        delta_2d = (np.float32(alpha_f) * cand_full).astype(np.float32)
+        best_stats = stats_f
+        model_used = "nonparametric"
+
     delta_floor = float(np.percentile(delta_2d, 1.0))
     stray_nonneg = np.maximum(delta_2d - np.float32(delta_floor), 0.0).astype(np.float32)
-    raw_p1 = float(np.percentile(stack, 1.0))
-    p15_floor = float(np.percentile(p15_full, 2.0))
-    eff_cam_floor = max(min(max(base_scalar, raw_p1), p15_floor), 0.0)
-    dark_2d = np.maximum(np.float32(eff_cam_floor) + stray_nonneg, 0.0).astype(np.float32)
+
+    # 仅在未提供人工标定暗场且去杂散光后的干净堆栈确实存在独立空白背景视野时，
+    # 才重算径向暗底（修复强偏心杂散光导致阶段 1 径向外推严重低估的问题，同时绝不误扣致密组织 DC）。
+    eff_base = base_dark
+    if not dark_is_calibrated:
+        stray_ds = (
+            cv2.resize(stray_nonneg, (ds_w, ds_h), interpolation=cv2.INTER_AREA)
+            if (ds_h != h or ds_w != w)
+            else stray_nonneg
+        )
+        clean_stack = np.maximum(stack - stray_ds[None, :, :], 0.0).astype(np.float32)
+        if _has_independent_empty_tile_floor(clean_stack):
+            re_pedestal = _estimate_pedestal_from_radial_floor(
+                clean_stack, dark_quantile=3.0, require_empty_tile_when_flat=True
+            )
+            if re_pedestal > float(np.mean(base_dark)):
+                eff_base = np.full((h, w), re_pedestal, dtype=np.float32)
+
+    base_scalar = float(np.mean(eff_base))
+    dark_2d = (eff_base + stray_nonneg).astype(np.float32)
     return dark_2d, {
         "enabled": True,
-        "alpha": round(alpha, 4),
-        "obs_ratio": round(obs_ratio, 4),
-        "gain_pct": round(100.0 * gain_all, 2),
-        "stability": round(min_stab, 4),
-        "folds": fold_stats,
+        "model": model_used,
+        "residual_accepted": residual_accepted,
+        "pedestal": base_scalar,
+        **best_stats,
         "ptp_counts": round(float(np.ptp(dark_2d)), 3),
     }
 
@@ -667,6 +845,8 @@ def estimate_vignetting_from_overlaps(
     normalization: str = "peak",
     bounds: tuple[float, float] = (0.35, 1.25),
     include_linear_tilt: bool = False,
+    tile_indices: Sequence[int] | np.ndarray | None = None,
+    dark_is_calibrated: bool = False,
 ) -> VignettingProfile:
     """阶段 3.5 重叠区对数比值暗角精确求解器（完全消除生物样本宏观亮度与占据率偏差）。
 
@@ -687,10 +867,25 @@ def estimate_vignetting_from_overlaps(
     if pos.shape[1] == 3:
         pos = pos[:, 1:3]
 
+    orig_idx = (
+        np.arange(n_tiles, dtype=np.int64)
+        if tile_indices is None
+        else np.asarray(tile_indices, dtype=np.int64).ravel()
+    )
+    if orig_idx.size != n_tiles:
+        raise ValueError(f"tile_indices 长度 {orig_idx.size} 与视野数 {n_tiles} 不一致")
+
     df = np.zeros((h, w), dtype=np.float32) if dark_offset is None else np.asarray(dark_offset, dtype=np.float32)
     stray_2d_info: dict[str, Any] = {"enabled": False, "reason": "not_applicable"}
     if modality == MODALITY_FLUORESCENCE and n_tiles >= 12:
-        df, stray_2d_info = _estimate_stationary_2d_dark_stray(raw_planes, planes, pos, df)
+        auto_cal = bool(
+            dark_offset is not None
+            and float(np.mean(df)) > 0.0
+            and not _has_independent_empty_tile_floor(np.stack(planes, axis=0))
+        )
+        df, stray_2d_info = _estimate_stationary_2d_dark_stray(
+            raw_planes, planes, pos, df, dark_is_calibrated=(dark_is_calibrated or auto_cal)
+        )
     net_planes = [np.maximum(p - df, 0.0).astype(np.float32) for p in planes]
 
     yc, xc = 0.5 * (h - 1.0), 0.5 * (w - 1.0)
@@ -710,7 +905,7 @@ def estimate_vignetting_from_overlaps(
     rows_coords: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
     rows_y: list[np.ndarray] = []
     rows_pair: list[np.ndarray] = []
-    pair_deltas: list[tuple[float, float]] = []
+    pair_deltas: list[tuple[float, float, int]] = []
     pair_idx = 0
 
     for i in range(n_tiles):
@@ -739,7 +934,7 @@ def estimate_vignetting_from_overlaps(
             rows_coords.append((gi[fg], gj[fg], yj[fg], xj[fg]))
             rows_y.append(np.log(vi[fg] / vj[fg]))
             rows_pair.append(np.full(int(fg.sum()), pair_idx, dtype=np.int32))
-            pair_deltas.append((dy, dx))
+            pair_deltas.append((dy, dx, int(orig_idx[j] - orig_idx[i])))
             pair_idx += 1
 
     ones = np.ones((h, w), dtype=np.float32)
@@ -754,7 +949,8 @@ def estimate_vignetting_from_overlaps(
             modality=modality,
             normalization=normalization,
             peak_to_corner=1.0,
-            diagnostics={"source": "overlap_ratios", "overlap_pairs": 0, "sparse_dark_bg": True},
+            diagnostics={"source": "overlap_ratios", "overlap_pairs": 0, "sparse_dark_bg": True,
+                         "stray_light_2d": stray_2d_info},
         )
 
     y_all = np.concatenate(rows_y)
@@ -831,48 +1027,53 @@ def estimate_vignetting_from_overlaps(
     tilt_source = "disabled"
     if not is_circular:
         # 优先使用双向时序可辨识光源斜坡求解（螺旋 / 蛇形等非单调扫描自动激活，单调光栅扫描严格跳过）：
-        # 对有序重叠对 (i < j)，顺时方向 (dx > 0) 观测 T + B，逆时方向 (dx < 0) 观测 T - B；
-        # 仅当顺/逆时均 >= 3 对且同号时，0.5 * (med_fwd + med_bwd) 精确消去曝光漂移与重叠区光漂白 B，
-        # 在稀疏暗背景与致密组织上均能无偏恢复真实光学照明斜坡 T。
-        def _bidir_tilt(fwd: list[float], bwd: list[float]) -> tuple[bool, float]:
+        # 按扫描时序间隔显式分离衰减与空间斜坡。
+        def _bidir_tilt(fwd, bwd) -> tuple[bool, float]:
             if len(fwd) < 3 or len(bwd) < 3:
                 return False, 0.0
-            af = np.asarray(fwd, dtype=np.float64)
-            ab = np.asarray(bwd, dtype=np.float64)
-            mf, mb = float(np.median(af)), float(np.median(ab))
-            # 当空间斜坡 T 被重叠区光漂白 B 部分抵消时，mb=T-B 可能略微过零；
-            # 用 |mf+mb| / (|mf|+|mb|) >= 0.45 连续判据：纯时序漂移/漂白 (T=0) 严格为 0，真实斜坡稳定通过
-            denom_fb = abs(mf) + abs(mb)
-            if denom_fb <= 1e-9 or abs(mf + mb) < 0.45 * denom_fb:
-                return True, 0.0
-            m_bal = 0.5 * (mf + mb)
-            se_f = max(float(np.median(np.abs(af - mf))) * 1.4826 / np.sqrt(len(af)), 0.005)
-            se_b = max(float(np.median(np.abs(ab - mb))) * 1.4826 / np.sqrt(len(ab)), 0.005)
-            se = max(0.5 * float(np.hypot(se_f, se_b)), 0.005)
-            shrink = (m_bal * m_bal) / (m_bal * m_bal + (2.0 * se) ** 2)
-            val = float(np.clip(shrink * m_bal, -0.25, 0.25))
-            return True, (val if abs(val) >= 0.01 else 0.0)
+            # r_ij / du = c_u + beta * (j-i) / du, likewise for v.
+            # Solve on both time directions with equal total influence. Pure
+            # temporal decay has zero intercept regardless of the two spans.
+            data = np.asarray(fwd + bwd, dtype=np.float64)
+            t, values = data.T
+            design = np.column_stack((np.ones_like(t), t / np.max(np.abs(t))))
+            balance = np.repeat([1 / len(fwd), 1 / len(bwd)], [len(fwd), len(bwd)])
+            weights = balance
+            for _ in range(6):
+                fit_weights = weights
+                gram = design.T @ (weights[:, None] * design)
+                if np.linalg.cond(gram) > 1e4:
+                    return True, 0.0
+                beta = np.linalg.solve(gram, design.T @ (weights * values))
+                residual = values - design @ beta
+                mad = 1.4826 * np.median(np.abs(residual - np.median(residual))) + 1e-6
+                weights = balance * np.minimum(1.0, 1.35 * mad / np.maximum(np.abs(residual), 1e-9))
+            m = float(beta[0])
+            influence = np.linalg.solve(gram, design.T)[0] * fit_weights
+            se = max(mad * float(np.linalg.norm(influence)), 0.005)
+            val = float(np.clip(m * m * m / (m * m + (2 * se) ** 2), -0.25, 0.25))
+            return True, val if abs(val) >= 0.01 else 0.0
 
-        cu_fwd: list[float] = []
-        cu_bwd: list[float] = []
-        cv_fwd: list[float] = []
-        cv_bwd: list[float] = []
+        cu_fwd: list[tuple[float, float]] = []
+        cu_bwd: list[tuple[float, float]] = []
+        cv_fwd: list[tuple[float, float]] = []
+        cv_bwd: list[tuple[float, float]] = []
         cu_samples: list[float] = []
         cv_samples: list[float] = []
         for p in range(pair_idx):
             m = p_all == p
-            dy_p, dx_p = pair_deltas[p]
+            dy_p, dx_p, span = pair_deltas[p]
             du_p = dy_p / rad
             dv_p = dx_p / rad
             pair_med = float(np.median(y_all[m] - phi_all[m] @ coeffs))
             if abs(du_p) > 1.5 * abs(dv_p) and abs(du_p) > 0.15:
                 val_u = pair_med / du_p
                 cu_samples.append(val_u)
-                (cu_fwd if du_p > 0.0 else cu_bwd).append(val_u)
+                (cu_fwd if du_p > 0.0 else cu_bwd).append((span / du_p, val_u))
             elif abs(dv_p) > 1.5 * abs(du_p) and abs(dv_p) > 0.15:
                 val_v = pair_med / dv_p
                 cv_samples.append(val_v)
-                (cv_fwd if dv_p > 0.0 else cv_bwd).append(val_v)
+                (cv_fwd if dv_p > 0.0 else cv_bwd).append((span / dv_p, val_v))
 
         bidir_u, c_u_bi = _bidir_tilt(cu_fwd, cu_bwd)
         bidir_v, c_v_bi = _bidir_tilt(cv_fwd, cv_bwd)
@@ -882,8 +1083,6 @@ def estimate_vignetting_from_overlaps(
         if bidir_v:
             c_v = c_v_bi
             c_v_ov = c_v_bi
-        if (bidir_u and c_u != 0.0) or (bidir_v and c_v != 0.0):
-            tilt_source = "bidirectional_temporal"
 
         # 缺乏双向时序覆盖的轴（例如单调光栅扫描）仅在显式启用 include_linear_tilt 时回退双不变量法
         need_fallback_u = include_linear_tilt and not bidir_u
@@ -943,6 +1142,10 @@ def estimate_vignetting_from_overlaps(
             if need_fallback_v and c_v_ov * c_v_in > 0.0:
                 c_v = float(np.sign(c_v_ov) * min(abs(c_v_ov), abs(c_v_in)))
                 tilt_source = "dual_invariant"
+
+        # A fallback on the other axis must not hide a bidirectional fit.
+        if (bidir_u and c_u != 0.0) or (bidir_v and c_v != 0.0):
+            tilt_source = "bidirectional_temporal"
 
     log_s64 = log_even64 + c_u * fu + c_v * fv
     s64 = np.exp(np.clip(log_s64 - float(log_s64.max()), -2.0, 0.5)).astype(np.float32)
@@ -1442,7 +1645,11 @@ def estimate_vignetting(
         dark_offset = cv2.resize(df, (w, h), interpolation=cv2.INTER_LINEAR) if df.shape != (h, w) else df
         pedestal = float(np.mean(dark_offset))
     elif estimate_dark and not is_brightfield:
-        pedestal = _estimate_pedestal_from_radial_floor(stack, dark_quantile=dark_quantile)
+        pedestal = _estimate_pedestal_from_radial_floor(
+            stack,
+            dark_quantile=dark_quantile,
+            require_empty_tile_when_flat=(n_tiles >= 12 and detected_modality == MODALITY_FLUORESCENCE),
+        )
         dark_offset = np.full((h, w), pedestal, dtype=np.float32)
     else:
         pedestal = 0.0

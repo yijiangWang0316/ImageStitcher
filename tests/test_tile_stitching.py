@@ -1800,3 +1800,440 @@ def test_bidirectional_temporal_tilt_separates_optical_tilt_from_bleaching_and_d
     )
     assert prof_decay.diagnostics["linear_tilt_uv"] == [0.0, 0.0]
     assert prof_decay.diagnostics["linear_tilt_source"] == "disabled"
+
+
+def test_dense_and_periodic_fluorescence_dark_field(tmp_path):
+    from image_stitcher.tile_stitching.flatfield_correction import estimate_vignetting_from_overlaps as fit
+
+    pos = np.array([(96 * i, 96 * j) for i in range(3) for j in range(5)])
+    y, x = np.mgrid[:128, :128]
+    halo = 85 * np.exp(-((y / 63.5 - 0.45) ** 2 / 0.45 + (x / 63.5 - 1.6) ** 2 / 0.35))
+    halo -= halo.min()
+    periodic = 100 * np.cos(2 * np.pi * y / 96 + 0.4) * np.cos(2 * np.pi * x / 96 + 0.7)
+    texture = gaussian_filter(np.random.default_rng(77).normal(size=(320, 512)), 2) * 80
+    for repeated in (True, False):
+        rng = np.random.default_rng(17)
+        tiles = [
+            (
+                100
+                + halo
+                + (200 + periodic if repeated else 450 + texture[i : i + 128, j : j + 128])
+                + rng.normal(size=x.shape)
+            ).astype("f")
+            for i, j in pos
+        ]
+        profile = fit(tiles, pos, dark_offset=np.full_like(x, 100, dtype="f"))
+        dark = profile.dark_offset
+        assert profile.diagnostics["stray_light_2d"]["enabled"]
+        assert dark.min() == 100
+        assert np.std(dark - halo) < (10 if repeated else 3)
+        if repeated:
+            assert np.sum((tiles[0] - dark) * periodic) / np.sum(periodic**2) > 0.95
+        dirty = [t.copy() for t in tiles]
+        dirty[1][30, 16], dirty[4][44, 12] = np.nan, np.inf
+        other = fit(dirty, pos, dark_offset=np.full_like(dark, 100))
+        assert np.isfinite(other.shading).all()
+        assert np.std(other.dark_offset - dark) < 0.1
+    calibrated = (100 + halo).astype("f")
+    np.testing.assert_array_equal(fit(tiles, pos, dark_offset=calibrated).dark_offset, calibrated)
+    volumes = [
+        np.stack([(t + (z - 7) ** 2 * 0.4 * texture[i : i + 128, j : j + 128]).astype("f") for z in range(15)])
+        for (i, j), t in zip(pos, tiles, strict=True)
+    ]
+    a, b, d, e = _phase_engines(tmp_path, volumes, pos, modality="fluorescence", equalize_exposure=True)
+    for diag in (d, e):
+        assert diag["vignetting"]["stray_light_2d"]["enabled"]
+    np.testing.assert_array_equal(d["dark_offset"], e["dark_offset"])
+    np.testing.assert_allclose(a, b, atol=1e-4, rtol=0)
+
+
+def test_temporal_tilt_unequal_acquisition_intervals():
+    from image_stitcher.tile_stitching.flatfield_correction import estimate_vignetting_from_overlaps as fit
+
+    order = [0, 1, 2, 3] + [i * 4 + j for j in (3, 2, 1, 0) for i in range(1, 5)]
+    pos = np.array([(i * 72, j * 72) for i in range(5) for j in range(4)])[order]
+    sample = np.random.default_rng(9).uniform(100, 240, (420, 320))
+    v = (np.arange(96) - 47.5) / np.hypot(47.5, 47.5)
+    for c in (0.0, 0.12):
+        tiles = [
+            (sample[i : i + 96, j : j + 96] * np.exp(-0.035 * k + c * v)).astype("f") for k, (i, j) in enumerate(pos)
+        ]
+        diag = fit(tiles, pos, include_linear_tilt=False).diagnostics
+        assert abs(diag["linear_tilt_uv"][1] - c) < 0.003
+
+
+def test_noise_floor_sparse_focus_and_periodic_hole_fill():
+    from image_stitcher.tile_stitching.photometry_equalizer import _estimate_hf_noise_sigma as sigma
+    from image_stitcher.tile_stitching.seam_blending import _fill_uncovered
+    from image_stitcher.tile_stitching.streaming_pipeline import _select_focus_slab_generic
+
+    y, x = np.mgrid[:128, :128]
+    assert sigma([np.ones_like(x)]) == 0
+    assert sigma([0.8 + 0.04 * np.cos(0.1 * y) * np.sin(0.2 * x)]) < 0.001
+    p = np.random.default_rng(9).poisson(1, x.shape).astype("f")
+    p[0, 0] = np.nan
+    assert abs(sigma([p]) - 1.0) < 0.1
+    for photons in (0.1, 4.0, 20.0):
+        counts = np.random.default_rng(32).poisson(photons, (256, 256)).astype(np.uint16)
+        assert abs(sigma([counts]) / np.sqrt(photons) - 1.0) < 0.12
+    for tid in (0, 2):
+
+        def score(k, zs, dim, tid=tid):
+            return np.array([float(k == tid and z == 2) for z in zs])
+
+        start, stop, fallback = _select_focus_slab_generic(4, 64, score)
+        assert not fallback and start <= 2 < stop
+
+    base = torch.zeros(1, 2048, 2048)
+    base[:, ::2, ::2] = 100
+    covered = torch.ones_like(base[0], dtype=torch.bool)
+    covered[100:140, 200:240] = False
+    _fill_uncovered(base, covered)
+    assert base[0, 120, 220] == 0
+
+
+_DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_blocked_real_dct_and_screened_solution(device, monkeypatch):
+    from scipy.fft import dct
+
+    from image_stitcher.tile_stitching import seam_blending as blend
+
+    rng = np.random.default_rng(4)
+    for n in (1, 2, 7, 22, 95, 128):
+        x = rng.normal(size=(3, 5, n)).astype("f")
+        t = torch.from_numpy(x).to(device)
+        spec = blend._dct1d_type2(t)
+        np.testing.assert_allclose(spec.cpu(), dct(x, type=2) / 2, atol=2e-5, rtol=0)
+        np.testing.assert_allclose(blend._idct1d_type2(spec).cpu(), x, atol=2e-6, rtol=0)
+
+    monkeypatch.setattr(blend, "_DCT_BLOCK_ELEMENTS", 2048)
+    u = torch.from_numpy(rng.normal(1.33, 0.002, (2, 97, 136)).astype("f")).to(device)
+    snapshot = u.clone()
+    result = blend._solve_screened_poisson_2d(u.diff(dim=1), u.diff(dim=2), u, screen_len_px=128)
+    torch.testing.assert_close(result, snapshot, atol=2e-5, rtol=0)
+    assert torch.equal(u, snapshot)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_striped_poisson_halo_mask_and_z_weight(device, monkeypatch):
+    from image_stitcher.tile_stitching import seam_blending as blend
+
+    rng = np.random.default_rng(11)
+    pos = np.array([[0, 0], [0, 78.4], [71.75, 0], [71.75, 78.4]])
+    tiles = [rng.poisson(4, (3, 96, 112)).astype("f") for _ in pos]
+    tiles[1][0, 32, 12] = np.nan
+    tiles[3][2, 53, 62] = np.inf
+    weights = np.ones((3, len(pos)))
+    weights[0, 0] = weights[-1, -1] = 1e-3
+    options = dict(mode="poisson", device=device, tile_weights_per_z=weights)
+    reference, cov = blend.assemble_tiles_stitch(tiles, pos, **options)
+    monkeypatch.setattr(blend, "_POISSON_STRIPE_THRESHOLD", 0)
+    monkeypatch.setattr(blend, "_POISSON_STRIPE_ELEMENTS", 6000)
+    actual, coverage = blend.assemble_tiles_stitch(tiles, pos, **options)
+    np.testing.assert_array_equal(coverage, cov)
+    assert np.isfinite(actual).all()
+    np.testing.assert_allclose(actual, reference, atol=1e-4, rtol=0)
+    assert actual.min() >= 0
+
+
+def test_multiband_local_pyramids_match_global_lattice():
+    from image_stitcher.tile_stitching import seam_blending as blend
+
+    pos = np.array([(87.25 * i, 100.25 * j) for i in range(4) for j in range(4)])
+    h, w = 359, 413
+    ctx = blend._prepare_multiband_context(
+        len(pos),
+        (97, 112),
+        pos,
+        h,
+        w,
+        feather_fraction=0.2,
+        pyramid_levels=4,
+        device=torch.device("cpu"),
+    )
+    assert sum(p[0].numel() for p in ctx.m_pyrs) < len(pos) * h * w / 3
+    for k, origin in enumerate(ctx.origins):
+        for level in range(ctx.n_levels):
+            fine, coarse = ctx.m_pyrs[k][level : level + 2]
+            full = torch.zeros((1, 1, *ctx.level_hws[level + 1]))
+            blend._pyramid_patch(full, origin, level + 1, coarse).copy_(coarse)
+            up = blend._upsample_to(full, ctx.level_hws[level])
+            ref = blend._pyramid_patch(up, origin, level, fine)
+            local = blend._upsample_patch(coarse, fine, ctx.level_hws[level], origin, level)
+            torch.testing.assert_close(local, ref, atol=1e-6, rtol=0)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_riesz_boundary_reuse_fft_calls_and_integrity(monkeypatch, device):
+    import hashlib
+
+    from image_stitcher.tile_stitching import periodic_dewrap as riesz
+
+    y, x = np.mgrid[:336, :504]
+    scene = (1.333 + 0.0004 * np.sin(0.14 * y) * np.cos(0.12 * x) + 0.004 * np.exp(-0.5 * (y / 0.45) ** 2)).astype("f")
+    pos = np.array([[0, 0], [0, 216], [144, 0], [144, 216]])
+    amps = [(0.014, 0.009), (-0.012, 0.011), (-0.010, -0.013), (0.013, -0.008)]
+    raw = [
+        scene[i : i + 192, j : j + 288] + _make_dpc_boundary_wrap_error(192, 288, a, b)
+        for (i, j), (a, b) in zip(pos, amps, strict=True)
+    ]
+    before = hashlib.sha256(np.stack(raw).tobytes()).digest()
+    plan = riesz.PeriodicRieszDewrapPlan(192, 288, device=device)
+    calls = []
+
+    def count(op):
+        def hook(v, *args, **kwargs):
+            calls.append(v.shape)
+            return op(v, *args, **kwargs)
+
+        return hook
+
+    for name in ("rfft2", "irfft2"):
+        monkeypatch.setattr(torch.fft, name, count(getattr(torch.fft, name)))
+    tb, lr, cleaned, _ = riesz.evaluate_slice_periodic_riesz(raw, pos, plan=plan)
+    assert tb and lr and len(calls) <= 0.65 * 60
+    for k, (p, (y, x)) in enumerate(zip(raw, pos, strict=True)):
+        probe = riesz._protect_outer_ridge(p, (y == 0, y == 144, x == 0, x == 216))
+        ref = plan.dewrap_plane(probe) + (p - probe)
+        np.testing.assert_allclose(cleaned[k], ref, atol=1e-6, rtol=0)
+    assert hashlib.sha256(np.stack(raw).tobytes()).digest() == before
+
+
+def test_streamed_bidir_tilt_and_striped_poisson_release_calibration(tmp_path, monkeypatch):
+    import inspect
+
+    from image_stitcher.tile_stitching import seam_blending as blend
+    from image_stitcher.tile_stitching import streaming_pipeline as stream
+
+    pos = build_nominal_grid_positions((3, 4), (96, 96), overlap=0.25, scan_order="snake")
+    sample = np.random.default_rng(91).uniform(100, 250, (240, 312))
+    v = (np.arange(96) - 47.5) / np.hypot(47.5, 47.5)
+    volumes = [
+        (
+            sample[i : i + 96, j : j + 96] * np.exp(-0.025 * k + 0.12 * v) * np.linspace(0.9, 1.1, 5)[:, None, None]
+        ).astype("f")
+        for k, (i, j) in enumerate(pos.astype(int))
+    ]
+    monkeypatch.setattr(blend, "_POISSON_STRIPE_THRESHOLD", 0)
+    seen = []
+
+    def audit(*args, **kwargs):
+        names = inspect.currentframe().f_back.f_locals.keys()
+        assert not set(names).intersection(
+            {
+                "slab_tiles",
+                "slab_means",
+                "z_aligned_means",
+                "raw_z",
+                "cleaned_c",
+                "pages",
+                "plane",
+                "z_aligned_corr",
+            }
+        )
+        seen.append(True)
+        return blend.assemble_tiles_stitch(*args, **kwargs)
+
+    monkeypatch.setattr(stream, "assemble_tiles_stitch", audit)
+    a, b, d, e = _phase_engines(
+        tmp_path,
+        volumes,
+        pos,
+        modality="fluorescence",
+        estimate_dark=False,
+        blend_mode="poisson",
+        equalize_exposure=True,
+        vignetting_mode="polynomial",
+    )
+    assert len(seen) == 5
+    for diag in (d, e):
+        assert diag["vignetting"]["linear_tilt_source"] == "bidirectional_temporal"
+        assert abs(diag["vignetting"]["linear_tilt_uv"][1] - 0.12) < 0.01
+    np.testing.assert_allclose(a, b, atol=1e-4, rtol=0)
+
+
+def test_phase21_periodic_stray_with_tile_baseline_shift_retains_signal():
+    """R-01: Per-tile additive baseline drift a*(k-7) must not bypass periodic specimen protection."""
+    from image_stitcher.tile_stitching import run_tile_stitching
+
+    h, w, step = 128, 128, 96
+    pos = np.array([(r * step, c * step) for r in range(3) for c in range(5)], dtype=np.float64)
+    y, x = np.mgrid[:h, :w].astype(np.float64)
+    u = np.linspace(-1.0, 1.0, h)[:, None]
+    v = np.linspace(-1.0, 1.0, w)[None, :]
+    stray = 85.0 * np.exp(-((u + 0.55) ** 2 / 0.45 + (v - 0.60) ** 2 / 0.35))
+    stray -= float(stray.min())
+    p = 2.0 * np.pi / float(step)
+    periodic = 100.0 * np.cos(p * y + 0.4) * np.cos(p * x + 0.7)
+    periodic_zm = periodic - float(periodic.mean())
+
+    for a in (0.0, 5.0, 10.0):
+        tiles = [(100.0 + 250.0 + periodic + stray + a * (k - 7.0)).astype(np.float32) for k in range(len(pos))]
+        res = run_tile_stitching(
+            tiles,
+            positions=pos,
+            register=False,
+            modality="fluorescence",
+            equalize_exposure=False,
+            blend_mode="overlap_cosine",
+            crop_to_valid=False,
+            device="cpu",
+        )
+        dark = res["diagnostics"]["dark_offset"]
+        # Projection of remaining signal onto periodic_zm must stay >= 90%
+        kept = (tiles[7] - dark).astype(np.float64)
+        kept -= float(kept.mean())
+        retention = float(np.sum(kept * periodic_zm) / np.sum(periodic_zm * periodic_zm))
+        assert retention >= 0.90, f"a={a}: periodic signal retention dropped to {retention:.3f}"
+
+
+def test_phase21_dense_tissue_bright_spots_preserve_unknown_dc():
+    """R-02: Bright puncta on a uniform dense fluorescent sheet must not trigger fake DC pedestal subtraction."""
+    from image_stitcher.tile_stitching.flatfield_correction import estimate_vignetting
+
+    h, w = 128, 128
+    u = np.linspace(-1.0, 1.0, h)[:, None]
+    v = np.linspace(-1.0, 1.0, w)[None, :]
+    stray = 85.0 * np.exp(-((u + 0.55) ** 2 / 0.45 + (v - 0.60) ** 2 / 0.35))
+    stray -= float(stray.min())
+    rng = np.random.default_rng(2026)
+
+    for spot_amp in (0.0, 100.0, 200.0, 400.0):
+        tiles = []
+        for _ in range(15):
+            img = 100.0 + 450.0 + stray + rng.normal(0.0, 2.0, size=(h, w))
+            if spot_amp > 0.0:
+                cy, cx = rng.uniform(20, h - 20), rng.uniform(20, w - 20)
+                yy, xx = np.mgrid[:h, :w]
+                img += spot_amp * np.exp(-((yy - cy) ** 2 + (xx - cx) ** 2) / 18.0)
+            tiles.append(img.astype(np.float32))
+        prof = estimate_vignetting(tiles, mode="auto", modality="fluorescence")
+        assert float(np.mean(prof.dark_offset)) == 0.0, (
+            f"spot_amp={spot_amp}: expected unknown DC preserved (0.0), got {float(np.mean(prof.dark_offset)):.2f}"
+        )
+
+
+def test_phase21_z_filtering_preserves_original_acquisition_time_indices(tmp_path):
+    """R-03: Filtering Z-out-of-bounds tiles must keep original acquisition indices so pure decay yields zero tilt."""
+    h, w = 96, 96
+    # 4x5 snake body (20 tiles) with 6 auxiliary Z-shifted tiles interleaved in acquisition order
+    from image_stitcher.tile_stitching.grid_layout import build_nominal_grid_positions
+
+    body_xy = build_nominal_grid_positions((4, 5), (h, w), overlap=0.25, scan_order="snake")
+    pos_list = []
+    # Interleave 6 auxiliary tiles shifted by z=+/-3 so they drop out of observed_z
+    aux_slots = {2, 6, 10, 14, 18, 22}
+    bi = 0
+    for k in range(26):
+        if k in aux_slots:
+            z_off = 3.0 if k % 4 == 2 else -3.0
+            ref_xy = body_xy[min(bi, 19)]
+            pos_list.append([z_off, float(ref_xy[0]), float(ref_xy[1])])
+        else:
+            pos_list.append([0.0, float(body_xy[bi, 0]), float(body_xy[bi, 1])])
+            bi += 1
+    pos = np.asarray(pos_list, dtype=np.float64)
+    full_h = int(np.max(pos[:, 1])) + h
+    full_w = int(np.max(pos[:, 2])) + w
+    rng_w = np.random.default_rng(303)
+    world = 200.0 + 40.0 * gaussian_filter(rng_w.normal(size=(full_h, full_w)), sigma=2.5)
+
+    volumes = []
+    for k, (_, r, c) in enumerate(pos):
+        decay = float(np.exp(-0.035 * k))
+        plane = (decay * world[int(r) : int(r) + h, int(c) : int(c) + w]).astype(np.float32)
+        volumes.append(np.repeat(plane[None, :, :], 5, axis=0))
+
+    _, _, d, e = _phase_engines(
+        tmp_path,
+        volumes,
+        pos,
+        modality="fluorescence",
+        estimate_dark=False,
+        blend_mode="overlap_cosine",
+        equalize_exposure=False,
+        vignetting_mode="polynomial",
+    )
+    for diag in (d, e):
+        tilt_uv = diag["vignetting"]["linear_tilt_uv"]
+        assert abs(tilt_uv[1]) < 1e-4, f"Spurious X tilt from Z-filtered time compression: {tilt_uv}"
+
+
+def test_phase21_poisson_nonnegativity_parity_across_engines_and_single_slice_nan(tmp_path):
+    """R-04: Signed quantitative phase must keep identical non-negativity across RAM, Streaming, and NaN."""
+    rng = np.random.default_rng(404)
+    h, w, step = 96, 112, 72
+    pos = np.array([[0.0, 0.0], [0.0, float(step)], [float(step), 0.0], [float(step), float(step)]], dtype=np.float64)
+    full_h, full_w = step + h, step + w
+    base = rng.poisson(3.0, size=(5, full_h, full_w)).astype(np.float32) * 0.002
+    base[2] -= 0.004  # Only middle slice negative; outer slices touch 0.0
+    pos_sub = pos + np.array([[0.0, 0.0], [0.25, 0.35], [0.15, 0.45], [0.35, 0.25]])
+    vols = [base[:, int(r) : int(r) + h, int(c) : int(c) + w].copy() for r, c in pos]
+
+    a, b, _, _ = _phase_engines(
+        tmp_path,
+        vols,
+        pos_sub,
+        modality="quantitative_phase",
+        vignetting_mode="none",
+        equalize_exposure=False,
+        blend_mode="poisson",
+    )
+    np.testing.assert_allclose(a, b, atol=2e-5, rtol=0)
+
+    # Also verify direct assemble_tiles_stitch: a single NaN on z=0 must not alter z=1..4!
+    from image_stitcher.tile_stitching.seam_blending import assemble_tiles_stitch
+
+    clean_out, _ = assemble_tiles_stitch(vols, pos_sub, mode="poisson", device="cpu")
+    dirty_vols = [v.copy() for v in vols]
+    dirty_vols[0][0, 10, 10] = np.nan
+    dirty_out, _ = assemble_tiles_stitch(dirty_vols, pos_sub, mode="poisson", device="cpu")
+    np.testing.assert_allclose(dirty_out[1:], clean_out[1:], atol=1e-6, rtol=0)
+
+
+def test_phase21_ultra_low_photon_haar_noise_and_bounded_resident_budget(tmp_path):
+    """R-05, R-06, R-09: Ultra-low-photon sigma != 0, bounded compressed-TIFF LRU, and no coarse focus regression."""
+    import tifffile
+
+    from image_stitcher.tile_stitching.photometry_equalizer import _estimate_hf_noise_sigma
+    from image_stitcher.tile_stitching.streaming_pipeline import (
+        LazyZTileReader,
+        _select_focus_z_slab_with_info,
+    )
+
+    rng = np.random.default_rng(909)
+    for lam in (0.003, 0.01, 0.02):
+        planes = [rng.poisson(lam, size=(256, 256)).astype(np.float32) for _ in range(4)]
+        est = _estimate_hf_noise_sigma(planes)
+        theory = float(np.sqrt(lam))
+        assert abs(est - theory) / theory < 0.20, f"lam={lam}: est={est:.4f} vs theory={theory:.4f}"
+
+    # R-05: Bounded resident budget evicts decoded single-IFD compressed volumes beyond budget
+    paths = []
+    for k in range(3):
+        p = tmp_path / f"comp_{k}.tif"
+        vol = np.full((16, 64, 64), k + 1, dtype=np.uint16)
+        tifffile.imwrite(str(p), vol, compression="deflate", photometric="minisblack", metadata={"axes": "ZYX"})
+        paths.append(p)
+    one_vol_bytes = 16 * 64 * 64 * 2
+    with LazyZTileReader(paths, z_dim=16, resident_budget_bytes=one_vol_bytes) as reader:
+        for k in range(3):
+            _ = reader.get_slice(k, 0)
+        decoded_count = sum(1 for acc in reader._accessors if acc._decoded_vol is not None)
+        assert decoded_count <= 1
+
+    # R-06: Staggered coarse focus preserves original baseline hits (Z=14 on 208-slice stack)
+    fpaths = []
+    for k in range(4):
+        p = tmp_path / f"focus_{k}.tif"
+        vol = np.zeros((208, 48, 48), dtype=np.float32)
+        if k != 2:  # rep_pos=2 is blank; others peak at Z=14
+            yy, xx = np.mgrid[:48, :48].astype(np.float32)
+            vol[14] = np.sin(0.5 * yy) * np.cos(0.5 * xx)
+        tifffile.imwrite(str(p), vol, photometric="minisblack", metadata={"axes": "ZYX"})
+        fpaths.append(p)
+    z0, z1, fallback = _select_focus_z_slab_with_info(fpaths, z_dim=208, max_reg_slices=11)
+    assert not fallback and z0 <= 14 < z1, f"Missed Z=14: got [{z0}, {z1})"
