@@ -29,7 +29,7 @@
 # 检查 Python / PyTorch / CUDA 状态与已注册算法
 python inference.py --check
 
-# 只读预检目录、通道、stitch_context.json、展开体积与引擎（不计算、不写盘）
+# 预检目录、通道、元数据、展开体积与引擎。会读取输入，不执行拼接或写盘。
 python inference.py "D:\data\my_3d_dataset" --dry-run
 python inference.py "D:\data\multi_channel_root" --channel all --dry-run
 ```
@@ -47,7 +47,7 @@ python inference.py "D:\data\2d_brightfield_3x4" -o "D:\out\bf_stitched.tif" \
   --rows 3 --cols 4 --overlap 0.20 --border-crop 32
 ```
 
-### 2.3 场景二：仪器采集目录与多通道像素严格套合
+### 2.3 仪器采集目录与多通道坐标复用
 
 目录或其父目录存在 `stitch_context.json` 时，会自动解析网格行列、重叠率（支持 `useRepeatRate=1.0` 零重叠）、预裁边和 Z 层间距：
 
@@ -59,7 +59,7 @@ python inference.py "D:\data\BRAIN_stitch" --channel "3D PGT" -o "D:\out\brain_p
 python inference.py "D:\data\BRAIN_stitch" --channel all -o "D:\out\brain_all"
 
 # 方式 C（多色荧光强推）：以结构最清晰的主通道（如 405nm）配准，
-# 自动将其全局 2D/3D 坐标复用给 561nm / 640nm 等副通道，确保合图逐像素对齐！
+# 将主通道几何坐标复用给 561nm / 640nm 等副通道
 python inference.py "D:\data\zebrafish_5x19" --channel all --reference-channel 405nm -o "D:\out\zebrafish"
 
 # 方式 D：后续单通道补拼时，从已有 .stitch_report.json 直接复用坐标
@@ -71,9 +71,15 @@ python inference.py "D:\data\zebrafish_5x19" --channel 640nm \
 python inference.py "D:\data\BRAIN_stitch" --channel all --ri-uint16 -o "D:\out\brain_all"
 ```
 
+复用坐标前，程序按自然排序核对视野数、编号顺序和裁边后横向尺寸。文件名相同可直接核对，否则会去除可识别的波长、通道和维度标签，再比较数字序列。固定行号也参与比较。例如 `405nm_row1_col0` 和 `640nm_row2_col0` 会被拒绝。若 `nameList` 声明的通道缺失或不足两片，批量复用会在写盘前停止。各通道可以有不同的位深，同一通道内的图块应同尺寸、同类型。
+
+从 3D 复用到 2D 时只取 Y、X，反向复用时各视野初始 Z 偏移为零。共用坐标不能消除色差、像素尺寸差异或采集间漂移。旧报告若缺少 `input_files`，程序仍按当前排序复用，并在预检与结果质检中提醒确认顺序。外部坐标不得包含重复 XY。单轴坐标绝对值和横向跨度上限为 100 万像素，单平面画布上限为 $2^{31}-1$ 像素，实际可处理尺寸还取决于可用内存。
+
 ### 2.4 场景三：实验室平场 / 暗场参考帧校准
 
 若实验现场拍摄了空白平场参考图或盖镜头暗场帧，直接传入即可（若同时开启 `--border-crop`，程序会自动按相同裁边宽度裁剪参考帧，严格对齐像素坐标）：
+
+仅支持一张二维灰度或彩色图。程序会按 TIFF 轴标签区分彩色图和 Z 栈，拒绝把 Z 栈当作颜色通道。此模式不接受 `--channel`、`--reference-channel`、`--positions-from`、`--flat-field` 或 `--dark-field`。
 
 ```bash
 python inference.py "D:\data\widefield_tiles" -o "D:\out\widefield.tif" \
@@ -105,16 +111,16 @@ python inference.py --mode remove-seams "D:\data\old_mosaic.png" -o "D:\out\heal
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `input_path` | 必填 | 图块目录 / 多通道根目录（`stitch`），或单张图像路径（`remove-seams`） |
-| `-o` / `--output` | `<输入>/ImageStitcher_output/` | 输出文件路径（单通道 / 单图去缝）或输出目录（`--channel all`）；硬拒绝覆盖原始输入原片、平场/暗场参考帧及 `--positions-from` 坐标报告 |
+| `-o` / `--output` | 拼接用 `<输入>/ImageStitcher_output/`，去缝用原图旁的 `*_healed` | 单通道或去缝传文件路径，`--channel all` 传目录。拒绝覆盖本次原片、校准帧及坐标报告 |
 | `--channel` | `None` | 指定单个通道子目录名，或 `all` 批量拼接全部通道 |
-| `--reference-channel` | `None` | 搭配 `--channel all` 使用：先配准该主通道并将坐标复用给其余通道（批前校验各通道视野数、序号与有效横向尺寸严格一致） |
-| `--positions-from` | `None` | 从既有 `.stitch_report.json` 读取并严格校验 `diagnostics.positions` 后跳过配准 |
+| `--reference-channel` | `None` | 搭配 `--channel all` 使用：先配准该主通道并将坐标复用给其余通道（批前校验各现存通道视野数、序号与有效横向尺寸严格一致，拒绝残缺/空通道目录；若元数据 `nameList` 中某个通道目录未拷贝到磁盘且现存通道仍 `>= 2` 个，自动提示跳过） |
+| `--positions-from` | `None` | 从报告读取坐标并跳过配准。若报告提供文件清单与尺寸，会与当前输入核对 |
 | `--pattern` | `auto` | 文件名通配符（`auto` 优先 TIFF，否则 PNG/JPG/BMP） |
 | `--flat-field` / `--dark-field` | `None` | 实测平场 / 暗场参考图路径（TIFF / PNG；若与原片同目录会自动排除出视野列表并纳入防覆盖保护） |
 | `--output-dtype` | 同原片 | 显式指定输出位深：`uint8` / `uint16` / `float32`（统一饱和转换无回绕） |
 | `--ri-uint16` | 关闭 | 对有效定量折射率浮点数据执行 `(RI - 1.0) * 65535` 线性编码 |
 | `--z-step-um` | 元数据或空 | 写入 ImageJ 3D TIFF 文件头的轴向物理层间距（微米） |
-| `--dry-run` | 关闭 | 兼容 `stitch` 与 `remove-seams`：执行与真实运行一致的完整预检并打印计划，零计算、零文件写入 |
+| `--dry-run` | 关闭 | 两种模式均支持。检查输入布局、校准帧、坐标与输出路径并打印计划，不拼接、不去缝、不写盘。仍需读取文件头或解码图像，无法预判坏页、权限变化或运行时内存不足 |
 | `--no-preview` / `--no-report` | 关闭 | 跳过 `_preview.png` 快速预览或 `.stitch_report.json` 报告输出 |
 
 ### 几何、模态与物理算法参数
@@ -153,7 +159,6 @@ python inference.py --mode remove-seams "D:\data\old_mosaic.png" -o "D:\out\heal
 ```python
 from image_stitcher import (
     inspect_directory_plan,
-    load_positions_from_report,
     stitch_directory,
 )
 
@@ -164,16 +169,16 @@ print(inspect_directory_plan("D:/data/zebrafish_5x19", channel="405nm")["summary
 res_405 = stitch_directory("D:/data/zebrafish_5x19", "D:/out/405nm.tif", channel="405nm")
 print(res_405["summary_text"])
 
-# 3. 副通道直接复用主通道坐标（或从 report.json 恢复），自动运行本通道 2D 杂散光/斜光/光度/融合
-solved_pos = load_positions_from_report(res_405["summary"]["report_json"])
+# 3. 用报告复用坐标，同时启用对原报告的防覆盖检查
 res_640 = stitch_directory(
     "D:/data/zebrafish_5x19",
     "D:/out/640nm.tif",
     channel="640nm",
-    positions=solved_pos,
-    register=False,
+    positions_source=res_405["summary"]["report_json"],
 )
 ```
+
+只需要坐标数组时可用 `load_positions_from_report(path)`。仅传 `positions=array, register=False` 时，程序无从核对原报告的文件清单或保护该报告路径。
 
 ### 4.2 内存数组级调用
 
@@ -229,6 +234,6 @@ stitched = res["outputs"]["image"]
 4. **载物台机械漂移极大导致部分边未锁住**：
    - 适当增大 `--max-shift`（如 `96` 或 `128`，不超过重叠带宽度 70%）。
 5. **超大单 IFD 压缩 TIFF 读取慢或内存吃紧**：
-   - 建议将原始输入保存为支持逐页随机读取的标准多 IFD TIFF；流式引擎在标定与融合全流程共享单一 `2 GiB` 有界压缩整卷缓存（单卷超 `2 GiB` 时不常驻内存，逐层按需解码以守住内存上限，但 I/O 耗时将显著增加）。
+   - 优先使用支持逐页随机读取的多 IFD TIFF。单 IFD 压缩栈的整卷常驻缓存上限为 `2 GiB`。超出预算的卷可能每层都要重新解码。临时解码、配准焦块、画布和显存另计。
 6. **无独立显卡或 GPU 被其他软件占用**：
    - 传 `--device cpu` 即可无缝切换；CPU 与 CUDA 在归一化/定量折射率标尺下最大绝对差保持在浮点容限内（典型 `<= 1e-5`，12-bit 原始计数下 `< 0.01 counts`）。

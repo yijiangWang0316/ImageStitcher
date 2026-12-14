@@ -18,11 +18,11 @@
 | 显微镜模态 | 典型数据特点 | 核心物理校正机制 | 默认融合策略 |
 | :--- | :--- | :--- | :--- |
 | **宽场荧光**（2D / 3D） | 暗底、亮细胞、含漫反射背景与灯源斜坡 | 暗底估计 + 重叠比值偶基底暗角 + 双向时序斜光解耦 + 噪声门限乘性均衡 | 中小图 `feather`；`>=12` 块大宽场 `poisson` |
-| **共聚焦 / 转盘共聚焦 / STED**（2D / 3D） | 稀疏荧光、暗背景或偏心转盘杂散光棋盘格 | 四重门控 **2D 驻定杂散光暗场扣除**（严格在重叠差分行空间求解 4/6 阶 Chebyshev 基底，杜绝周期样本零空间泄漏）+ 双向时序斜光与光漂白分离 + 噪声感知泊松 | 稀疏零背景 `feather`；大网格连续背景 `poisson` |
+| **共聚焦 / 转盘共聚焦 / STED**（2D / 3D） | 稀疏荧光、暗背景或偏心转盘杂散光棋盘格 | 四重门控 **2D 驻定杂散光暗场扣除**（在重叠差分的可辨识子空间中拟合 4/6 阶 Chebyshev 曲面，降低周期样本误扣风险）+ 双向时序斜光与光漂白分离 + 噪声感知泊松 | 稀疏零背景 `feather`；大网格连续背景 `poisson` |
 | **无标记定量相位 / 折射率**（3D PGT / ODT） | 围绕水基线 `n ≈ 1.333` 波动或有符号相位 | 逐层双门控 **2D Riesz 边界去卷绕**（保护外周细丝）+ 稀疏 Z 锚点可辨识加性碗面 + Z 平滑逐层基线均衡 | **`poisson`**（严格保持有符号 RI 标尺） |
-| **透射明场**（2D / 3D 灰度/RGB） | 亮背景、细胞吸光变暗 | 形态学闭运算亮背景包络 + 朗伯-比尔对数域配准 + 乘性平场 | `overlap_cosine` |
+| **透射明场**（2D 灰度或 RGB 转灰度，3D 单通道） | 亮背景、细胞吸光变暗 | 形态学闭运算亮背景包络 + 朗伯-比尔对数域配准 + 乘性平场 | `overlap_cosine` |
 
-> **多色荧光严格套合**：支持 `--channel all --reference-channel 405nm` 一键以结构最清晰的主通道配准并复用到全部副通道（`561nm`、`640nm` 等），也支持 `--positions-from <report.json>` 跨次运行复用坐标（前提：各通道具有相同的视野数量、对应的视野编号顺序与一致的有效横向尺寸；坐标复用仅保证共用同一几何平移网格，无法替代物镜色差或采集间漂移标定）。
+> **多通道共用坐标**。用 `--channel all --reference-channel 405nm` 复用主通道配准结果，或用 `--positions-from <report.json>` 复用已有报告。各通道须有相同的视野数、编号顺序与裁边后横向尺寸。旧报告缺少文件清单时会提示 `WARN`。共用坐标无法补偿物镜色差或采集间漂移。
 
 ---
 
@@ -33,9 +33,9 @@
   - 双窗口 halo 水平条带化梯度泊松（6918×12000 峰值显存降 **76.4%**、稳态提速 **61%**，178.5 MP 单层仅占 **2.51 GiB** 显存）；
   - 磁盘流式 3D 引擎实测跑通 **71.41 GB / 208 层真实 3D DRG（输出 48.04 GB BigTIFF）**，全程零 WDDM OOM。
 - **定量科学保真与数据安全**：
-  - 所有背景碗面、2D 杂散光、光源斜坡均经可辨识性子空间 + 留出交叉验证 + 位姿扰动门控，防周期样本与致密组织误扣；
+  - 分别检查碗面、杂散光和光源斜坡的可辨识性。无暗场标定且缺少前后景衰减证据时，保留未知荧光基线。
   - 独立连通岛屿隔离泊松与全链路 NaN/Inf 隔离；
-  - 原片/参考帧/坐标报告全覆盖保护（覆盖 `stitch` 与 `remove-seams` 双模式，含硬链接与大小写别名检查）+ 临时文件原子写盘 + 输入数组零原地修改。
+  - 写盘前检查原片、校准帧、坐标报告与输出的路径冲突，包括硬链接和大小写别名。单图去缝拒绝目录拼接专用的校准、坐标与通道参数。每个输出文件单独原子替换。
 
 ---
 
@@ -85,7 +85,7 @@ python inference.py "D:\data\tiles_3x4" -o "D:\out\stitched.tif" --rows 3 --cols
 # 4. 多色荧光采集根目录：以 405nm 为主通道配准，自动套合全部通道（561nm / 640nm 等）
 python inference.py "D:\data\zebrafish_5x19" --channel all --reference-channel 405nm -o "D:\out\zebrafish"
 
-# 5. 单独补拼某个副通道并复用既有报告的全局坐标（跳过重复配准，严格像素对齐）
+# 5. 单独补拼副通道并复用已有报告，跳过重复配准
 python inference.py "D:\data\zebrafish_5x19" --channel 640nm --positions-from "D:\out\zebrafish\405nm_stitched.stitch_report.json" -o "D:\out\zebrafish\640nm_stitched.tif"
 
 # 6. 使用实验室实测空白平场 / 暗场参考帧校准
@@ -103,7 +103,6 @@ python inference.py --mode remove-seams "D:\data\old_mosaic.png" -o "D:\out\clea
 ```python
 from image_stitcher import (
     inspect_directory_plan,
-    load_positions_from_report,
     remove_mosaic_seams,
     stitch_directory,
     stitch_tiles,
@@ -115,9 +114,10 @@ print(plan["summary_text"])
 res = stitch_directory("D:/data/sample_tiles", overlap=0.20)
 print(res["summary_text"])
 
-# 2. 多通道复用坐标（或从既有 .stitch_report.json 读取）
-pos = load_positions_from_report(res["summary"]["report_json"])
-res_ch2 = stitch_directory("D:/data/sample_root", channel="640nm", positions=pos, register=False)
+# 2. 复用已有报告，核对视野编号和有效尺寸
+res_ch2 = stitch_directory(
+    "D:/data/sample_root", channel="640nm", positions_source=res["summary"]["report_json"]
+)
 
 # 3. 内存数组级底层调用
 result = stitch_tiles(
@@ -167,7 +167,7 @@ ImageStitcher/
 │       ├── shading_solver.py            # 共享暗角补偿、分块均衡与二维调和消缝
 │       └── pipeline.py                  # 单图去缝主流程
 ├── docs/                                # 使用手册、架构说明、算法原理、实测报告与效果画廊
-├── tests/                               # 106 项单元测试、对抗数值回归、流式端到端与文档断链检查
+├── tests/                               # 单元测试、对抗数值回归、流式端到端与文档断链检查
 └── tmp/                                 # 本地临时区（.gitignore 忽略）
 ```
 

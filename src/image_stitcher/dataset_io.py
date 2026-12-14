@@ -384,29 +384,48 @@ def list_incomplete_channel_directories(
     exclude_dirs: Sequence[str | Path] | None = None,
     exclude_files: Sequence[str | Path] | None = None,
 ) -> list[tuple[Path, int]]:
-    """探测多通道根目录下仅包含 1 个原片文件的残缺通道子目录（防止多通道坐标复用时静默跳过缺片通道）。"""
+    """查找磁盘上已存在但残缺的通道目录（仅 1 张原片，或元数据明确声明但目录为空）。"""
     in_path = Path(input_dir)
     if not in_path.is_dir():
         return []
     in_path = _unwrap_single_wrapper_dir(in_path, pattern=pattern, exclude_dirs=exclude_dirs)
     excluded = {Path(d).resolve() for d in (exclude_dirs or ())}
+    names = load_stitch_context(in_path).raw.get("nameList") or []
+    declared = {str(name).casefold(): str(name) for name in names}
     incomplete: list[tuple[Path, int]] = []
     for sub in sorted(in_path.iterdir(), key=natural_sort_key):
-        if not sub.is_dir():
+        if not sub.is_dir() or sub.resolve() in excluded:
             continue
-        rp = sub.resolve()
-        if rp in excluded:
-            continue
-        low = sub.name.lower()
-        if any(low.startswith(pref) for pref in _IGNORED_SUBDIR_PREFIXES) or low in {"metadata", "logs", "qc"}:
-            continue
-        if _looks_like_output_directory(sub, pattern=pattern):
-            continue
+        low = sub.name.casefold()
+        is_declared = declared.pop(low, None) is not None
+        if not is_declared:
+            if any(low.startswith(pref) for pref in _IGNORED_SUBDIR_PREFIXES) or low in {"metadata", "logs", "qc"}:
+                continue
+            if _looks_like_output_directory(sub, pattern=pattern):
+                continue
         files = _list_matching_files(sub, pattern=pattern, exclude_files=exclude_files)
-        raw_files = [p for p in files if not _is_output_artifact_name(p)]
-        if len(raw_files) == 1:
-            incomplete.append((sub, 1))
+        n = sum(not _is_output_artifact_name(p) for p in files)
+        if n == 1 or (is_declared and n == 0):
+            incomplete.append((sub, n))
     return incomplete
+
+
+def list_missing_declared_channels(
+    input_dir: str | Path,
+    *,
+    pattern: str = "auto",
+    exclude_dirs: Sequence[str | Path] | None = None,
+) -> list[str]:
+    """列出 `stitch_context.json` 的 `nameList` 中声明但磁盘上不存在对应目录的通道名。"""
+    in_path = Path(input_dir)
+    if not in_path.is_dir():
+        return []
+    in_path = _unwrap_single_wrapper_dir(in_path, pattern=pattern, exclude_dirs=exclude_dirs)
+    names = load_stitch_context(in_path).raw.get("nameList") or []
+    if not names:
+        return []
+    existing = {sub.name.casefold() for sub in in_path.iterdir() if sub.is_dir()}
+    return [str(name) for name in names if str(name).casefold() not in existing]
 
 
 def discover_tile_files(
@@ -794,7 +813,46 @@ def format_stitch_summary(summary: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _validate_output_path(path: Path, *, image: bool = True) -> None:
+    """在预检和实际计算前检查能静态确定的路径与编码器错误。"""
+    if path.exists() and not path.is_file():
+        raise ValueError(f"输出路径不是普通文件：{path}")
+    for parent in path.parents:
+        if parent.exists():
+            if not parent.is_dir():
+                raise ValueError(f"输出路径的上级不是目录：{parent}")
+            break
+    if image and path.suffix.lower() not in TIFF_SUFFIXES and not cv2.haveImageWriter(path.suffix or ".png"):
+        raise ValueError(f"不支持的图像输出后缀：{path.suffix!r}")
+
+
+def _validate_tile_correspondence(reference: Sequence[Path], current: Sequence[Path]) -> None:
+    """同名可直接核对，否则仅剥离明确的通道和维度标签，保留固定行号等空间坐标。"""
+    marker = re.compile(r"(?i)(?<![a-z0-9])(?:\d+(?:\.\d+)?nm|(?:channel|ch|fl)[_-]?\d+|[23]d)(?![a-z0-9])")
+
+    def identities(files: Sequence[Path]) -> list[tuple[int, ...]]:
+        ids = []
+        for path in files:
+            stem = marker.sub("", path.stem)
+            ids.append(tuple(int(tok) for tok in re.findall(r"\d+", stem)))
+        return ids
+
+    ref = [p.stem.casefold() for p in reference]
+    if ref == [p.stem.casefold() for p in current] and len(set(ref)) == len(ref):
+        return
+    expected = identities(reference)
+    if not all(expected) or len(set(expected)) != len(expected) or expected != identities(current):
+        raise ValueError("视野编号不对应或无法唯一确认，请检查各通道文件名和排序后再复用坐标")
+
+
 _MAX_VALID_COORD_SPAN = 1_000_000.0
+
+
+def _validate_canvas_area(pos: np.ndarray, tile_hw: tuple[int, int] = (1, 1)) -> None:
+    # 流式引擎也必须为整张 XY 平面分配稠密缓冲，不能只限制单轴跨度。
+    h, w = np.ceil(np.ptp(pos[:, -2:], axis=0)).astype(np.int64) + tile_hw
+    if int(h) * int(w) > np.iinfo(np.int32).max:
+        raise ValueError(f"外部坐标要求的画布 {h}×{w} 超过单平面 2^31-1 像素限制")
 
 
 def _validate_positions_array(
@@ -824,7 +882,10 @@ def _validate_positions_array(
             for val in row:
                 if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, float, np.integer, np.floating)):
                     raise ValueError(f"{source_label}[{r_idx}] 包含非数值元素：{val!r}")
-                parsed_row.append(float(val))
+                try:
+                    parsed_row.append(float(val))
+                except OverflowError as exc:
+                    raise ValueError(f"{source_label}[{r_idx}] 的坐标超出数值范围") from exc
             rows_checked.append(parsed_row)
         pos = np.asarray(rows_checked, dtype=np.float64)
 
@@ -840,13 +901,13 @@ def _validate_positions_array(
     span_xy = np.ptp(xy, axis=0)
     if float(np.max(span_xy)) > _MAX_VALID_COORD_SPAN:
         raise ValueError(f"{source_label} 横向坐标跨度过大：{span_xy.tolist()}")
-    if pos.shape[0] >= 2 and float(np.max(span_xy)) < 1e-6:
-        raise ValueError(f"{source_label} 中全部 {pos.shape[0]} 个视野坐标完全重合，疑似损坏的坐标文件")
+    if len(np.unique(xy, axis=0)) < len(xy) or (len(xy) > 1 and float(np.max(span_xy)) < 1e-6):
+        raise ValueError(f"{source_label} 中存在横向坐标重合的视野，请检查坐标文件")
+    _validate_canvas_area(pos)
     return pos
 
 
-def load_positions_from_report(report_path: str | Path) -> np.ndarray:
-    """从既有 `.stitch_report.json` 诊断报告中加载并严格校验全局视野坐标 `(N, 2)` 或 `(N, 3)`。"""
+def _read_position_report(report_path: str | Path, expected_count: int | None = None) -> tuple[np.ndarray, dict]:
     p = Path(report_path)
     if not p.is_file():
         raise FileNotFoundError(f"找不到坐标参考报告文件：{p}")
@@ -857,7 +918,39 @@ def load_positions_from_report(report_path: str | Path) -> np.ndarray:
         raw_pos = data.get("positions")
     if raw_pos is None:
         raise ValueError(f"报告文件 {p.name} 中未找到 diagnostics.positions 字段")
-    return _validate_positions_array(raw_pos, source_label=f"报告文件 {p.name} 中的 positions")
+    pos = _validate_positions_array(
+        raw_pos, expected_count=expected_count, source_label=f"报告文件 {p.name} 中的 positions"
+    )
+    if "num_tiles" in data and (type(data["num_tiles"]) is not int or data["num_tiles"] != len(pos)):
+        raise ValueError("坐标报告 num_tiles 与视野数量不一致")
+    return pos, data
+
+
+def load_positions_from_report(report_path: str | Path) -> np.ndarray:
+    """从既有 `.stitch_report.json` 诊断报告中加载并严格校验全局视野坐标 `(N, 2)` 或 `(N, 3)`。"""
+    return _read_position_report(report_path)[0]
+
+
+def _check_position_reference(report: dict, files: Sequence[Path], eff_hw: tuple[int, int]) -> str | None:
+    if "input_tile_shape" in report:
+        shape = report["input_tile_shape"]
+        crop = report.get("border_crop_px", 0)
+        if (
+            not isinstance(shape, list)
+            or len(shape) not in (2, 3)
+            or any(type(n) is not int or n <= 0 for n in shape)
+            or type(crop) is not int
+            or crop < 0
+            or tuple(n - 2 * crop for n in shape[-2:]) != eff_hw
+        ):
+            raise ValueError(f"坐标报告与当前视野的有效横向尺寸不符，当前为 {eff_hw}")
+    if "input_files" not in report:
+        return "坐标报告无 input_files，无法核对视野顺序，请确认原始采集编号一致。"
+    names = report["input_files"]
+    if not isinstance(names, list) or len(names) != len(files) or not all(isinstance(n, str) and n for n in names):
+        raise ValueError("坐标报告 input_files 文件清单无效或与视野数量不一致")
+    _validate_tile_correspondence([Path(n.replace("\\", "/")) for n in names], files)
+    return None
 
 
 def _load_calibration_frame(
@@ -960,17 +1053,18 @@ def _build_directory_execution_plan(
     if positions_source is not None:
         protected_inputs.append(Path(positions_source))
     _check_output_conflicts_with_inputs(protected_inputs, planned_outputs)
+    for target in planned_outputs:
+        _validate_output_path(target, image=target != report_file)
 
     resolved_positions: np.ndarray | None = None
+    position_report = None
+    if positions_source is not None:
+        resolved_positions, position_report = _read_position_report(positions_source, len(tile_files))
     if positions is not None:
-        resolved_positions = _validate_positions_array(
-            positions, expected_count=len(tile_files), source_label="positions"
-        )
-    elif positions_source is not None:
-        loaded_pos = load_positions_from_report(positions_source)
-        resolved_positions = _validate_positions_array(
-            loaded_pos, expected_count=len(tile_files), source_label=f"报告 {Path(positions_source).name}"
-        )
+        supplied = _validate_positions_array(positions, expected_count=len(tile_files))
+        if resolved_positions is not None and not np.array_equal(supplied, resolved_positions):
+            raise ValueError("显式 positions 与 positions_source 的坐标不一致")
+        resolved_positions = supplied
 
     resolved_grid = grid_shape
     if resolved_positions is not None:
@@ -1039,9 +1133,22 @@ def _build_directory_execution_plan(
         dtype_str = str(first.dtype)
         est_gb = (len(tile_files) * first.size * 4) / (1024**3)
         is_3d = first.ndim == 3
+        del first
+        for path in tile_files[1:]:
+            tile = _read_tile_array(path)
+            if list(tile.shape) != tile_shape or str(tile.dtype) != dtype_str:
+                raise ValueError(f"{path.name} 尺寸或数据类型不一致，预期 {tile_shape} {dtype_str}")
+            del tile
 
     if resolved_crop < 0 or 2 * resolved_crop >= min(raw_hw[0], raw_hw[1]) - 16:
         raise ValueError(f"裁边宽度 border_crop_px={resolved_crop} 超出单视野尺寸 {raw_hw} 合法范围")
+
+    eff_hw = (raw_hw[0] - 2 * resolved_crop, raw_hw[1] - 2 * resolved_crop)
+    if resolved_positions is not None:
+        _validate_canvas_area(resolved_positions, eff_hw)
+    position_warning = None
+    if position_report is not None:
+        position_warning = _check_position_reference(position_report, tile_files, eff_hw)
 
     ff_arr = _load_calibration_frame(flat_field, raw_hw, resolved_crop)
     df_arr = _load_calibration_frame(dark_field, raw_hw, resolved_crop)
@@ -1076,7 +1183,10 @@ def _build_directory_execution_plan(
         f"计划输出   : {out_path}",
         "=" * 68,
     ]
+    if position_warning:
+        lines.insert(-1, f"[注意] {position_warning}")
     return {
+        "position_warning": position_warning,
         "tile_dir": tile_dir,
         "tile_files": tile_files,
         "ctx": ctx,
@@ -1096,7 +1206,7 @@ def _build_directory_execution_plan(
         "all_tiff": all_tiff,
         "stack_info": stack_info,
         "raw_hw": raw_hw,
-        "eff_hw": (raw_hw[0] - 2 * resolved_crop, raw_hw[1] - 2 * resolved_crop),
+        "eff_hw": eff_hw,
         "ff_arr": ff_arr,
         "df_arr": df_arr,
         "use_streaming": use_streaming,
@@ -1138,7 +1248,7 @@ def inspect_directory_plan(
     save_report_json: bool = True,
     save_preview: bool = True,
 ) -> dict[str, Any]:
-    """只读探测目录结构、元数据与执行计划（不写入任何文件，与真实执行共享完整校验）。"""
+    """只读探测目录结构和执行计划，与真实执行共享输入布局、坐标和输出路径静态检查。"""
     plan = _build_directory_execution_plan(
         input_dir,
         output_tif,
@@ -1215,7 +1325,10 @@ def stitch_directory(
     save_preview: bool = True,
     progress_callback: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """统一目录级 2D/3D 多模态拼接入口（自动识别元数据与数据规模，无缝切换内存 / 磁盘流式引擎）。"""
+    """自动识别元数据与数据规模，在内存和磁盘流式引擎间切换。
+
+    positions_source 指定既有报告时校验文件清单和尺寸（若提供），并直接使用报告坐标跳过配准。
+    """
     t_all0 = time.perf_counter()
     plan = _build_directory_execution_plan(
         input_dir,
@@ -1245,6 +1358,8 @@ def stitch_directory(
     preview_file = plan["preview_file"]
     report_file = plan["report_file"]
     resolved_positions = plan["resolved_positions"]
+    if positions_source is not None:
+        register = False
     resolved_grid = plan["resolved_grid"]
     grid_source = plan["grid_source"]
     resolved_crop = plan["resolved_crop"]
@@ -1368,6 +1483,9 @@ def stitch_directory(
 
     diag = res["diagnostics"]
     qa = _build_quality_assessment(len(tile_files), res["scalars"], diag, register=register)
+    if plan["position_warning"]:
+        qa["warnings"].append(plan["position_warning"])
+        qa["status"] = "WARN"
     total_seconds = time.perf_counter() - t_all0
     output_size_mb = out_path.stat().st_size / (1024.0 * 1024.0)
 

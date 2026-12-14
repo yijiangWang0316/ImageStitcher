@@ -229,6 +229,8 @@ def inspect_tiff_stack(tile_paths: Sequence[str | Path]) -> TileStackInfo:
     first_layout: TiffSeriesLayout | None = None
     for p in paths:
         layout = classify_tiff_file(p)
+        if first_layout is not None and layout.dtype != first_layout.dtype:
+            raise ValueError(f"视野数据类型不一致，首块为 {first_layout.dtype}，但 {p.name} 为 {layout.dtype}")
         if first_layout is None:
             first_layout = layout
         elif (layout.is_3d, layout.z_dim, layout.raw_h, layout.raw_w, layout.is_rgb) != (
@@ -326,6 +328,11 @@ class SingleIfdBudgetCache:
         self.budget_bytes = max(0, int(budget_bytes))
         self._items: OrderedDict[Path, np.ndarray] = OrderedDict()
         self._total_bytes = 0
+        self._sequential = False
+
+    def begin_sequential_scan(self) -> None:
+        """逐 Z 循环访问全部视野时固定常驻子集，避免每次缺页淘汰下一个要读的卷。"""
+        self._sequential = True
 
     @property
     def total_bytes(self) -> int:
@@ -343,6 +350,8 @@ class SingleIfdBudgetCache:
 
     def store(self, path: Path, vol: np.ndarray) -> bool:
         nbytes = int(vol.nbytes)
+        if self._sequential and path not in self._items and self._total_bytes + nbytes > self.budget_bytes:
+            return False
         if path in self._items:
             old = self._items.pop(path)
             self._total_bytes -= int(old.nbytes)
@@ -358,6 +367,7 @@ class SingleIfdBudgetCache:
     def clear(self) -> None:
         self._items.clear()
         self._total_bytes = 0
+        self._sequential = False
 
 
 def _store_resident_bounded(
@@ -510,13 +520,17 @@ class LazyZTileReader:
             self._shared_resident.clear()
 
 
-def _plane_focus_score(plane: np.ndarray, border_crop_px: int, target_dim: int = 256) -> float:
-    """计算单层二维切片的降采样梯度清晰度得分（对直流偏置、单点热噪声与非有限值均稳健）。"""
+def _focus_sample(plane: np.ndarray, border_crop_px: int, target_dim: int) -> np.ndarray:
     if border_crop_px > 0:
         plane = plane[border_crop_px:-border_crop_px, border_crop_px:-border_crop_px]
     step_y = max(1, plane.shape[0] // target_dim)
     step_x = max(1, plane.shape[1] // target_dim)
-    sub = np.asarray(plane[::step_y, ::step_x], dtype=np.float32)
+    return np.asarray(plane[::step_y, ::step_x], dtype=np.float32)
+
+
+def _plane_focus_score(plane: np.ndarray, border_crop_px: int, target_dim: int = 256) -> float:
+    """计算单层二维切片的降采样梯度清晰度得分（对直流偏置、单点热噪声与非有限值均稳健）。"""
+    sub = _focus_sample(plane, border_crop_px, target_dim)
     if sub.shape[0] < 2 or sub.shape[1] < 2:
         return 0.0
     dy = np.abs(np.diff(sub, axis=0))
@@ -542,10 +556,31 @@ def focus_anchor_in_slab(slabs: Sequence[np.ndarray]) -> int:
     return int(np.argmax(scores))
 
 
+def _score_focus_batch(
+    read: Callable[[int], np.ndarray], zs: Sequence[int], crop: int, target_dim: int
+) -> tuple[np.ndarray, bool]:
+    """复用首个探针判断是否存在空间相关结构，不增加读盘。"""
+    scores = np.empty(len(zs), dtype=np.float64)
+    structured = False
+    for i, z in enumerate(zs):
+        plane = read(int(z))
+        scores[i] = _plane_focus_score(plane, crop, target_dim)
+        if i == 0 and scores[i] > 1e-9:
+            sample = _focus_sample(plane, crop, target_dim)
+            if not np.all(np.isfinite(sample)):
+                continue
+            # 独立噪声的邻差均方约为 2 var(I)。只对相邻像素强相关的平稳内容缩减补扫。
+            sample = sample.astype(np.float64)
+            variance = np.var(sample)
+            dy, dx = np.diff(sample, axis=0), np.diff(sample, axis=1)
+            structured = bool(np.mean(dy * dy) + np.mean(dx * dx) < 2 * variance)
+    return scores, structured
+
+
 def _select_focus_slab_generic(
     n_tiles: int,
     z_dim: int,
-    read_score_batch: Callable[[int, Sequence[int], int], np.ndarray],
+    read_score_batch: Callable[[int, Sequence[int], int], np.ndarray | tuple[np.ndarray, bool]],
     *,
     max_reg_slices: int = 11,
 ) -> tuple[int, int, bool]:
@@ -567,6 +602,7 @@ def _select_focus_slab_generic(
     sampled_zs_per_tile: list[list[int]] = []
     sampled_scores_per_tile: list[np.ndarray] = []
     curves = []
+    all_structured = True
     for t_pos, tid in enumerate(sample_tile_ids):
         if t_pos in (rep_pos, anchor_pos):
             zs = np.asarray(sample_zs)
@@ -576,31 +612,40 @@ def _select_focus_slab_generic(
                 shift = 1 if t_pos < rep_pos else -1
             zs = np.clip(np.asarray(sample_zs) + shift, 0, z_dim - 1)
         zs_list = zs.tolist()
-        scores = read_score_batch(tid, zs_list, 256)
+        batch = read_score_batch(tid, zs_list, 256)
+        scores, structured = batch if isinstance(batch, tuple) else (batch, False)
+        all_structured &= structured
         sampled_zs_per_tile.append(zs_list)
         sampled_scores_per_tile.append(scores)
         curves.append(np.interp(np.arange(z_dim), zs, scores))
 
     def _aggregate_and_check(curves: np.ndarray) -> tuple[np.ndarray, bool]:
-        normed = curves.copy()
-        for r in range(normed.shape[0]):
-            med = float(np.median(normed[r]))
-            if med > 1e-9:
-                normed[r] /= med
-        agg = np.median(normed, axis=0)
-        if np.max(agg) <= 1e-9:
-            # A single illuminated tile can otherwise be outvoted by blanks.
-            agg = np.max(normed, axis=0)
-        s_min = float(np.min(agg))
-        s_max = float(np.max(agg))
-        has_peak = (s_max > 1e-9) and (s_max > 1.05 * max(s_min, 1e-9))
-        return agg, has_peak
+        levels = np.median(curves, axis=1, keepdims=True)
+        normed = curves / np.where(levels > 1e-9, levels, 1.0)
+        # 先移除各视野沿 Z 的基线。否则非零固定图案在中位数聚合时可能削平孤峰。
+        medians = np.median(normed, axis=1)
+        agg = np.median(normed - medians[:, None], axis=0)
+        if len(normed) > 1 and float(np.max(agg)) > 0.05 * max(float(np.median(medians)), 1e-9):
+            return agg, True
+
+        # 多数视野平坦时单独检验各代表视野。孤峰须显著高于读噪起伏。
+        mad = np.median(np.abs(normed - medians[:, None]), axis=1)
+        peaks = np.max(normed, axis=1)
+        valid = (peaks > 1.05 * np.maximum(medians, 1e-9)) & (peaks > medians + 5 * 1.4826 * mad)
+        if np.any(valid):
+            best = int(np.argmax(np.where(valid, peaks - medians, -np.inf)))
+            return normed[best], True
+        return agg, False
 
     full_scores, has_coarse_peak = _aggregate_and_check(np.stack(curves))
     if not has_coarse_peak:
-        # 粗抽样未发现峰（如极稀疏共聚焦仅单个孤立焦层落在抽样缝隙中，且居中代表视野恰好为空白）：
-        # 先补扫居中代表视野全部未采样 Z 层；若该视野整栈为空白，再依次补扫其余候选代表视野，命中即停。
-        candidate_order = [rep_pos] + [p for p in range(len(sample_tile_ids)) if p != rep_pos]
+        # 只有各代表视野均有空间相关结构且轴向稳定时，才将补扫限制为单个视野。
+        # 固定图案或读噪可产生平坦的非零梯度，单凭正基线无法排除空白视野。
+        probes = np.stack(sampled_scores_per_tile)
+        spread = np.ptp(probes, axis=1)
+        candidate_order = np.argsort(-spread, kind="stable")
+        if all_structured and np.all(spread <= 0.05 * np.median(probes, axis=1)):
+            candidate_order = candidate_order[:1]
         found_dense = False
         for cand_pos in candidate_order:
             cand_tid = sample_tile_ids[cand_pos]
@@ -612,17 +657,15 @@ def _select_focus_slab_generic(
             for z_i, val in zip(cand_zs, cand_scores, strict=True):
                 full_cand[z_i] = val
             if extra:
-                extra_scores = read_score_batch(cand_tid, extra, 128)
+                # 与粗采样使用同一空间步长，避免把分辨率变化当作 Z 向峰值。
+                batch = read_score_batch(cand_tid, extra, 256)
+                extra_scores = batch[0] if isinstance(batch, tuple) else batch
                 for z_i, val in zip(extra, extra_scores, strict=True):
                     full_cand[z_i] = val
             agg_dense, has_dense_peak = _aggregate_and_check(full_cand[None, :])
             if has_dense_peak:
                 full_scores = agg_dense
                 found_dense = True
-                break
-            # 若当前代表视野本身已有非零梯度结构（只是沿 Z 均匀无峰），无需再扫描其他视野浪费 I/O；
-            # 仅当当前代表视野整栈全为空白（max <= 1e-9）时，才继续探测下一个候选视野。
-            if float(np.max(full_cand)) > 1e-9:
                 break
         if not found_dense:
             mid_start = (z_dim - win) // 2
@@ -652,9 +695,8 @@ def select_focus_z_slab_from_volumes(
         return 0, 0, False
     z_dim = int(volumes[0].shape[0])
 
-    def _score_mem(tid: int, zs: Sequence[int], target_dim: int) -> np.ndarray:
-        vol = volumes[tid]
-        return np.array([_plane_focus_score(vol[int(z)], border_crop_px, target_dim) for z in zs], dtype=np.float64)
+    def _score_mem(tid: int, zs: Sequence[int], target_dim: int) -> tuple[np.ndarray, bool]:
+        return _score_focus_batch(volumes[tid].__getitem__, zs, border_crop_px, target_dim)
 
     return _select_focus_slab_generic(len(volumes), z_dim, _score_mem, max_reg_slices=max_reg_slices)
 
@@ -672,12 +714,9 @@ def _select_focus_z_slab_with_info(
     if resident is None:
         resident = SingleIfdBudgetCache()
 
-    def _score_disk(tid: int, zs: Sequence[int], target_dim: int) -> np.ndarray:
+    def _score_disk(tid: int, zs: Sequence[int], target_dim: int) -> tuple[np.ndarray, bool]:
         with _calibration_reader(paths[tid], z_dim, resident) as read:
-            return np.array(
-                [_plane_focus_score(read(int(z)), border_crop_px, target_dim) for z in zs],
-                dtype=np.float64,
-            )
+            return _score_focus_batch(read, zs, border_crop_px, target_dim)
 
     return _select_focus_slab_generic(len(paths), int(z_dim), _score_disk, max_reg_slices=max_reg_slices)
 
@@ -931,10 +970,15 @@ def run_streaming_3d_stitching(
         # For short stacks every page is already in the registration slab.
         # Reuse those raw samples for the anchors and fusion, including the rim.
         reuse_slab = slab_depth == z_dim
+        all_resident = all(p in resident for p in paths)
         for p in paths:
             if p in resident:
                 sample = resident[p][reg_z_start:reg_z_end]
-                slab_tiles.append(sample[:, crop:-crop, crop:-crop] if crop else sample)
+                if crop:
+                    sample = sample[:, crop:-crop, crop:-crop]
+                # 缺页会触发 LRU 淘汰，焦块视图不能在缓存外继续持有已经淘汰的整卷。
+                slab_tiles.append(sample if all_resident else sample.copy())
+                del sample
                 continue
             with _calibration_reader(p, z_dim, resident) as read:
                 hw = (raw_h, raw_w) if reuse_slab else tile_hw
@@ -1136,6 +1180,7 @@ def run_streaming_3d_stitching(
     def _open_reader():
         if all(p in resident for p in paths):
             return nullcontext(None)
+        resident.begin_sequential_scan()
         return LazyZTileReader(
             paths,
             z_dim=z_dim,

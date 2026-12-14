@@ -168,9 +168,8 @@ def _estimate_pedestal_from_radial_floor(
             d_est = float(np.median(d_candidates))
             return float(np.clip(d_est, 0.0, float(np.min(f_out_tiles)) * 0.80))
 
-    # 仅在已确认存在真实径向暗角调制（f_in > 1.035 * f_out）但小前景斑点稀疏未填满 p92 时，
-    # 保守取外环底噪的 25% 辅助暗角恢复；照明平坦情形已在上方直接返回 0.0 保留未知 DC。
-    return float(np.clip(0.25 * float(np.min(f_out_tiles)), 0.0, float(np.min(f_out_tiles)) * 0.50))
+    # 仅凭内外环低分位之差无法辨别暗角和真实样本结构，不能按外环亮度的固定比例扣暗底。
+    return 0.0
 
 
 def _fit_multiplicative_polynomial(
@@ -476,8 +475,8 @@ def _stationary_contrast_field(
 ) -> np.ndarray | None:
     """严格仅从重叠差分算子 L(field) 的可辨识行空间求解光滑 2D Chebyshev 杂散光候选。
 
-    由于任何与载物台步距同周期的真实样本 T 恒满足 L(T) = 0，右端项 L(field) 天然对任意振幅 A 的
-    周期结构（无论强弱）及逐视野基座漂移完全免疫，杜绝零空间分量泄漏进暗场估计。
+    理想配准下与载物台步距同周期的样本满足 L(T) = 0。实际亚像素采样、插值和噪声
+    仍会造成残差，因此候选还需通过原始分辨率下的重叠验证。
     """
     h, w = tile_hw
     dh, dw = field.shape
@@ -504,8 +503,9 @@ def _stationary_contrast_field(
             if key in steps:
                 continue
             steps.add(key)
-            sy = dy * (dh - 1.0) / max(h - 1.0, 1.0)
-            sx = dx * (dw - 1.0) / max(w - 1.0, 1.0)
+            # INTER_AREA 将像素中心映为 (x + 0.5) * dw / w - 0.5，平移差中半像素项相消。
+            sy = dy * dh / h
+            sx = dx * dw / w
             y, x = yy - sy, xx - sx
             ok = (y >= 0) & (y <= dh - 1) & (x >= 0) & (x <= dw - 1)
             sel = np.flatnonzero(ok)[:: max(1, int(ok.sum()) // 2048)]
@@ -541,7 +541,7 @@ def _estimate_stationary_2d_dark_stray(
 
     物理根因（转盘共聚焦 / 宽场荧光）：
         I_k(u) = g_k * S(u) * F(p) + D(u)
-    为从数学上根除周期等于扫描步距的真实样本（LT=0，无论强弱 A 及逐视野基座偏移 a_k）的零空间泄漏：
+    为抑制周期等于扫描步距的真实样本及逐视野基座偏移向杂散光估计泄漏：
     1. 所有候选（基础 4 阶与精细 6 阶增量）均严格仅由重叠差分算子 L(p15_p10_centered) 的 SVD 可辨识
        行空间求解，绝不直接引用未投影的原始经验分位图 `cand_full`；
     2. 每个层级候选均须在实际重叠残差 `y_raw` 上独立通过 obs_ratio、2-fold 留出 CV、全量 Huber IRLS
@@ -560,8 +560,7 @@ def _estimate_stationary_2d_dark_stray(
 
     ds_h, ds_w = min(h, 192), min(w, 192)
     raw_stack_ds = np.stack([cv2.resize(p, (ds_w, ds_h), interpolation=cv2.INTER_AREA) for p in planes], axis=0)
-    # 先扣每块自身的 10% 低分位基座，在不破坏稀疏空白视野的同时严格消除逐视野加性基座偏移 a_k，
-    # 且在送入 L 前不做边界模糊，确保周期等于步距的真实样本在边界像素仍严格满足 L(T) = 0。
+    # 扣除每块自身的低分位基座，在差分前避免额外的边界模糊。
     centered_ds = []
     for t_ds in raw_stack_ds:
         fin = t_ds[np.isfinite(t_ds)]
@@ -1782,11 +1781,15 @@ def estimate_vignetting(
             envelope_ds, weight_ds, (h, w), basis=resolved_mode, asymmetric_sign=asym_sign
         )
     else:
-        poly_shading, coeffs = _fit_multiplicative_polynomial(
-            envelope_ds, weight_ds, (h, w), basis="polynomial", asymmetric_sign=asym_sign
+        # 直接在 log(r) 上平滑整个照明场会把外圈的真实曲率抹平。先拟合全局趋势，
+        # 只对相对残差做极坐标平滑，在缩略图上合成后再一次性还原到原分辨率。
+        poly_ds, coeffs = _fit_multiplicative_polynomial(
+            envelope_ds, weight_ds, (ds_h, ds_w), basis="polynomial", asymmetric_sign=asym_sign
         )
-        lp_shading = _fit_log_polar_surface(envelope_ds, weight_ds, (h, w))
-        raw_shading = 0.5 * lp_shading + 0.5 * poly_shading
+        relative = envelope_ds / np.maximum(poly_ds, 1e-5)
+        residual = _fit_log_polar_surface(relative, weight_ds, (ds_h, ds_w))
+        fitted = poly_ds * (0.5 + 0.5 * residual)
+        raw_shading = cv2.resize(fitted, (w, h), interpolation=cv2.INTER_CUBIC) if fitted.shape != (h, w) else fitted
 
     ref = max(float(np.max(raw_shading) if normalization == "peak" else np.mean(raw_shading)), 1e-6)
     shading = np.clip(raw_shading / ref, lo_bound, hi_bound).astype(np.float32)

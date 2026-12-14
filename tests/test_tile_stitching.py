@@ -2381,3 +2381,115 @@ def test_phase22_identifiable_stray_dc_nonneg_focus_haar_fill_and_cufft(tmp_path
             m0[:, 50 + z * 8 : 53 + z * 8] = np.nan
             assemble_tiles_stitch([m0, a1], pos2, mode="poisson", device="cuda:0")
         assert torch.backends.cuda.cufft_plan_cache.size == 0
+
+
+@pytest.mark.parametrize("rows,cols", [(2, 2), (3, 5)])
+def test_periodic_dense_dark_details_survive_uncalibrated_floor(rows, cols):
+    y, x = np.mgrid[:128, :128]
+    radius = np.hypot((y - 64 + 48) % 96 - 48, (x - 64 + 48) % 96 - 48)
+    tile = np.where(radius < 40, 1400, 550).astype("f")
+    tile[radius < 2.5] = 5
+    pos = np.array([(96 * i, 96 * j) for i in range(rows) for j in range(cols)])
+    result = stitch_tiles(
+        [tile.copy() for _ in pos], positions=pos, register=False, modality="fluorescence", device="cpu"
+    )
+    np.testing.assert_allclose(result["diagnostics"]["dark_offset"], 0, atol=1e-5)
+    np.testing.assert_allclose(result["outputs"]["image"][:128, :128], tile, atol=0.001, rtol=0)
+
+
+def test_single_ifd_eviction_releases_volume_behind_focus_slab(tmp_path, monkeypatch):
+    import weakref
+
+    import tifffile
+
+    from image_stitcher.tile_stitching import streaming_pipeline as stream
+
+    vol = np.broadcast_to(np.arange(24, dtype=np.uint16)[:, None, None], (24, 64, 64)).copy()
+    paths = [tmp_path / f"v{i}.tif" for i in range(4)]
+    for i, path in enumerate(paths):
+        tifffile.imwrite(path, vol + i, volumetric=True, compression="deflate", photometric="minisblack")
+    monkeypatch.setattr(stream, "_DEFAULT_RESIDENT_BUDGET_BYTES", 3 * vol.nbytes)
+    store = stream.SingleIfdBudgetCache.store
+    estimate = stream.estimate_vignetting
+    volumes = []
+    at_calibration = []
+
+    def watch_store(cache, path, array):
+        volumes.append(weakref.ref(array))
+        return store(cache, path, array)
+
+    def watch_calibration(*args, **kwargs):
+        at_calibration.append(sum(ref() is not None for ref in volumes))
+        return estimate(*args, **kwargs)
+
+    monkeypatch.setattr(stream.SingleIfdBudgetCache, "store", watch_store)
+    monkeypatch.setattr(stream, "estimate_vignetting", watch_calibration)
+    out = tmp_path / "mosaic.tif"
+    stream.run_streaming_3d_stitching(
+        paths, out, positions=[[0, 0], [0, 48], [48, 0], [48, 48]], register=False, device="cpu",
+        modality="fluorescence", vignetting_mode="none", equalize_exposure=False, blend_mode="overlap_cosine",
+    )
+    assert at_calibration and 0 < max(at_calibration) <= 3
+    assert all(ref() is None for ref in volumes)
+    assert len(volumes) < 2 * len(paths) + 2 * len(vol)
+    np.testing.assert_array_equal(tifffile.imread(out)[:, 0, 0], np.arange(len(vol)))
+
+
+def test_sparse_focus_survives_fixed_pattern_and_read_noise(tmp_path):
+    import tifffile
+
+    from image_stitcher.tile_stitching import streaming_pipeline as stream
+
+    rng = np.random.default_rng(22)
+    y, x = np.mgrid[:96, :96]
+    peak = (100 * np.sin(0.5 * y) * np.cos(0.5 * x)).astype("f")
+    volumes = [rng.normal(100, 0.01, (208, 96, 96)).astype("f") for _ in range(4)]
+    for k in (0, 1, 3):
+        volumes[k][17] += peak
+    paths = [tmp_path / f"focus{i}.tif" for i in range(4)]
+    for path, v in zip(paths, volumes, strict=True):
+        tifffile.imwrite(path, v, photometric="minisblack")
+    slab = stream.select_focus_z_slab_from_volumes(volumes, border_crop_px=0)
+    assert slab == stream._select_focus_z_slab_with_info(paths, z_dim=208)
+    assert not slab[2] and slab[0] <= 17 < slab[1]
+
+    # 同一固定图案覆盖每个视野，唯一空白视野从中间换到首位仍须命中。
+    fixed = rng.normal(100, 0.01, (96, 96)).astype("f")
+    for k, volume in enumerate(volumes):
+        volume[:] = fixed
+        if k != 0:
+            volume[17] += peak
+    start, stop, fallback = stream.select_focus_z_slab_from_volumes(volumes)
+    assert not fallback and start <= 17 < stop
+
+    for background, blank in (((0.01,) * 4, 0), ((0.01,) * 4, 2), ((0.0, 0.0, 0.01, 0.0), 2)):
+        for target in range(208):
+
+            def score(tid, zs, dim, target=target, background=background, blank=blank):
+                return np.array([background[tid] + 100 * float(tid != blank and z == target) for z in zs])
+
+            start, stop, fallback = stream._select_focus_slab_generic(4, 208, score)
+            assert not fallback and start <= target < stop
+
+    _, _, fallback = stream._select_focus_slab_generic(4, 208, lambda tid, zs, dim: np.full(len(zs), 0.01))
+    assert fallback
+
+
+def test_stationary_field_uses_area_resize_pixel_centers():
+    """非正方形视野缩至 192² 后，两个采集步距都恰为 144 个缩略像素。"""
+    import cv2
+
+    from image_stitcher.tile_stitching.flatfield_correction import _stationary_contrast_field
+
+    y, x = np.mgrid[:320, :512]
+    sample = 100 * np.cos(2 * np.pi * y / 240 + 0.4) * np.cos(2 * np.pi * x / 384 + 0.7)
+    stray = 85 * np.exp(-((y / 160 - 0.45) ** 2 / 0.45 + (x / 256 - 1.6) ** 2 / 0.35))
+    positions = np.array([[0, 0], [0, 384], [240, 0], [240, 384]])
+
+    def estimate(field):
+        small = cv2.resize(field, (192, 192), interpolation=cv2.INTER_AREA)
+        return _stationary_contrast_field(small, positions, field.shape)
+
+    baseline = estimate(stray)
+    assert np.ptp(baseline) > 10
+    np.testing.assert_allclose(estimate(stray + sample), baseline, atol=1e-4, rtol=0)

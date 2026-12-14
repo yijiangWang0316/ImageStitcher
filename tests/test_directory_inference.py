@@ -1060,3 +1060,138 @@ def test_phase22_p0_guards_unified_dry_run_multichannel_and_calibration_exclusio
     _check_mc_reject("mc_single", [("tile_0.tif", (96, 96))])
     _check_mc_reject("mc_size", [("tile_0.tif", (96, 98)), ("tile_1.tif", (96, 98))])
     _check_mc_reject("mc_shifted_idx", [("tile_1.tif", (96, 96)), ("tile_2.tif", (96, 96))])
+
+
+@pytest.mark.parametrize("flag", ["--flat-field", "--dark-field", "--positions-from"])
+def test_remove_seams_rejects_stitch_inputs_before_writing(tmp_path, flag):
+    raw = tmp_path / "input.tif"
+    ref = tmp_path / "flat.tif"
+    tifffile.imwrite(raw, np.random.default_rng(432).integers(10, 230, (256, 256), dtype="u1"))
+    tifffile.imwrite(ref, np.full((256, 256), 10, dtype="u2"))
+    before = ref.read_bytes()
+    for extra in (["--dry-run"], []):
+        with pytest.raises(ValueError, match="remove-seams"):
+            cli_main([str(raw), "--mode", "remove-seams", flag, str(ref), "-o", str(ref), *extra])
+        assert ref.read_bytes() == before
+
+
+def test_batch_preflight_validates_every_png_and_output_path(tmp_path):
+    out = tmp_path / "out"
+    for name in ("A", "B"):
+        ch = tmp_path / name
+        ch.mkdir()
+        for i in range(2):
+            width = 100 if name == "B" and i == 1 else 96
+            cv2.imencode(".png", np.full((96, width), 64, "u1"))[1].tofile(str(ch / f"tile_{i}.png"))
+    for extra in (["--dry-run"], []):
+        with pytest.raises(ValueError, match="尺寸"):
+            cli_main([str(tmp_path), "--channel", "all", "--reference-channel", "A", "-o", str(out), *extra])
+        assert not out.exists()
+        for args in ([str(tmp_path / "A")], [str(ch / "tile_0.png"), "--mode", "remove-seams"]):
+            for target in (tmp_path / "bad.zzz", tmp_path / "B"):
+                with pytest.raises(ValueError, match="输出"):
+                    cli_main([*args, "-o", str(target), *extra])
+
+
+def test_report_reuse_verifies_tile_identity_and_effective_size(tmp_path):
+    src = tmp_path / "new"
+    for name in ("B", "C"):
+        ch = src / name
+        ch.mkdir(parents=True)
+        for i in (1, 2):
+            tifffile.imwrite(ch / f"tile_{i}.tif", np.full((96, 96), 100, "u2"))
+    report = tmp_path / "ref.json"
+    payload = {"diagnostics": {"positions": [[0, 0], [0, 72]]}, "input_files": ["tile_0.tif", "tile_1.tif"]}
+    out = tmp_path / "jobs"
+    for args in ([str(src), "--channel", "all", "-o", str(out)], [str(src / "B"), "-o", str(out / "b.tif")]):
+        for extra in (["--dry-run"], []):
+            report.write_text(json.dumps(payload), encoding="utf-8")
+            with pytest.raises(ValueError, match="编号"):
+                cli_main([*args, "--positions-from", str(report), *extra])
+            assert not out.exists()
+    payload["input_files"] = ["405nm_3D_tile_1.tif", "405nm_3D_tile_2.tif"]
+    payload["input_tile_shape"] = [5, 112, 112]
+    report.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ValueError, match="尺寸"):
+        stitch_directory(src / "B", out / "b.tif", positions_source=report, register=False)
+    payload["border_crop_px"] = 8
+    report.write_text(json.dumps(payload), encoding="utf-8")
+    res = stitch_directory(src / "B", out / "b.tif", positions_source=report, device="cpu")
+    np.testing.assert_allclose(res["diagnostics"]["positions"], payload["diagnostics"]["positions"])
+    assert res["summary"]["output_shape"] == [96, 168]
+    report.write_text(json.dumps(payload["diagnostics"]), encoding="utf-8")
+    res = stitch_directory(src / "B", out / "old.tif", positions_source=report, register=False, device="cpu")
+    assert res["summary"]["quality_assessment"]["status"] == "WARN"
+
+
+@pytest.mark.parametrize("names", [None, [], ["row2_col0", "row2_col1"], ["tile_0", "unknown"]])
+def test_reference_rejects_missing_or_mismatched_declared_channel(tmp_path, names):
+    (tmp_path / "stitch_context.json").write_text('{"nameList":["A","B"]}', encoding="utf-8")
+    for channel, files in (("A", ["row1_col0", "row1_col1"]), ("B", names)):
+        if files is None:
+            continue
+        d = tmp_path / channel
+        d.mkdir()
+        for name in files:
+            tifffile.imwrite(d / f"{name}.tif", np.ones((64, 64), dtype="u1"))
+    out = tmp_path / "out"
+    for extra in (["--dry-run"], []):
+        with pytest.raises(ValueError, match="残缺|编号"):
+            cli_main([str(tmp_path), "--channel", "all", "--reference-channel", "A", "-o", str(out), *extra])
+        assert not out.exists()
+
+
+def test_position_report_rejects_partial_duplicates_and_excessive_area(tmp_path):
+    from image_stitcher import load_positions_from_report
+
+    report = tmp_path / "bad.json"
+    for coords in ([[0, 0], [0, 72], [0, 72]], [[0, 0], [1_000_000, 1_000_000]]):
+        report.write_text(json.dumps({"positions": coords}), encoding="utf-8")
+        with pytest.raises(ValueError, match="重合|画布"):
+            load_positions_from_report(report)
+
+
+def test_remove_seams_checks_tiff_axes_before_decoding_stack(tmp_path):
+    from image_stitcher.cli import _read_single_image
+
+    stack, rgb, output = (tmp_path / name for name in ("stack.tif", "rgb.tif", "out.tif"))
+    planes = np.random.default_rng(47).integers(1, 200, (3, 64, 96), dtype="uint8")
+    tifffile.imwrite(stack, planes, photometric="minisblack", metadata={"axes": "ZYX"})
+    tifffile.imwrite(rgb, planes, photometric="rgb", planarconfig="separate")
+    for extra in (["--dry-run"], []):
+        with pytest.raises(ValueError, match="Z 栈"):
+            cli_main([str(stack), "--mode", "remove-seams", "-o", str(output), *extra])
+        assert not output.exists()
+    np.testing.assert_array_equal(_read_single_image(rgb), np.moveaxis(planes, 0, -1))
+
+
+def test_reference_batch_rejects_mixed_tiff_depth_before_output(tmp_path):
+    out = tmp_path / "out"
+    for name in ("A", "B"):
+        channel = tmp_path / name
+        channel.mkdir()
+        for i in range(2):
+            dtype = "uint16" if name == "B" and i else "uint8"
+            tifffile.imwrite(channel / f"tile_{i}.tif", np.ones((64, 96), dtype=dtype))
+    for extra in (["--dry-run"], []):
+        with pytest.raises(ValueError, match="数据类型"):
+            cli_main([str(tmp_path), "--channel", "all", "--reference-channel", "A", "-o", str(out), *extra])
+        assert not out.exists()
+
+
+def test_reference_batch_skips_absent_declared_channel_when_multiple_present(tmp_path):
+    """部分导出目录（如仅拷贝 405nm/561nm 荧光，未拷贝元数据 nameList 中的 3D PGT）应告警并正常对齐现存通道。"""
+    (tmp_path / "stitch_context.json").write_text(
+        '{"nameList":["3D PGT","405nm","561nm"]}', encoding="utf-8"
+    )
+    for ch_name in ("405nm", "561nm"):
+        ch = tmp_path / ch_name
+        ch.mkdir()
+        for i in range(2):
+            tifffile.imwrite(ch / f"tile_{i}.tif", np.full((64, 64), 100 + i * 20, dtype="u2"))
+    out = tmp_path / "out_partial"
+    assert (
+        cli_main([str(tmp_path), "--channel", "all", "--reference-channel", "405nm", "-o", str(out), "--dry-run"])
+        == 0
+    )
+    assert not out.exists()

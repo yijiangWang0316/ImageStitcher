@@ -25,11 +25,13 @@ from .catalog import list_algorithm_entries, remove_mosaic_seams
 from .dataset_io import (
     SUPPORTED_STREAMING_MODES,
     _build_directory_execution_plan,
+    _validate_output_path,
+    _validate_tile_correspondence,
     inspect_directory_plan,
     json_safe,
     list_channel_directories,
     list_incomplete_channel_directories,
-    load_positions_from_report,
+    list_missing_declared_channels,
     resolve_device,
     stitch_directory,
     stitch_tiff_folder,
@@ -37,6 +39,7 @@ from .dataset_io import (
 from .tile_stitching.streaming_pipeline import (
     _make_sibling_temp_path,
     check_output_conflicts_with_inputs,
+    classify_tiff_file,
 )
 
 __all__ = ["main", "stitch_directory", "stitch_tiff_folder"]
@@ -45,7 +48,13 @@ __all__ = ["main", "stitch_directory", "stitch_tiff_folder"]
 def _read_single_image(path: Path) -> np.ndarray:
     """读取单张 TIFF 或常规 PNG/JPG/BMP 图像（支持中文路径）。"""
     if path.suffix.lower() in {".tif", ".tiff"}:
-        return tifffile.imread(str(path))
+        layout = classify_tiff_file(path)
+        if layout.is_3d:
+            raise ValueError("remove-seams 仅支持单张二维灰度或彩色图像，不能将 Z 栈当作颜色通道")
+        img = tifffile.imread(str(path))
+        if layout.is_rgb:
+            return np.moveaxis(img, 0, -1) if layout.rgb_layout == "planar" else img
+        return img.reshape(layout.raw_h, layout.raw_w)
     data = np.fromfile(str(path), dtype=np.uint8)
     img = cv2.imdecode(data, cv2.IMREAD_UNCHANGED)
     if img is None:
@@ -133,7 +142,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "配合 `--channel all` 使用：指定结构最清晰的主通道（如 '405nm'）先做完整配准，\n"
-            "并将其求解出的全局坐标直接复用给其余通道，确保多色荧光逐像素严格套合"
+            "并将其全局坐标复用给其余通道。共用几何网格不能补偿色差或采集间漂移"
         ),
     )
     io_grp.add_argument(
@@ -146,7 +155,7 @@ def _build_parser() -> argparse.ArgumentParser:
     io_grp.add_argument(
         "--dry-run",
         action="store_true",
-        help="只探测目录、通道、元数据、展开体积与将选用的引擎，不执行计算且不写入任何文件",
+        help="读取输入并检查目录、参数和计划输出，不执行拼接或去缝，不写入文件",
     )
     io_grp.add_argument(
         "--output-dtype",
@@ -237,21 +246,6 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _extract_tile_index_signature(tile_files: list[Path]) -> list[tuple[int, ...]] | None:
-    """提取同通道内随视野变化的数字序号签名（自动过滤波长等恒定数字槽，用于校验跨通道视野一一对应）。"""
-    raw_tuples = [tuple(int(tok) for tok in re.findall(r"\d+", p.stem)) for p in tile_files]
-    if not raw_tuples or any(len(t) == 0 for t in raw_tuples):
-        return None
-    n_slots = len(raw_tuples[0])
-    if any(len(t) != n_slots for t in raw_tuples):
-        return raw_tuples
-    if len(raw_tuples) >= 2 and n_slots > 1:
-        varying = [k for k in range(n_slots) if len({t[k] for t in raw_tuples}) > 1]
-        if varying:
-            return [tuple(t[k] for k in varying) for t in raw_tuples]
-    return raw_tuples
-
-
 def _plan_multi_channel_jobs(
     in_dir: Path,
     raw_output: str | None,
@@ -259,12 +253,13 @@ def _plan_multi_channel_jobs(
     pattern: str,
     reference_channel: str | None,
     plan_kwargs: dict[str, object],
-    external_positions: np.ndarray | None,
     positions_source: str | Path | None,
 ) -> tuple[Path, list[tuple[Path, Path, dict[str, object]]], str | None]:
     """全批次规划并预检 `--channel all`：校验所有通道参数、输出冲突、视野数量、有效尺寸及序号对应。"""
     out_root = Path(raw_output) if raw_output else (in_dir / "ImageStitcher_output")
-    if out_root.suffix.lower() in {".tif", ".tiff", ".png", ".jpg", ".jpeg"}:
+    if (out_root.exists() and not out_root.is_dir()) or out_root.suffix.lower() in {
+        ".tif", ".tiff", ".png", ".jpg", ".jpeg", ".bmp",
+    }:
         raise ValueError("--channel all 模式会输出多个通道文件，请将输出路径设为目录而非单个文件名")
 
     cal_exclude: list[Path] = []
@@ -279,7 +274,7 @@ def _plan_multi_channel_jobs(
     if not channel_dirs:
         raise FileNotFoundError(f"在 {in_dir} 下未发现包含图块的通道子目录")
 
-    share_coords = bool(reference_channel) or (external_positions is not None) or (positions_source is not None)
+    share_coords = bool(reference_channel) or positions_source is not None
     if share_coords:
         incomplete = list_incomplete_channel_directories(
             in_dir, pattern=pattern, exclude_dirs=[out_root], exclude_files=cal_exclude
@@ -288,6 +283,16 @@ def _plan_multi_channel_jobs(
             desc = ", ".join(f"{d.name}({n} 张)" for d, n in incomplete)
             raise ValueError(
                 f"多通道坐标复用模式下发现视野残缺的通道目录：{desc}（至少需要 2 张原片且与主通道数量一致）。"
+            )
+        missing_declared = list_missing_declared_channels(in_dir, pattern=pattern, exclude_dirs=[out_root])
+        if missing_declared:
+            if reference_channel and len(channel_dirs) < 2:
+                raise ValueError(
+                    f"多通道坐标复用模式下缺少可对齐的副通道：元数据声明的残缺/缺失通道 {missing_declared} 目录不存在。"
+                )
+            print(
+                f"[ImageStitcher] [注意] 元数据声明的通道 {missing_declared} 目录不存在，已自动跳过，仅处理现存通道。",
+                flush=True,
             )
 
     ref_channel_resolved: str | None = None
@@ -313,7 +318,6 @@ def _plan_multi_channel_jobs(
             ch_out,
             pattern=pattern,
             channel=ch_dir.name,
-            positions=external_positions,
             positions_source=positions_source,
             grid_shape=plan_kwargs["grid_shape"],  # type: ignore[arg-type]
             overlap=plan_kwargs["overlap"],  # type: ignore[arg-type]
@@ -352,13 +356,7 @@ def _plan_multi_channel_jobs(
                     f"多通道坐标复用要求各通道有效横向尺寸一致：参考通道 {ref_dir_0.name!r} 为 {ref_plan['eff_hw']}，"
                     f"但通道 {ch_dir.name!r} 为 {plan['eff_hw']}。"
                 )
-            ref_sig = _extract_tile_index_signature(ref_plan["tile_files"])  # type: ignore[arg-type]
-            cur_sig = _extract_tile_index_signature(plan["tile_files"])  # type: ignore[arg-type]
-            if ref_sig is not None and cur_sig is not None and cur_sig != ref_sig:
-                raise ValueError(
-                    f"多通道坐标复用检测到视野编号不对应：参考通道 {ref_dir_0.name!r} 序号为 {ref_sig[:5]}，"
-                    f"而通道 {ch_dir.name!r} 序号为 {cur_sig[:5]}，直接复用会导致物理错位。"
-                )
+            _validate_tile_correspondence(ref_plan["tile_files"], plan["tile_files"])
 
     check_output_conflicts_with_inputs(all_protected, all_outputs)
     return out_root, planned_jobs, ref_channel_resolved
@@ -380,6 +378,9 @@ def main(argv: list[str] | None = None) -> int:
     resolved_dev = resolve_device(args.device)
 
     if args.mode == "remove-seams":
+        stitch_inputs = (args.flat_field, args.dark_field, args.positions_from, args.reference_channel, args.channel)
+        if any(value is not None for value in stitch_inputs):
+            raise ValueError("remove-seams 仅处理单张图像，不接受平场、暗场、坐标报告或通道参数")
         in_file = Path(args.input_path)
         if not in_file.is_file():
             raise FileNotFoundError(f"找不到输入图像文件：{in_file}")
@@ -388,6 +389,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             out_path = in_file.with_name(f"{in_file.stem}_healed{in_file.suffix or '.png'}")
         check_output_conflicts_with_inputs([in_file], [out_path])
+        _validate_output_path(out_path)
         img = _read_single_image(in_file)
         if args.dry_run:
             shape_str = "×".join(str(x) for x in img.shape)
@@ -421,11 +423,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("不能同时指定 --reference-channel 和 --positions-from")
 
     grid_shape = (args.rows, args.cols) if (args.rows > 0 and args.cols > 0) else None
-    if (args.rows > 0) ^ (args.cols > 0):
+    if min(args.rows, args.cols) < 0 or (args.rows > 0) ^ (args.cols > 0):
         parser.error("--rows 与 --cols 必须同时指定为正整数（或同时省略以自动推断）")
     progress_cb = None if args.quiet else (lambda msg: print(f"[ImageStitcher] {msg}", flush=True))
 
-    external_positions = load_positions_from_report(args.positions_from) if args.positions_from else None
     plan_kwargs: dict[str, object] = {
         "grid_shape": grid_shape,
         "overlap": args.overlap,
@@ -450,7 +451,6 @@ def main(argv: list[str] | None = None) -> int:
                 pattern=args.pattern,
                 reference_channel=args.reference_channel,
                 plan_kwargs=plan_kwargs,
-                external_positions=external_positions,
                 positions_source=args.positions_from,
             )
             ch_names = [d.name for d, _, _ in planned_jobs]
@@ -464,7 +464,6 @@ def main(argv: list[str] | None = None) -> int:
             raw_output,
             pattern=args.pattern,
             channel=args.channel,
-            positions=external_positions,
             positions_source=args.positions_from,
             grid_shape=grid_shape,
             overlap=args.overlap,
@@ -519,7 +518,6 @@ def main(argv: list[str] | None = None) -> int:
             pattern=args.pattern,
             reference_channel=args.reference_channel,
             plan_kwargs=plan_kwargs,
-            external_positions=external_positions,
             positions_source=args.positions_from,
         )
         out_root.mkdir(parents=True, exist_ok=True)
@@ -533,14 +531,11 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(f"[ImageStitcher] 检测到 {len(planned_jobs)} 个通道：{ch_names}，开始逐一拼接...", flush=True)
 
-        shared_positions: np.ndarray | None = external_positions
+        shared_positions: np.ndarray | None = None
         for idx_job, (ch_dir, ch_out, _) in enumerate(planned_jobs):
             job_kwargs = dict(common_kwargs)
             if ref_channel_resolved is not None and idx_job > 0 and shared_positions is not None:
                 job_kwargs["positions"] = shared_positions
-                job_kwargs["register"] = False
-            elif external_positions is not None:
-                job_kwargs["positions"] = external_positions
                 job_kwargs["register"] = False
             res = stitch_directory(in_dir, ch_out, channel=ch_dir.name, **job_kwargs)
             print(res["summary_text"], flush=True)
@@ -548,9 +543,6 @@ def main(argv: list[str] | None = None) -> int:
                 shared_positions = np.asarray(res["diagnostics"]["positions"], dtype=np.float64)
         return 0
 
-    if external_positions is not None:
-        common_kwargs["positions"] = external_positions
-        common_kwargs["register"] = False
     res = stitch_directory(args.input_path, raw_output, channel=args.channel, **common_kwargs)
     print(res["summary_text"], flush=True)
     return 0
