@@ -846,3 +846,124 @@ def test_phase1_single_ifd_fallback_decodes_each_compressed_volume_once(tmp_path
     )
     assert reads.count(volume.shape) == len(paths)
     np.testing.assert_allclose(tifffile.imread(out), 1.333, rtol=0, atol=1e-6)
+
+
+def test_cli_reference_channel_positions_from_calibration_and_dry_run(tmp_path: Path) -> None:
+    """验证 --dry-run、--channel all --reference-channel、--positions-from 及 --flat-field/--dark-field 闭环。"""
+    from image_stitcher import load_positions_from_report
+    from image_stitcher.cli import main as cli_main
+    from image_stitcher.tile_stitching import build_nominal_grid_positions
+
+    rng = np.random.default_rng(1234)
+    ht, wt, crop = 96, 96, 8
+    raw_h, raw_w = ht + 2 * crop, wt + 2 * crop
+    yy, xx = np.mgrid[:240, :240].astype(np.float32)
+    world_405 = np.full((240, 240), 100.0, dtype=np.float32)
+    world_640 = np.full((240, 240), 120.0, dtype=np.float32)
+    for _ in range(35):
+        cy, cx = rng.uniform(20, 220), rng.uniform(20, 220)
+        blob = np.exp(-((yy - cy) ** 2 + (xx - cx) ** 2) / 28.0)
+        world_405 += rng.uniform(150.0, 450.0) * blob
+        world_640 += rng.uniform(40.0, 120.0) * blob
+
+    nom = build_nominal_grid_positions((2, 2), (ht, wt), overlap=0.25, scan_order="raster", step_hw=(72.0, 72.0))
+    root = tmp_path / "multi_fl"
+    (root / "405nm").mkdir(parents=True)
+    (root / "640nm").mkdir(parents=True)
+    for k, (py, px) in enumerate(nom.astype(int)):
+        # Subtle stage shift on tile 1 so registration learns a real non-zero shift
+        dy_s, dx_s = (2, -2) if k == 1 else (0, 0)
+        y0, x0 = py + dy_s, px + dx_s
+        p4 = world_405[y0 : y0 + raw_h, x0 : x0 + raw_w]
+        p6 = world_640[y0 : y0 + raw_h, x0 : x0 + raw_w]
+        tifffile.imwrite(str(root / "405nm" / f"tile_{k}.tif"), np.clip(np.rint(p4), 0, 65535).astype(np.uint16))
+        tifffile.imwrite(str(root / "640nm" / f"tile_{k}.tif"), np.clip(np.rint(p6), 0, 65535).astype(np.uint16))
+
+    # 1. --dry-run must exit 0 and create ZERO output files
+    out_dir = tmp_path / "out_all"
+    rc = cli_main([str(root), "--channel", "all", "-o", str(out_dir), "--rows", "2", "--cols", "2", "--dry-run"])
+    assert rc == 0
+    assert not out_dir.exists()
+
+    # 2. --channel all --reference-channel 405nm must register 405nm first and reuse identical positions for 640nm
+    rc = cli_main(
+        [
+            str(root),
+            "--channel",
+            "all",
+            "--reference-channel",
+            "405nm",
+            "-o",
+            str(out_dir),
+            "--rows",
+            "2",
+            "--cols",
+            "2",
+            "--overlap",
+            "0.25",
+            "--border-crop",
+            str(crop),
+            "--device",
+            "cpu",
+            "--quiet",
+        ]
+    )
+    assert rc == 0
+    rep_405 = out_dir / "405nm_stitched.stitch_report.json"
+    rep_640 = out_dir / "640nm_stitched.stitch_report.json"
+    assert rep_405.is_file() and rep_640.is_file()
+    pos_405 = load_positions_from_report(rep_405)
+    pos_640 = load_positions_from_report(rep_640)
+    np.testing.assert_allclose(pos_640, pos_405, atol=1e-6)
+    assert tifffile.imread(str(out_dir / "405nm_stitched.tif")).shape == tifffile.imread(
+        str(out_dir / "640nm_stitched.tif")
+    ).shape
+
+    # 3. --positions-from + --flat-field + --dark-field (full-FOV raw calibration cropped automatically to match tiles)
+    flat_ref = tmp_path / "flat_ref.tif"
+    dark_ref = tmp_path / "dark_ref.tif"
+    tifffile.imwrite(str(flat_ref), np.full((raw_h, raw_w), 1.0, dtype=np.float32))
+    tifffile.imwrite(str(dark_ref), np.full((raw_h, raw_w), 100.0, dtype=np.float32))
+    out_single = tmp_path / "640nm_reused.tif"
+    rc = cli_main(
+        [
+            str(root),
+            "--channel",
+            "640nm",
+            "-o",
+            str(out_single),
+            "--positions-from",
+            str(rep_405),
+            "--flat-field",
+            str(flat_ref),
+            "--dark-field",
+            str(dark_ref),
+            "--border-crop",
+            str(crop),
+            "--device",
+            "cpu",
+            "--quiet",
+        ]
+    )
+    assert rc == 0 and out_single.is_file()
+    pos_reused = load_positions_from_report(out_single.with_suffix(".stitch_report.json"))
+    np.testing.assert_allclose(pos_reused, pos_405, atol=1e-6)
+
+    # 4. Guardrails: invalid --reference-channel in --dry-run, mismatched calibration size, output=calibration conflict
+    with pytest.raises(ValueError, match="未找到参考通道"):
+        cli_main(
+            [
+                str(root),
+                "--channel",
+                "all",
+                "--reference-channel",
+                "missing_ch",
+                "--dry-run",
+            ]
+        )
+    bad_flat = tmp_path / "bad_flat.tif"
+    tifffile.imwrite(str(bad_flat), np.ones((32, 32), dtype=np.float32))
+    with pytest.raises(ValueError, match="参考帧尺寸"):
+        stitch_directory(root, tmp_path / "bad_cal.tif", channel="640nm", flat_field=bad_flat, device="cpu")
+    with pytest.raises(ValueError, match="原始输入图块文件重合"):
+        stitch_directory(root, flat_ref, channel="640nm", flat_field=flat_ref, border_crop_px=crop, device="cpu")

@@ -19,7 +19,9 @@ from .catalog import (
 )
 from .dataset_io import (
     StitchContext,
+    inspect_directory_plan,
     list_channel_directories,
+    load_positions_from_report,
     load_stitch_context,
     stitch_directory,
     stitch_tiff_folder,
@@ -37,9 +39,11 @@ __all__ = [
     "StitcherCatalog",
     "create",
     "describe",
+    "inspect_directory_plan",
     "list_algorithm_entries",
     "list_algorithms",
     "list_channel_directories",
+    "load_positions_from_report",
     "load_stitch_context",
     "remove_mosaic_seams",
     "stitch_directory",

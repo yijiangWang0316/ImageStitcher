@@ -723,6 +723,163 @@ def format_stitch_summary(summary: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def load_positions_from_report(report_path: str | Path) -> np.ndarray:
+    """从既有 `.stitch_report.json` 诊断报告中加载已求解的全局视野坐标 `(N, 2)` 或 `(N, 3)`。"""
+    p = Path(report_path)
+    if not p.is_file():
+        raise FileNotFoundError(f"找不到坐标参考报告文件：{p}")
+    data = json.loads(p.read_text(encoding="utf-8-sig"))
+    diag = data.get("diagnostics") if isinstance(data, dict) else None
+    raw_pos = diag.get("positions") if isinstance(diag, dict) else None
+    if raw_pos is None and isinstance(data, dict):
+        raw_pos = data.get("positions")
+    if raw_pos is None:
+        raise ValueError(f"报告文件 {p.name} 中未找到 diagnostics.positions 字段")
+    pos = np.asarray(raw_pos, dtype=np.float64)
+    if pos.ndim != 2 or pos.shape[0] < 1 or pos.shape[1] not in (2, 3) or not np.all(np.isfinite(pos)):
+        raise ValueError(f"报告文件 {p.name} 中的 positions 形状或数值非法：{pos.shape}")
+    return pos
+
+
+def _load_calibration_frame(
+    ref: str | Path | np.ndarray | None,
+    raw_hw: tuple[int, int],
+    border_crop_px: int,
+) -> np.ndarray | None:
+    """加载平场/暗场参考帧（支持文件路径或数组），并与原片预裁边尺寸严格对齐。"""
+    if ref is None:
+        return None
+    arr = _read_tile_array(Path(ref)) if isinstance(ref, (str, Path)) else np.asarray(ref)
+    arr_f = np.asarray(arr, dtype=np.float32)
+    if arr_f.ndim == 3:
+        arr_f = arr_f.mean(axis=0, dtype=np.float32)
+    if arr_f.ndim != 2:
+        raise ValueError(f"平场/暗场参考帧必须为 2D 或 3D 灰度图像，当前形状为 {arr_f.shape}")
+    if not np.all(np.isfinite(arr_f)):
+        raise ValueError("平场/暗场参考帧包含 NaN 或 Inf，请先清理异常像素后再传入")
+    c = int(border_crop_px)
+    expected_hw = (raw_hw[0] - 2 * c, raw_hw[1] - 2 * c)
+    if c > 0 and arr_f.shape == raw_hw:
+        arr_f = np.ascontiguousarray(arr_f[c:-c, c:-c])
+    if arr_f.shape != expected_hw:
+        raise ValueError(
+            f"平场/暗场参考帧尺寸 {arr_f.shape} 与图块有效尺寸 {expected_hw}"
+            f"（原片 {raw_hw}，裁边 {c} px）不匹配"
+        )
+    return arr_f
+
+
+def inspect_directory_plan(
+    input_dir: str | Path,
+    output_tif: str | Path | None = None,
+    *,
+    pattern: str = "auto",
+    channel: str | None = None,
+    grid_shape: tuple[int, int] | None = None,
+    overlap: float | None = None,
+    modality: str = "auto",
+    border_crop_px: int | None = None,
+    streaming: str = "auto",
+    ram_budget_gb: float = 1.5,
+    device: str = "auto",
+) -> dict[str, Any]:
+    """只读探测目录结构、元数据与执行计划（不写入任何文件，适合大体积拼接前 `--dry-run` 预检）。"""
+    in_path = Path(input_dir)
+    resolved_dev = resolve_device(device)
+    tile_dir, tile_files, ctx = discover_tile_files(in_path, pattern=pattern, channel=channel)
+    out_path = Path(output_tif) if output_tif is not None else _default_output_path(in_path, tile_dir)
+
+    if grid_shape is not None:
+        resolved_grid = grid_shape
+        grid_source = "explicit"
+    elif ctx.grid_shape is not None:
+        if ctx.grid_shape[0] * ctx.grid_shape[1] != len(tile_files):
+            raise ValueError(
+                f"元数据声明网格 {ctx.grid_shape[0]}×{ctx.grid_shape[1]} 与实际文件数 {len(tile_files)} 不符"
+            )
+        resolved_grid = ctx.grid_shape
+        grid_source = "context"
+    else:
+        resolved_grid = infer_grid_shape(len(tile_files))
+        grid_source = "inferred"
+
+    resolved_crop = int(border_crop_px) if border_crop_px is not None else int(ctx.border_crop_px or 0)
+    resolved_overlap = (
+        float(overlap) if overlap is not None else float(ctx.overlap if ctx.overlap is not None else 0.15)
+    )
+    effective_modality = modality
+    if effective_modality == "auto":
+        effective_modality = infer_modality_from_context(ctx, tile_dir) or "auto"
+
+    all_tiff = all(p.suffix.lower() in TIFF_SUFFIXES for p in tile_files)
+    stack_info = inspect_tiff_stack(tile_files) if all_tiff else None
+    if stack_info is not None and stack_info.is_3d and out_path.suffix.lower() not in TIFF_SUFFIXES:
+        raise ValueError(f"三维拼接结果必须保存为 .tif / .tiff 文件，当前目标后缀为 {out_path.suffix!r}")
+    if stack_info is not None:
+        tile_shape = (
+            [stack_info.z_dim, stack_info.raw_h, stack_info.raw_w]
+            if stack_info.is_3d
+            else [stack_info.raw_h, stack_info.raw_w]
+        )
+        dtype_str = str(stack_info.orig_dtype)
+        est_gb = stack_info.estimated_float32_bytes / (1024**3)
+        is_3d = stack_info.is_3d
+    else:
+        first = _read_tile_array(tile_files[0])
+        tile_shape = [int(d) for d in first.shape]
+        dtype_str = str(first.dtype)
+        est_gb = (len(tile_files) * first.size * 4) / (1024**3)
+        is_3d = first.ndim == 3
+
+    ram_budget_bytes = int(max(float(ram_budget_gb), 0.1) * (1024**3))
+    if streaming == "always":
+        if not all_tiff or stack_info is None or not stack_info.is_3d:
+            raise ValueError("streaming='always' 仅适用于三维 (Z, Y, X) TIFF 图块目录")
+        use_streaming = True
+    else:
+        use_streaming = (
+            streaming == "auto"
+            and stack_info is not None
+            and stack_info.is_3d
+            and stack_info.estimated_float32_bytes > ram_budget_bytes
+        )
+    engine = "streaming_3d" if use_streaming else "in_ram"
+    shape_str = "×".join(str(x) for x in tile_shape)
+    grid_line = (
+        f"计划网格   : {resolved_grid[0]}×{resolved_grid[1]} ({grid_source}) | "
+        f"重叠 {resolved_overlap * 100.0:.1f}% | 裁边 {resolved_crop} px"
+    )
+    lines = [
+        "=" * 68,
+        "ImageStitcher 预检计划（--dry-run，未写入任何文件）",
+        "-" * 68,
+        f"输入目录   : {tile_dir}（{len(tile_files)} 个视野，单片 {shape_str} {dtype_str}）",
+        f"元数据文件 : {ctx.context_path if ctx.context_path is not None else '无（自动推断 / 命令行参数）'}",
+        grid_line,
+        f"模态与引擎 : 模态 {effective_modality} | 展开体积 ~{est_gb:.2f} GB | 引擎 {engine} | 设备 {resolved_dev}",
+        f"计划输出   : {out_path}",
+        "=" * 68,
+    ]
+    return {
+        "input_dir": str(tile_dir),
+        "num_tiles": len(tile_files),
+        "tile_shape": tile_shape,
+        "dtype": dtype_str,
+        "is_3d": is_3d,
+        "estimated_gb": round(est_gb, 3),
+        "grid_shape": list(resolved_grid),
+        "grid_source": grid_source,
+        "overlap": resolved_overlap,
+        "border_crop_px": resolved_crop,
+        "modality": effective_modality,
+        "engine": engine,
+        "device": resolved_dev,
+        "output_tif": str(out_path),
+        "context_file": str(ctx.context_path) if ctx.context_path is not None else None,
+        "summary_text": "\n".join(lines),
+    }
+
+
 def stitch_directory(
     input_dir: str | Path,
     output_tif: str | Path | None = None,
@@ -738,6 +895,8 @@ def stitch_directory(
     vignetting_mode: str = "auto",
     photometry_mode: str = "auto",
     blend_mode: str = "auto",
+    flat_field: str | Path | np.ndarray | None = None,
+    dark_field: str | Path | np.ndarray | None = None,
     register: bool = True,
     align_z: bool = True,
     max_shift_px: float | None = None,
@@ -773,7 +932,12 @@ def stitch_directory(
         planned_outputs.append(preview_file)
     if save_report_json:
         planned_outputs.append(report_file)
-    _check_output_conflicts_with_inputs(tile_files, planned_outputs)
+    protected_inputs = list(tile_files)
+    if isinstance(flat_field, (str, Path)):
+        protected_inputs.append(Path(flat_field))
+    if isinstance(dark_field, (str, Path)):
+        protected_inputs.append(Path(dark_field))
+    _check_output_conflicts_with_inputs(protected_inputs, planned_outputs)
 
     # 合并可选元数据默认值（显式参数优先；若元数据声明的网格块数与实际文件数不符则显式报错，绝不静默改几何）
     resolved_grid = grid_shape
@@ -833,6 +997,9 @@ def stitch_directory(
 
     if use_streaming:
         assert stack_info is not None
+        raw_hw_s = (stack_info.raw_h, stack_info.raw_w)
+        ff_arr = _load_calibration_frame(flat_field, raw_hw_s, resolved_crop)
+        df_arr = _load_calibration_frame(dark_field, raw_hw_s, resolved_crop)
         if progress_callback is not None:
             gb = stack_info.estimated_float32_bytes / (1024**3)
             progress_callback(
@@ -853,6 +1020,8 @@ def stitch_directory(
             vignetting_mode=vignetting_mode,
             photometry_mode=photometry_mode,
             blend_mode=blend_mode,
+            flat_field=ff_arr,
+            dark_field=df_arr,
             register=register,
             align_z=align_z,
             max_shift_px=max_shift_px,
@@ -881,6 +1050,8 @@ def stitch_directory(
         raw_hw = (int(tiles[0].shape[-2]), int(tiles[0].shape[-1]))
         orig_tile_dtype = np.asarray(tiles[0]).dtype
         resolved_max_shift = _resolve_in_ram_max_shift(max_shift_px, raw_hw, resolved_crop, resolved_overlap)
+        ff_arr = _load_calibration_frame(flat_field, raw_hw, resolved_crop)
+        df_arr = _load_calibration_frame(dark_field, raw_hw, resolved_crop)
 
         t1 = time.perf_counter()
         res = stitch_tiles(
@@ -894,6 +1065,8 @@ def stitch_directory(
             vignetting_mode=vignetting_mode,
             photometry_mode=photometry_mode,
             blend_mode=blend_mode,
+            flat_field=ff_arr,
+            dark_field=df_arr,
             register=register,
             align_z=align_z,
             max_shift_px=resolved_max_shift,

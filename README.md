@@ -1,158 +1,189 @@
 # ImageStitcher
 
-**面向多模态显微镜图像的 2D / 3D 物理拼接与接缝消除工具包（无需深度学习权重）**
+**面向全模态显微镜图像的 2D / 3D 零调参物理拼接与接缝消除工具包（零深度学习权重，CPU / CUDA 同源，支持 100 GB 级流式 BigTIFF）**
 
-显微镜拍大视野时，单张照片往往覆盖不全，需要把多张有重叠的局部视野（Tile）拼成一张完整大图。实际拍摄中经常会遇到几个头疼的问题：载物台走位有几像素的机械误差、镜头四角发暗（暗角）、每张图亮度或背景基线不一致、无标记三维数据拼完后在纯水背景上留下一道浅印。
+显微镜做大视野扫描时，单张视场覆盖有限，需要把多张带重叠的局部视野（Tile）拼成完整大图或三维体栈。实际采集里常见几类难题：载物台走位有亚像素至数十像素机械误差、镜头暗角与光源偏心斜坡、转盘共聚焦偏心杂散光棋盘格、3D 重建边界卷绕尖点、不同视野曝光/基线跳变，以及数十 GB 大体栈内存溢出。
 
-`ImageStitcher` 就是用来解决这些问题的纯物理算法库。它不需要下载或加载任何模型权重，直接在 CPU 或 NVIDIA GPU 上就能跑，包含两套独立工具：
+`ImageStitcher` 是一套纯物理数值驱动的开源拼接引擎，不依赖任何神经网络权重，包含两套独立工具：
 
-1. **`tile_stitching`（多视野原片拼接）**：输入一组 2D `(Y, X)` 或 3D `(Z, Y, X)` 原始视野图块，自动完成模态识别、平场/背景碗面校正、亚像素配准、全局位姿平差、亮度/基线均衡和无缝融合。
-2. **`mosaic_seam_removal`（单图盲去缝）**：如果手头只剩一张已经拼好、但满屏暗角方格和十字黑缝的旧图（找不到原始分块了），可以直接用它自动检测网格周期并抹平接缝。
+1. **`tile_stitching`（多视野 2D / 3D 原片拼接）**：输入一组 2D `(Y, X)` 或 3D `(Z, Y, X)` 视野图块（或直接传入目录），自动完成模态识别、平场/杂散光/背景碗面校正、2D Riesz 周期边界去卷绕、3D 亚像素配准、全局位姿平差、噪声感知光度均衡与低显存条带泊松/多频段无缝融合。
+2. **`mosaic_seam_removal`（单图盲去缝）**：手头只剩一张已经拼好、但满屏暗角方格和十字黑缝的旧图（找不到原始分块）时，直接自动检测网格周期并抹平接缝。
 
 ---
 
-## 支持哪些显微镜数据？
+## 全模态物理适配能力
 
-只要保持默认的 `modality="auto"`，程序会根据图像像素分布自动判断模态，按各自的光学规律选对校正方式（所有模态规则集中写在 [modality.py](src/image_stitcher/tile_stitching/modality.py) 里，一目了然）：
+默认保持 `--modality auto`、`--scan-order auto`、`--blend auto`、`--streaming auto`，程序会按光学物理规律自动匹配全套校正与融合策略（策略表集中定义在 [modality.py](src/image_stitcher/tile_stitching/modality.py)）：
 
-| 显微镜模态 | 典型数据特点 | 程序自动采取的做法 | 推荐融合模式 |
+| 显微镜模态 | 典型数据特点 | 核心物理校正机制 | 默认融合策略 |
 | :--- | :--- | :--- | :--- |
-| **宽场荧光**（2D / 3D） | 暗底、亮细胞、有一定连续漫反射背景 | 扣相机暗底 + 形态学开运算去暗角 + 对数曝光均衡 | `feather` |
-| **共聚焦 / STED 荧光**（2D / 3D） | 绝大部分像素接近 0，只有稀疏荧光结构 | 配准后改用**重叠区比值**反推暗角（平坦共聚焦不乱修，真暗角也能修准） | `feather` / `multiband` |
-| **无标记定量相位 / 折射率**（3D PGT / ODT） | 像素值围绕介质折射率（如水 `1.333`）上下波动，或带负值 | 保持线性量纲，用**重叠区差分**去光学碗面 + 逐层 Z 平滑基线均衡 + 中位数补边 | **`poisson`** |
-| **透射明场**（2D / 3D 灰度） | 背景很亮，细胞吸光变暗 | 形态学闭运算提取亮背景照明穹顶 + 朗伯-比尔对数域配准 + 乘性平场 | `overlap_cosine` |
+| **宽场荧光**（2D / 3D） | 暗底、亮细胞、含漫反射背景与灯源斜坡 | 暗底估计 + 重叠比值偶基底暗角 + 双向时序斜光解耦 + 噪声门限乘性均衡 | 中小图 `feather`；`>=12` 块大宽场 `poisson` |
+| **共聚焦 / 转盘共聚焦 / STED**（2D / 3D） | 稀疏荧光、暗背景或偏心转盘杂散光棋盘格 | 四重门控 **2D 驻定杂散光暗场扣除**（`poly + residual` 防周期样本误扣）+ 双向时序斜光与光漂白分离 + 噪声感知泊松 | 稀疏零背景 `feather`；大网格连续背景 `poisson` |
+| **无标记定量相位 / 折射率**（3D PGT / ODT） | 围绕水基线 `n ≈ 1.333` 波动或有符号相位 | 逐层双门控 **2D Riesz 边界去卷绕**（保护外周细丝）+ 稀疏 Z 锚点可辨识加性碗面 + Z 平滑逐层基线均衡 | **`poisson`**（严格保持有符号 RI 标尺） |
+| **透射明场**（2D / 3D 灰度/RGB） | 亮背景、细胞吸光变暗 | 形态学闭运算亮背景包络 + 朗伯-比尔对数域配准 + 乘性平场 | `overlap_cosine` |
 
-> **说明**：目前多视野拼接面向单通道灰度或单荧光通道数据；多通道共聚焦可先拼主通道，再把求出的 `positions` 复用给其他通道（详见[使用手册](docs/user_guide.md)）。
+> **多色荧光严格套合**：支持 `--channel all --reference-channel 405nm` 一键以结构最清晰的主通道配准并复用到全部副通道（`561nm`、`640nm` 等），也支持 `--positions-from <report.json>` 跨次运行复用坐标。
+
+---
+
+## 核心工程特性
+
+- **低显存高吞吐 Phase 2 流式引擎**：
+  - 实数 RFFT 分块 2D DCT-II 求解器（8192² 求解段峰值显存降 **89.3%**，保留 `float64` `4sin²(θ/2)` 精度兼容 16,384 px+ 超宽画布）；
+  - 双窗口 halo 水平条带化梯度泊松（6918×12000 峰值显存降 **76.4%**、稳态提速 **61%**，178.5 MP 单层仅占 **2.51 GiB** 显存）；
+  - 磁盘流式 3D 引擎实测跑通 **71.41 GB / 208 层真实 3D DRG（输出 48.04 GB BigTIFF）**，全程零 WDDM OOM。
+- **定量科学保真与数据安全**：
+  - 所有背景碗面、2D 杂散光、光源斜坡均经可辨识性子空间 + 留出交叉验证 + 位姿扰动门控，防周期样本与致密组织误扣；
+  - 独立连通岛屿隔离泊松与全链路 NaN/Inf 隔离；
+  - 原片覆写硬拒绝（支持硬链接与大小写别名检查）+ 临时文件原子写盘 + 输入数组零原地修改。
 
 ---
 
 ## 实测效果
 
-### 1. 无标记 3D PGT（65 层 × 2506 × 2496）：150% 放大看拼接缝和颗粒感
+### 1. 无标记 3D PGT（65 层 × 2506 × 2496）：150% 放大看接缝与颗粒感
 
 ![无标记 3D PGT 150% 放大与噪声连续性对比](docs/showcase/05_label_free_150pct_noise_continuity.png)
 
-> 左图是旧系统结果，中图是常见多频段融合，右图是本项目的 `poisson` 模式。放大到 150% 观察纯水背景：旧系统有明显竖线和发虚；`poisson` 模式下背景颗粒感左右一致（1-px 噪声断崖下降 **89.1%**），同时细胞清晰度比多频段高出 **33.7%**、比旧系统高出 **10.4%**。
+> 左图为旧系统结果，中图为多频段融合，右图为本项目 `poisson` 模式。150% 放大纯水背景：1-px 噪声断崖下降 **89.1%**，细胞清晰度较旧系统提升 **+10.4%**、较多频段提升 **+33.7%**。
 
 ### 2. SVI 官方 Abberior 3×3 螺旋共聚焦双通道实测
 
 ![Abberior 共聚焦 3x3 逆时针螺旋双通道拼接](docs/showcase/06_abberior_confocal_3x3_spiral.png)
 
-> 拍摄时显微镜是从中心逆时针向外螺旋扫描的。开启 `scan_order="auto"` 后，程序在 3 秒多内自动认出 `spiral_ccw` 顺序，12 条相邻边全部配准（闭环误差 `0.905 px`），且没有在原本平坦的共聚焦图像上伪造出虚假暗角（峰角比 `1.0098×`）。
+> `--scan-order auto` 在 3 秒内自动认出中心外扩逆时针螺旋 `spiral_ccw`，12/12 边全部配准（闭环误差 `0.905 px`），且在平坦共聚焦图像上零虚假暗角（峰角比 `1.0098×`）。
 
 ### 3. 单张旧拼接图盲去暗角方格与十字缝
 
 ![单图盲去暗角块与十字接缝对比](docs/showcase/01_mosaic_seam_removal.png)
 
-> 无需提供网格尺寸，程序自动剥掉黑边并检出单块周期 `(61.0, 60.3) px`，把跨缝亮度跳变能量压低了 **72.8%**。
+> 无需提供网格参数，自动剥黑边并检出单块周期 `(61.0, 60.3) px`，跨缝跳变能量压低 **72.8%**。
 
 ---
 
 ## 快速上手
 
-### 第一步：检查环境与显卡
+### 1. 环境安装与自检
 
 ```bash
-python inference.py --check
+pip install -e ".[dev]"        # 或直接使用已配好 torch/scipy/opencv/tifffile 的虚拟环境
+python inference.py --check    # 检查 Python / PyTorch / CUDA 与已注册算法
 ```
 
-### 第二步：一条命令直接拼接（推荐）
-
-最简单的用法只需要把**图块文件夹**传进去，程序会自动完成文件自然排序、识别成像模态（荧光 / 无标记定量相位 / 明场）、判别扫描顺序、选定融合模式，并按体积自动决定走**内存高速模式**还是**低内存 3D 磁盘流式 BigTIFF 模式**：
+### 2. 常用命令行模板（改路径即可直接运行）
 
 ```bash
-# 1. 最简用法：不传任何参数，结果、快速预览 PNG 与诊断报告默认保存在 <输入目录>/ImageStitcher_output/
-python inference.py "D:\data\sample_tiles"
+# 1. 预检目录结构、通道、元数据与引擎选择（只读不写盘，大体积数据强烈推荐先跑一遍）
+python inference.py "D:\data\sample_dir" --dry-run
 
-# 2. 手动指定输出路径（支持 2D/3D TIFF 与 2D PNG/JPG/BMP 目录）
-python inference.py "D:\data\sample_tiles" -o "D:\out\stitched.tif"
+# 2. 最简零调参一键拼接（自动识别模态、顺序、融合与内存/流式引擎，输出至 <目录>/ImageStitcher_output/）
+python inference.py "D:\data\sample_dir"
 
-# 3. 仪器采集的多通道根目录（含 stitch_context.json 与多个子文件夹，如 3D PGT / 488nm）
-python inference.py "D:\data\BRAIN stitch" --channel all
-```
+# 3. 无元数据纯图块文件夹（按需显式指定行列、重叠率、裁边与输出路径）
+python inference.py "D:\data\tiles_3x4" -o "D:\out\stitched.tif" --rows 3 --cols 4 --overlap 0.20 --border-crop 96
 
-> - 目录（或上级目录）里带有设备导出的 `stitch_context.json` 时，程序会自动读取网格行列、标称重叠率、预裁边像素和 Z 层间距；
-> - 没有任何元数据文件也没关系，用 `--rows`、`--cols`、`--overlap`、`--border-crop` 可以随时按需覆写；
-> - 超过内存预算（默认 `1.5 GB`）的 3D 大体栈（例如 48 个视野 × 46 层、展开 30+ GB）会自动切到低内存磁盘流式引擎，先自动寻找最清晰在焦 Z 块做 3D 配准，再逐层流式融合写盘，不会把电脑内存撑爆。
+# 4. 多色荧光采集根目录：以 405nm 为主通道配准，自动套合全部通道（561nm / 640nm 等）
+python inference.py "D:\data\zebrafish_5x19" --channel all --reference-channel 405nm -o "D:\out\zebrafish"
 
-**修复单张已经拼好、带网格暗角的大图：**
+# 5. 单独补拼某个副通道并复用既有报告的全局坐标（跳过重复配准，严格像素对齐）
+python inference.py "D:\data\zebrafish_5x19" --channel 640nm --positions-from "D:\out\zebrafish\405nm_stitched.stitch_report.json" -o "D:\out\zebrafish\640nm_stitched.tif"
 
-```bash
+# 6. 使用实验室实测空白平场 / 暗场参考帧校准
+python inference.py "D:\data\widefield" --flat-field "D:\cal\flat.tif" --dark-field "D:\cal\dark.tif" -o "D:\out\widefield.tif"
+
+# 7. 无标记 3D PGT 兼容导出 uint16（(RI - 1.0) * 65535）
+python inference.py "D:\data\BRAIN_stitch" --channel all --ri-uint16 -o "D:\out\brain_all"
+
+# 8. 单张已拼接旧图盲去网格暗角与十字缝
 python inference.py --mode remove-seams "D:\data\old_mosaic.png" -o "D:\out\clean.png"
 ```
 
-### 第三步：在 Python 脚本里调用
+### 3. Python API 调用
 
 ```python
-from image_stitcher import stitch_directory, stitch_tiles, remove_mosaic_seams
+from image_stitcher import (
+    inspect_directory_plan,
+    load_positions_from_report,
+    remove_mosaic_seams,
+    stitch_directory,
+    stitch_tiles,
+)
 
-# 1. 推荐：直接拼一个目录（2D/3D、小图/30 GB 大图统一这一行，自动输出 TIFF + 预览 PNG + 报告）
-res = stitch_directory("D:/data/sample_tiles")
+# 1. 目录级拼接（2D/3D、小图/百 GB 大体栈统一这一行，自动输出 TIFF + 预览 PNG + JSON 报告）
+plan = inspect_directory_plan("D:/data/sample_tiles")
+print(plan["summary_text"])
+res = stitch_directory("D:/data/sample_tiles", overlap=0.20)
 print(res["summary_text"])
 
-# 2. 进阶：已在内存里准备好 2D/3D NumPy 数组列表时，直接调用底层函数
+# 2. 多通道复用坐标（或从既有 .stitch_report.json 读取）
+pos = load_positions_from_report(res["summary"]["report_json"])
+res_ch2 = stitch_directory("D:/data/sample_root", channel="640nm", positions=pos, register=False)
+
+# 3. 内存数组级底层调用
 result = stitch_tiles(
     tiles,
     grid_shape=(2, 2),
     overlap=0.25,
     scan_order="auto",
     modality="auto",
-    blend_mode="auto",      # 按模态自动选融合模式，也可显式指定 "feather" / "poisson" / "overlap_cosine"
+    blend_mode="auto",
     device="cuda:0",
 )
 stitched = result["outputs"]["image"]
 
-# 3. 单图盲去缝
-healed = remove_mosaic_seams(mosaic_img, device="cuda:0")
-clean_img = healed["outputs"]["image"]
+# 4. 单图盲去缝
+clean_img = remove_mosaic_seams(mosaic_img, device="cuda:0")["outputs"]["image"]
 ```
 
 ---
 
-## 目录一览
+## 仓库结构
 
 ```text
 ImageStitcher/
-├── inference.py                         # 命令行主入口（也可 python -m image_stitcher 运行）
-├── pyproject.toml                       # 依赖、pytest 与 ruff 配置
+├── inference.py                         # 顶层零安装 CLI 入口（亦支持 python -m image_stitcher / image-stitcher）
+├── pyproject.toml                       # 依赖、打包、pytest 与 ruff 规范配置
 ├── src/image_stitcher/
-│   ├── __main__.py                      # 支持 python -m image_stitcher 直接启动 CLI
-│   ├── catalog.py                       # 算法注册发现与线程安全运行包装
-│   ├── dataset_io.py                    # 目录发现、stitch_context.json 解析、自动内存/流式调度与预览导出
-│   ├── cli.py                           # 命令行参数解析与人话版中文运行汇总
-│   ├── manifest.py                      # 参数范围与输入输出数组校验
-│   ├── tile_stitching/                  # 多视野 2D/3D 拼接核心代码
-│   │   ├── modality.py                  # 三类模态定义、自动判别、融合策略解析与物理策略表
-│   │   ├── grid_layout.py               # 光栅/蛇形/螺旋坐标生成与无黑边裁切
-│   │   ├── flatfield_correction.py      # 暗角/平场校正与重叠区碗面/偏心斜坡精修
-│   │   ├── registration_3d.py           # 2D/3D 配准与快速自动拓扑判别
-│   │   ├── pose_optimization.py         # 2D/3D Huber 弹簧网络全局平差
-│   │   ├── photometry_equalizer.py      # 乘性增益与三维逐层加性基线均衡
-│   │   ├── seam_blending.py             # 羽化、多频段与能量守恒屏蔽泊松融合
-│   │   ├── pipeline.py                  # 2D/小体积 3D 内存高速主流程编排
-│   │   └── streaming_pipeline.py        # 超大 3D 体栈低内存磁盘 Z 流式拼接与 BigTIFF 写盘引擎
-│   └── mosaic_seam_removal/             # 单图盲去暗角与十字接缝代码
+│   ├── __init__.py                      # 统一公共 Python API 导出
+│   ├── __main__.py                      # 支持 python -m image_stitcher 直接运行
+│   ├── cli.py                           # CLI 参数解析、--dry-run、多通道 --reference-channel 编排与中文汇总
+│   ├── dataset_io.py                    # 目录/通道自动发现、stitch_context.json 解析、内存/流式调度、预览与报告原子落盘
+│   ├── catalog.py                       # 算法清单发现、线程安全生命周期封装与高层函数
+│   ├── manifest.py                      # 参数范围、数组维度/位深/NaN/Inf 契约校验
+│   ├── tile_stitching/                  # 多视野 2D/3D 物理拼接核心包
+│   │   ├── modality.py                  # 三类成像模态自动判别、编码置信度与融合策略表
+│   │   ├── grid_layout.py               # 光栅/蛇形/螺旋标称坐标、精确几何覆盖与单调栈最大无空洞内接矩形
+│   │   ├── flatfield_correction.py      # 平场/暗角初校正、重叠差分偶基底碗面、2D 驻定杂散光与双向时序斜光求解
+│   │   ├── periodic_dewrap.py           # 逐层双门控 2D 周期 FFT Riesz 边界去卷绕（外周细丝保护 + 共享边界统计量）
+│   │   ├── axial_correction.py          # 3D 有效 Z 几何、稀疏 Z 锚点（<=7 层）三对角平滑与轴向碗面插值
+│   │   ├── registration_3d.py           # 快速粗 FFT-NCC 拓扑评分 + 全分辨率 2D/3D DoG/Immerkaer 多峰 RBNCC 配准
+│   │   ├── pose_optimization.py         # 2D/3D 四级多尺度 Huber 弹簧网络位姿图平差（歧义边降权 + 空视野锚定）
+│   │   ├── photometry_equalizer.py      # Haar HH 噪声门限乘性增益均衡 + Z 平滑逐层加性基线均衡
+│   │   ├── seam_blending.py             # 羽化、局部金字塔多频段、独立岛屿隔离 + 实数分块 DCT 双 halo 条带噪声感知泊松
+│   │   ├── pipeline.py                  # 2D 与小体积 3D 内存高速主流程
+│   │   └── streaming_pipeline.py        # 超大 3D 低内存磁盘流式引擎（交错焦层探测、阶段作用域释放、有界 LRU 与原子 BigTIFF）
+│   └── mosaic_seam_removal/             # 单张已拼接大图盲去暗角与十字接缝子包
 │       ├── grid_detector.py             # 黑边剥离与周期网格节距检测
-│       ├── shading_solver.py            # 共享暗角补偿、分块均衡与调和消缝
+│       ├── shading_solver.py            # 共享暗角补偿、分块均衡与二维调和消缝
 │       └── pipeline.py                  # 单图去缝主流程
-├── docs/                                # 使用手册、架构、算法原理与实测报告
-├── tests/                               # 单元测试、目录流式端到端测试与文档链接检查
-└── tmp/                                 # 本地临时输出区（已被 .gitignore 忽略）
+├── docs/                                # 使用手册、架构说明、算法原理、实测报告与效果画廊
+├── tests/                               # 106 项单元测试、对抗数值回归、流式端到端与文档断链检查
+└── tmp/                                 # 本地临时区（.gitignore 忽略）
 ```
 
 ---
 
 ## 文档导航
 
-- **[使用手册（从选参到排错）](docs/user_guide.md)** — 新手推荐先看这篇，查参数、看报告、排错都在里面
-- **[系统架构说明](docs/architecture.md)** — 代码是怎么拆分的、模态策略怎么流转、显存和内存怎么控制
-- **[算法原理与 Huygens 对比](docs/algorithm_principles.md)** — 每个步骤为什么这么设计、数学公式以及和商业软件的异同
-- **[实测基准与性能报告](docs/benchmark_report.md)** — 各数据集耗时、显存、精度指标及全部消融结果
+- **[使用手册（从选参速查到排错）](docs/user_guide.md)** — 完整命令行参数表、多通道套合、预检与质检判读
+- **[系统架构说明](docs/architecture.md)** — 模块职责、数据流 Mermaid 图、低显存与 WDDM 内存治理
+- **[算法原理与 Huygens 对比](docs/algorithm_principles.md)** — 每项物理模型的数学推导、可辨识性门控与商业软件对比
+- **[实测基准与性能报告](docs/benchmark_report.md)** — 真实 71 GB DRG 208 层、152 MP 斑马鱼 5×19、Abberior 共聚焦与 Phase 2 显存/速度实测
 - **[可视化效果画廊](docs/showcase/README.md)** — 7 张高分辨率对比截图集中浏览
 
 ---
 
-## 运行测试
+## 运行测试与代码检查
 
 ```bash
 pytest tests -p no:cacheprovider -v

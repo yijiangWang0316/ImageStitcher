@@ -24,8 +24,10 @@ import tifffile
 from .catalog import list_algorithm_entries, remove_mosaic_seams
 from .dataset_io import (
     SUPPORTED_STREAMING_MODES,
+    inspect_directory_plan,
     json_safe,
     list_channel_directories,
+    load_positions_from_report,
     resolve_device,
     stitch_directory,
     stitch_tiff_folder,
@@ -110,9 +112,29 @@ def _build_parser() -> argparse.ArgumentParser:
         "--channel",
         default=None,
         help=(
-            "当输入为多通道采集根目录时，指定要拼接的通道子目录名（如 '3D PGT' / '488nm'），\n"
+            "当输入为多通道采集根目录时，指定要拼接的通道子目录名（如 '3D PGT' / '405nm'），\n"
             "或传 'all' 逐一拼接全部通道"
         ),
+    )
+    io_grp.add_argument(
+        "--reference-channel",
+        default=None,
+        help=(
+            "配合 `--channel all` 使用：指定结构最清晰的主通道（如 '405nm'）先做完整配准，\n"
+            "并将其求解出的全局坐标直接复用给其余通道，确保多色荧光逐像素严格套合"
+        ),
+    )
+    io_grp.add_argument(
+        "--positions-from",
+        default=None,
+        help="从既有 `.stitch_report.json` 读取全局视野坐标并跳过重新配准，用于单通道补拼与跨通道对齐",
+    )
+    io_grp.add_argument("--flat-field", default=None, help="可选：实测空白平场参考图路径（TIFF/PNG）")
+    io_grp.add_argument("--dark-field", default=None, help="可选：实测盖镜头暗场参考图路径（TIFF/PNG）")
+    io_grp.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="只探测目录、通道、元数据、展开体积与将选用的引擎，不执行计算且不写入任何文件",
     )
     io_grp.add_argument(
         "--output-dtype",
@@ -198,6 +220,47 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _plan_multi_channel_jobs(
+    in_dir: Path,
+    raw_output: str | None,
+    *,
+    pattern: str,
+    reference_channel: str | None,
+) -> tuple[Path, list[tuple[Path, Path]], str | None]:
+    """规划并校验 `--channel all` 的多通道执行顺序与输出路径，杜绝重名覆盖。"""
+    out_root = Path(raw_output) if raw_output else (in_dir / "ImageStitcher_output")
+    if out_root.suffix.lower() in {".tif", ".tiff", ".png", ".jpg", ".jpeg"}:
+        raise ValueError("--channel all 模式会输出多个通道文件，请将输出路径设为目录而非单个文件名")
+    channel_dirs = list_channel_directories(in_dir, pattern=pattern, exclude_dirs=[out_root])
+    if not channel_dirs:
+        raise FileNotFoundError(f"在 {in_dir} 下未发现包含图块的通道子目录")
+
+    ref_channel_resolved: str | None = None
+    if reference_channel:
+        ref_target = reference_channel.strip().lower()
+        matched = [d for d in channel_dirs if d.name.lower() == ref_target]
+        if not matched:
+            avail = [d.name for d in channel_dirs]
+            raise ValueError(f"未找到参考通道 {reference_channel!r}，可用通道：{avail}")
+        ref_dir = matched[0]
+        ref_channel_resolved = ref_dir.name
+        channel_dirs = [ref_dir] + [d for d in channel_dirs if d != ref_dir]
+
+    planned_jobs: list[tuple[Path, Path]] = []
+    seen_targets: dict[str, str] = {}
+    for ch_dir in channel_dirs:
+        ch_out = out_root / f"{_sanitize_channel_filename(ch_dir.name)}_stitched.tif"
+        norm_key = os.path.normcase(str(ch_out.resolve()))
+        if norm_key in seen_targets:
+            raise ValueError(
+                f"通道 {seen_targets[norm_key]!r} 与 {ch_dir.name!r} 映射到同一输出文件 {ch_out.name}，"
+                "请先调整通道目录名或分别单独指定输出文件。"
+            )
+        seen_targets[norm_key] = ch_dir.name
+        planned_jobs.append((ch_dir, ch_out))
+    return out_root, planned_jobs, ref_channel_resolved
+
+
 def main(argv: list[str] | None = None) -> int:
     """ImageStitcher 统一命令行主入口。"""
     parser = _build_parser()
@@ -236,8 +299,59 @@ def main(argv: list[str] | None = None) -> int:
         print("=" * 64)
         return 0
 
+    if args.reference_channel and (not args.channel or args.channel.lower() != "all"):
+        parser.error("--reference-channel 需与 `--channel all` 搭配使用；单通道复用坐标请使用 --positions-from")
+    if args.reference_channel and args.positions_from:
+        parser.error("不能同时指定 --reference-channel 和 --positions-from")
+
     grid_shape = (args.rows, args.cols) if (args.rows > 0 and args.cols > 0) else None
     progress_cb = None if args.quiet else (lambda msg: print(f"[ImageStitcher] {msg}", flush=True))
+
+    if args.dry_run:
+        in_dir = Path(args.input_path)
+        if args.channel and args.channel.lower() == "all":
+            _, planned_jobs, ref_channel_resolved = _plan_multi_channel_jobs(
+                in_dir,
+                raw_output,
+                pattern=args.pattern,
+                reference_channel=args.reference_channel,
+            )
+            ch_names = [d.name for d, _ in planned_jobs]
+            ref_hint = f"（参考主通道：{ref_channel_resolved!r}）" if ref_channel_resolved else ""
+            print(f"[ImageStitcher] 预检发现 {len(planned_jobs)} 个通道：{ch_names}{ref_hint}", flush=True)
+            for ch_dir, ch_out in planned_jobs:
+                plan = inspect_directory_plan(
+                    in_dir,
+                    ch_out,
+                    pattern=args.pattern,
+                    channel=ch_dir.name,
+                    grid_shape=grid_shape,
+                    overlap=args.overlap,
+                    modality=args.modality,
+                    border_crop_px=args.border_crop,
+                    streaming=args.streaming,
+                    ram_budget_gb=args.ram_budget_gb,
+                    device=resolved_dev,
+                )
+                print(plan["summary_text"], flush=True)
+            return 0
+        plan = inspect_directory_plan(
+            in_dir,
+            raw_output,
+            pattern=args.pattern,
+            channel=args.channel,
+            grid_shape=grid_shape,
+            overlap=args.overlap,
+            modality=args.modality,
+            border_crop_px=args.border_crop,
+            streaming=args.streaming,
+            ram_budget_gb=args.ram_budget_gb,
+            device=resolved_dev,
+        )
+        print(plan["summary_text"], flush=True)
+        return 0
+
+    external_positions = load_positions_from_report(args.positions_from) if args.positions_from else None
 
     common_kwargs = {
         "pattern": args.pattern,
@@ -249,6 +363,8 @@ def main(argv: list[str] | None = None) -> int:
         "vignetting_mode": args.vignetting,
         "photometry_mode": args.photometry,
         "blend_mode": args.blend,
+        "flat_field": args.flat_field,
+        "dark_field": args.dark_field,
         "align_z": not args.no_align_z,
         "max_shift_px": args.max_shift,
         "max_shift_z": args.max_shift_z,
@@ -268,35 +384,41 @@ def main(argv: list[str] | None = None) -> int:
     # 多通道批处理：--channel all 自动遍历根目录下全部可拼接通道子目录
     if args.channel and args.channel.lower() == "all":
         in_dir = Path(args.input_path)
-        out_root = Path(raw_output) if raw_output else (in_dir / "ImageStitcher_output")
-        if out_root.suffix.lower() in {".tif", ".tiff", ".png", ".jpg", ".jpeg"}:
-            raise ValueError("--channel all 模式会输出多个通道文件，请将输出路径设为目录而非单个文件名")
-        channel_dirs = list_channel_directories(in_dir, pattern=args.pattern, exclude_dirs=[out_root])
-        if not channel_dirs:
-            raise FileNotFoundError(f"在 {in_dir} 下未发现包含图块的通道子目录")
-
-        # 批处理启动前统一规划并校验所有输出路径，杜绝同名/大小写冲突互相覆盖
-        planned_jobs: list[tuple[Path, Path]] = []
-        seen_targets: dict[str, str] = {}
-        for ch_dir in channel_dirs:
-            ch_out = out_root / f"{_sanitize_channel_filename(ch_dir.name)}_stitched.tif"
-            norm_key = os.path.normcase(str(ch_out.resolve()))
-            if norm_key in seen_targets:
-                raise ValueError(
-                    f"通道 {seen_targets[norm_key]!r} 与 {ch_dir.name!r} 映射到同一输出文件 {ch_out.name}，"
-                    "请先调整通道目录名或分别单独指定输出文件。"
-                )
-            seen_targets[norm_key] = ch_dir.name
-            planned_jobs.append((ch_dir, ch_out))
-
+        out_root, planned_jobs, ref_channel_resolved = _plan_multi_channel_jobs(
+            in_dir,
+            raw_output,
+            pattern=args.pattern,
+            reference_channel=args.reference_channel,
+        )
         out_root.mkdir(parents=True, exist_ok=True)
         ch_names = [d.name for d, _ in planned_jobs]
-        print(f"[ImageStitcher] 检测到 {len(planned_jobs)} 个通道：{ch_names}，开始逐一拼接...", flush=True)
-        for ch_dir, ch_out in planned_jobs:
-            res = stitch_directory(in_dir, ch_out, channel=ch_dir.name, **common_kwargs)
+        if ref_channel_resolved is not None:
+            print(
+                f"[ImageStitcher] 检测到 {len(planned_jobs)} 个通道：{ch_names}"
+                f"（以 {ref_channel_resolved!r} 为坐标参考主通道）...",
+                flush=True,
+            )
+        else:
+            print(f"[ImageStitcher] 检测到 {len(planned_jobs)} 个通道：{ch_names}，开始逐一拼接...", flush=True)
+
+        shared_positions: np.ndarray | None = external_positions
+        for idx_job, (ch_dir, ch_out) in enumerate(planned_jobs):
+            job_kwargs = dict(common_kwargs)
+            if ref_channel_resolved is not None and idx_job > 0 and shared_positions is not None:
+                job_kwargs["positions"] = shared_positions
+                job_kwargs["register"] = False
+            elif external_positions is not None:
+                job_kwargs["positions"] = external_positions
+                job_kwargs["register"] = False
+            res = stitch_directory(in_dir, ch_out, channel=ch_dir.name, **job_kwargs)
             print(res["summary_text"], flush=True)
+            if ref_channel_resolved is not None and idx_job == 0:
+                shared_positions = np.asarray(res["diagnostics"]["positions"], dtype=np.float64)
         return 0
 
+    if external_positions is not None:
+        common_kwargs["positions"] = external_positions
+        common_kwargs["register"] = False
     res = stitch_directory(args.input_path, raw_output, channel=args.channel, **common_kwargs)
     print(res["summary_text"], flush=True)
     return 0
