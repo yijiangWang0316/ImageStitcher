@@ -104,6 +104,24 @@ def get_modality_policy(modality: str) -> ModalityPolicy:
     return MODALITY_POLICIES[modality]
 
 
+def should_enforce_nonnegative_poisson(
+    resolved_modality: str,
+    *,
+    explicit_modality: str = MODALITY_AUTO,
+    mod_stats: dict[str, Any] | None = None,
+) -> bool:
+    """统一 RAM 与流式引擎的泊松非负物理约束决策。
+
+    - 显式声明的成像模态优先于自动检测置信度（显式荧光始终执行物理零下界，显式相位/明场不截断）；
+    - 仅在自动模态推断（`explicit_modality == "auto"`）且置信度为 `low` 时保守关闭非负截断。
+    """
+    if resolved_modality != MODALITY_FLUORESCENCE:
+        return False
+    if explicit_modality != MODALITY_AUTO:
+        return True
+    return (mod_stats or {}).get("confidence") != "low"
+
+
 def resolve_blend_mode(
     blend_mode: str,
     modality: str,

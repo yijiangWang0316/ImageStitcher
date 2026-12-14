@@ -197,12 +197,40 @@ def _is_output_artifact_name(path: Path) -> bool:
     return any(h in stem_low for h in _OUTPUT_NAME_HINTS)
 
 
+def _path_matches_any(candidate: Path, excluded_files: Sequence[Path]) -> bool:
+    """判断候选文件是否与排除列表中的任一文件指向同一路径（覆盖大小写、规范化路径与硬链接）。"""
+    if not excluded_files:
+        return False
+    cand_norms = {os.path.normcase(os.path.abspath(str(candidate)))}
+    try:
+        cand_norms.add(os.path.normcase(str(candidate.resolve())))
+    except OSError:
+        pass
+    for ex in excluded_files:
+        ex_norms = {os.path.normcase(os.path.abspath(str(ex)))}
+        try:
+            ex_norms.add(os.path.normcase(str(ex.resolve())))
+        except OSError:
+            pass
+        if cand_norms & ex_norms:
+            return True
+        if candidate.exists() and ex.exists():
+            try:
+                if os.path.samefile(candidate, ex):
+                    return True
+            except OSError:
+                pass
+    return False
+
+
 def _list_matching_files(
     directory: Path,
     *,
     pattern: str = "auto",
+    exclude_files: Sequence[str | Path] | None = None,
 ) -> list[Path]:
-    """扫描单个目录下的候选图块文件，按自然数字排序并自动剔除历史拼接产物。"""
+    """扫描单个目录下的候选图块文件，按自然数字排序并自动剔除历史拼接产物与显式校准帧。"""
+    excluded = [Path(f) for f in (exclude_files or ())]
 
     def _collect_by_suffixes(suffixes: tuple[str, ...]) -> list[Path]:
         seen: set[Path] = set()
@@ -211,6 +239,8 @@ def _list_matching_files(
             if not entry.is_file() or entry.name.startswith("."):
                 continue
             if entry.suffix.lower() not in suffixes:
+                continue
+            if _path_matches_any(entry, excluded):
                 continue
             rp = entry.resolve()
             if rp in seen:
@@ -230,6 +260,8 @@ def _list_matching_files(
         candidates = []
         for entry in directory.glob(pattern):
             if not entry.is_file() or entry.name.startswith("."):
+                continue
+            if _path_matches_any(entry, excluded):
                 continue
             rp = entry.resolve()
             if rp in seen:
@@ -304,6 +336,7 @@ def list_channel_directories(
     *,
     pattern: str = "auto",
     exclude_dirs: Sequence[str | Path] | None = None,
+    exclude_files: Sequence[str | Path] | None = None,
 ) -> list[Path]:
     """列出多通道采集根目录下所有包含至少 2 个原始视野文件的通道子目录（自动跳过输出目录并穿透单层包装目录）。"""
     in_path = Path(input_dir)
@@ -323,7 +356,7 @@ def list_channel_directories(
         rp = sub.resolve()
         if rp in excluded or rp in seen:
             continue
-        if len(_list_matching_files(sub, pattern=pattern)) >= 2:
+        if len(_list_matching_files(sub, pattern=pattern, exclude_files=exclude_files)) >= 2:
             seen.add(rp)
             ordered_dirs.append(sub)
 
@@ -338,10 +371,42 @@ def list_channel_directories(
             continue
         if _looks_like_output_directory(sub, pattern=pattern):
             continue
-        if len(_list_matching_files(sub, pattern=pattern)) >= 2:
+        if len(_list_matching_files(sub, pattern=pattern, exclude_files=exclude_files)) >= 2:
             seen.add(rp)
             ordered_dirs.append(sub)
     return ordered_dirs
+
+
+def list_incomplete_channel_directories(
+    input_dir: str | Path,
+    *,
+    pattern: str = "auto",
+    exclude_dirs: Sequence[str | Path] | None = None,
+    exclude_files: Sequence[str | Path] | None = None,
+) -> list[tuple[Path, int]]:
+    """探测多通道根目录下仅包含 1 个原片文件的残缺通道子目录（防止多通道坐标复用时静默跳过缺片通道）。"""
+    in_path = Path(input_dir)
+    if not in_path.is_dir():
+        return []
+    in_path = _unwrap_single_wrapper_dir(in_path, pattern=pattern, exclude_dirs=exclude_dirs)
+    excluded = {Path(d).resolve() for d in (exclude_dirs or ())}
+    incomplete: list[tuple[Path, int]] = []
+    for sub in sorted(in_path.iterdir(), key=natural_sort_key):
+        if not sub.is_dir():
+            continue
+        rp = sub.resolve()
+        if rp in excluded:
+            continue
+        low = sub.name.lower()
+        if any(low.startswith(pref) for pref in _IGNORED_SUBDIR_PREFIXES) or low in {"metadata", "logs", "qc"}:
+            continue
+        if _looks_like_output_directory(sub, pattern=pattern):
+            continue
+        files = _list_matching_files(sub, pattern=pattern, exclude_files=exclude_files)
+        raw_files = [p for p in files if not _is_output_artifact_name(p)]
+        if len(raw_files) == 1:
+            incomplete.append((sub, 1))
+    return incomplete
 
 
 def discover_tile_files(
@@ -350,6 +415,7 @@ def discover_tile_files(
     pattern: str = "auto",
     channel: str | None = None,
     exclude_dirs: Sequence[str | Path] | None = None,
+    exclude_files: Sequence[str | Path] | None = None,
 ) -> tuple[Path, list[Path], StitchContext]:
     """定位输入目录中的视野文件列表与可选 `stitch_context.json`。
 
@@ -379,26 +445,31 @@ def discover_tile_files(
                 break
         if target is None:
             avail = [
-                d.name for d in list_channel_directories(unwrapped, pattern=pattern, exclude_dirs=exclude_dirs)
+                d.name
+                for d in list_channel_directories(
+                    unwrapped, pattern=pattern, exclude_dirs=exclude_dirs, exclude_files=exclude_files
+                )
             ]
             raise FileNotFoundError(
                 f"在 {unwrapped} 下未找到通道子目录 {channel!r}；检测到的可用通道：{avail}"
             )
-        files = _list_matching_files(target, pattern=pattern)
+        files = _list_matching_files(target, pattern=pattern, exclude_files=exclude_files)
         if len(files) < 2:
             raise FileNotFoundError(f"通道目录 {target} 下至少需要 2 个视野文件，实际找到 {len(files)} 个")
         return target, files, load_stitch_context(target)
 
     search_root = _unwrap_single_wrapper_dir(in_path, pattern=pattern, exclude_dirs=exclude_dirs)
 
-    files = _list_matching_files(search_root, pattern=pattern)
+    files = _list_matching_files(search_root, pattern=pattern, exclude_files=exclude_files)
     if len(files) >= 2:
         return search_root, files, load_stitch_context(search_root)
 
-    channel_dirs = list_channel_directories(search_root, pattern=pattern, exclude_dirs=exclude_dirs)
+    channel_dirs = list_channel_directories(
+        search_root, pattern=pattern, exclude_dirs=exclude_dirs, exclude_files=exclude_files
+    )
     if len(channel_dirs) == 1:
         sub = channel_dirs[0]
-        sub_files = _list_matching_files(sub, pattern=pattern)
+        sub_files = _list_matching_files(sub, pattern=pattern, exclude_files=exclude_files)
         return sub, sub_files, load_stitch_context(sub)
     if len(channel_dirs) > 1:
         names = [d.name for d in channel_dirs]
@@ -723,8 +794,59 @@ def format_stitch_summary(summary: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+_MAX_VALID_COORD_SPAN = 1_000_000.0
+
+
+def _validate_positions_array(
+    raw_pos: Any,
+    *,
+    expected_count: int | None = None,
+    source_label: str = "positions",
+) -> np.ndarray:
+    """严格校验全局视野坐标（拒绝布尔/字符串、非有限值、全重复坐标及极端超大画布坐标）。"""
+    if isinstance(raw_pos, np.ndarray):
+        if raw_pos.dtype == np.bool_ or raw_pos.dtype.kind not in ("i", "u", "f"):
+            raise ValueError(f"{source_label} 必须为实数数值矩阵，当前 dtype={raw_pos.dtype}")
+        pos = np.asarray(raw_pos, dtype=np.float64)
+    else:
+        if not isinstance(raw_pos, (list, tuple)) or len(raw_pos) == 0:
+            raise ValueError(f"{source_label} 必须为非空二维实数列表")
+        rows_checked: list[list[float]] = []
+        row_width: int | None = None
+        for r_idx, row in enumerate(raw_pos):
+            if not isinstance(row, (list, tuple)):
+                raise ValueError(f"{source_label}[{r_idx}] 不是合法坐标行")
+            if row_width is None:
+                row_width = len(row)
+            elif len(row) != row_width:
+                raise ValueError(f"{source_label}[{r_idx}] 列数不一致（预期 {row_width}，实际 {len(row)}）")
+            parsed_row: list[float] = []
+            for val in row:
+                if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, float, np.integer, np.floating)):
+                    raise ValueError(f"{source_label}[{r_idx}] 包含非数值元素：{val!r}")
+                parsed_row.append(float(val))
+            rows_checked.append(parsed_row)
+        pos = np.asarray(rows_checked, dtype=np.float64)
+
+    if pos.ndim != 2 or pos.shape[0] < 1 or pos.shape[1] not in (2, 3):
+        raise ValueError(f"{source_label} 形状必须为 (N, 2) 或 (N, 3)，当前为 {pos.shape}")
+    if expected_count is not None and pos.shape[0] != expected_count:
+        raise ValueError(f"{source_label} 视野数量为 {pos.shape[0]}，与当前目录实际视野数 {expected_count} 不一致")
+    if not np.all(np.isfinite(pos)):
+        raise ValueError(f"{source_label} 包含 NaN 或 Inf")
+    if float(np.max(np.abs(pos))) > _MAX_VALID_COORD_SPAN:
+        raise ValueError(f"{source_label} 坐标幅值超出安全画布范围（>{_MAX_VALID_COORD_SPAN:g} px）")
+    xy = pos[:, 1:3] if pos.shape[1] == 3 else pos
+    span_xy = np.ptp(xy, axis=0)
+    if float(np.max(span_xy)) > _MAX_VALID_COORD_SPAN:
+        raise ValueError(f"{source_label} 横向坐标跨度过大：{span_xy.tolist()}")
+    if pos.shape[0] >= 2 and float(np.max(span_xy)) < 1e-6:
+        raise ValueError(f"{source_label} 中全部 {pos.shape[0]} 个视野坐标完全重合，疑似损坏的坐标文件")
+    return pos
+
+
 def load_positions_from_report(report_path: str | Path) -> np.ndarray:
-    """从既有 `.stitch_report.json` 诊断报告中加载已求解的全局视野坐标 `(N, 2)` 或 `(N, 3)`。"""
+    """从既有 `.stitch_report.json` 诊断报告中加载并严格校验全局视野坐标 `(N, 2)` 或 `(N, 3)`。"""
     p = Path(report_path)
     if not p.is_file():
         raise FileNotFoundError(f"找不到坐标参考报告文件：{p}")
@@ -735,30 +857,47 @@ def load_positions_from_report(report_path: str | Path) -> np.ndarray:
         raw_pos = data.get("positions")
     if raw_pos is None:
         raise ValueError(f"报告文件 {p.name} 中未找到 diagnostics.positions 字段")
-    pos = np.asarray(raw_pos, dtype=np.float64)
-    if pos.ndim != 2 or pos.shape[0] < 1 or pos.shape[1] not in (2, 3) or not np.all(np.isfinite(pos)):
-        raise ValueError(f"报告文件 {p.name} 中的 positions 形状或数值非法：{pos.shape}")
-    return pos
+    return _validate_positions_array(raw_pos, source_label=f"报告文件 {p.name} 中的 positions")
 
 
 def _load_calibration_frame(
-    ref: str | Path | np.ndarray | None,
+    ref: str | Path | np.ndarray | float | int | None,
     raw_hw: tuple[int, int],
     border_crop_px: int,
 ) -> np.ndarray | None:
-    """加载平场/暗场参考帧（支持文件路径或数组），并与原片预裁边尺寸严格对齐。"""
+    """加载平场/暗场参考帧（支持文件路径、2D/3D 数组或实数标量），并与原片预裁边尺寸严格对齐。"""
     if ref is None:
         return None
-    arr = _read_tile_array(Path(ref)) if isinstance(ref, (str, Path)) else np.asarray(ref)
+    c = int(border_crop_px)
+    expected_hw = (raw_hw[0] - 2 * c, raw_hw[1] - 2 * c)
+    if isinstance(ref, (bool, np.bool_)):
+        raise ValueError("平场/暗场参考帧不能为布尔值")
+    if isinstance(ref, (int, float, np.integer, np.floating)):
+        val = float(ref)
+        if not np.isfinite(val):
+            raise ValueError("平场/暗场标量参考值包含 NaN 或 Inf")
+        return np.full(expected_hw, val, dtype=np.float32)
+    if isinstance(ref, (str, Path)):
+        ref_path = Path(ref)
+        if not ref_path.is_file():
+            raise FileNotFoundError(f"找不到平场/暗场参考帧文件：{ref_path}")
+        arr = _read_tile_array(ref_path)
+    else:
+        arr = np.asarray(ref)
+        if arr.dtype == np.bool_:
+            raise ValueError("平场/暗场参考帧不能为布尔数组")
+        if arr.ndim == 0:
+            val = float(arr.item())
+            if not np.isfinite(val):
+                raise ValueError("平场/暗场标量参考值包含 NaN 或 Inf")
+            return np.full(expected_hw, val, dtype=np.float32)
     arr_f = np.asarray(arr, dtype=np.float32)
     if arr_f.ndim == 3:
         arr_f = arr_f.mean(axis=0, dtype=np.float32)
     if arr_f.ndim != 2:
-        raise ValueError(f"平场/暗场参考帧必须为 2D 或 3D 灰度图像，当前形状为 {arr_f.shape}")
+        raise ValueError(f"平场/暗场参考帧必须为 2D/3D 灰度图像或标量，当前形状为 {arr_f.shape}")
     if not np.all(np.isfinite(arr_f)):
         raise ValueError("平场/暗场参考帧包含 NaN 或 Inf，请先清理异常像素后再传入")
-    c = int(border_crop_px)
-    expected_hw = (raw_hw[0] - 2 * c, raw_hw[1] - 2 * c)
     if c > 0 and arr_f.shape == raw_hw:
         arr_f = np.ascontiguousarray(arr_f[c:-c, c:-c])
     if arr_f.shape != expected_hw:
@@ -769,160 +908,44 @@ def _load_calibration_frame(
     return arr_f
 
 
-def inspect_directory_plan(
-    input_dir: str | Path,
-    output_tif: str | Path | None = None,
-    *,
-    pattern: str = "auto",
-    channel: str | None = None,
-    grid_shape: tuple[int, int] | None = None,
-    overlap: float | None = None,
-    modality: str = "auto",
-    border_crop_px: int | None = None,
-    streaming: str = "auto",
-    ram_budget_gb: float = 1.5,
-    device: str = "auto",
-) -> dict[str, Any]:
-    """只读探测目录结构、元数据与执行计划（不写入任何文件，适合大体积拼接前 `--dry-run` 预检）。"""
-    in_path = Path(input_dir)
-    resolved_dev = resolve_device(device)
-    tile_dir, tile_files, ctx = discover_tile_files(in_path, pattern=pattern, channel=channel)
-    out_path = Path(output_tif) if output_tif is not None else _default_output_path(in_path, tile_dir)
-
-    if grid_shape is not None:
-        resolved_grid = grid_shape
-        grid_source = "explicit"
-    elif ctx.grid_shape is not None:
-        if ctx.grid_shape[0] * ctx.grid_shape[1] != len(tile_files):
-            raise ValueError(
-                f"元数据声明网格 {ctx.grid_shape[0]}×{ctx.grid_shape[1]} 与实际文件数 {len(tile_files)} 不符"
-            )
-        resolved_grid = ctx.grid_shape
-        grid_source = "context"
-    else:
-        resolved_grid = infer_grid_shape(len(tile_files))
-        grid_source = "inferred"
-
-    resolved_crop = int(border_crop_px) if border_crop_px is not None else int(ctx.border_crop_px or 0)
-    resolved_overlap = (
-        float(overlap) if overlap is not None else float(ctx.overlap if ctx.overlap is not None else 0.15)
-    )
-    effective_modality = modality
-    if effective_modality == "auto":
-        effective_modality = infer_modality_from_context(ctx, tile_dir) or "auto"
-
-    all_tiff = all(p.suffix.lower() in TIFF_SUFFIXES for p in tile_files)
-    stack_info = inspect_tiff_stack(tile_files) if all_tiff else None
-    if stack_info is not None and stack_info.is_3d and out_path.suffix.lower() not in TIFF_SUFFIXES:
-        raise ValueError(f"三维拼接结果必须保存为 .tif / .tiff 文件，当前目标后缀为 {out_path.suffix!r}")
-    if stack_info is not None:
-        tile_shape = (
-            [stack_info.z_dim, stack_info.raw_h, stack_info.raw_w]
-            if stack_info.is_3d
-            else [stack_info.raw_h, stack_info.raw_w]
-        )
-        dtype_str = str(stack_info.orig_dtype)
-        est_gb = stack_info.estimated_float32_bytes / (1024**3)
-        is_3d = stack_info.is_3d
-    else:
-        first = _read_tile_array(tile_files[0])
-        tile_shape = [int(d) for d in first.shape]
-        dtype_str = str(first.dtype)
-        est_gb = (len(tile_files) * first.size * 4) / (1024**3)
-        is_3d = first.ndim == 3
-
-    ram_budget_bytes = int(max(float(ram_budget_gb), 0.1) * (1024**3))
-    if streaming == "always":
-        if not all_tiff or stack_info is None or not stack_info.is_3d:
-            raise ValueError("streaming='always' 仅适用于三维 (Z, Y, X) TIFF 图块目录")
-        use_streaming = True
-    else:
-        use_streaming = (
-            streaming == "auto"
-            and stack_info is not None
-            and stack_info.is_3d
-            and stack_info.estimated_float32_bytes > ram_budget_bytes
-        )
-    engine = "streaming_3d" if use_streaming else "in_ram"
-    shape_str = "×".join(str(x) for x in tile_shape)
-    grid_line = (
-        f"计划网格   : {resolved_grid[0]}×{resolved_grid[1]} ({grid_source}) | "
-        f"重叠 {resolved_overlap * 100.0:.1f}% | 裁边 {resolved_crop} px"
-    )
-    lines = [
-        "=" * 68,
-        "ImageStitcher 预检计划（--dry-run，未写入任何文件）",
-        "-" * 68,
-        f"输入目录   : {tile_dir}（{len(tile_files)} 个视野，单片 {shape_str} {dtype_str}）",
-        f"元数据文件 : {ctx.context_path if ctx.context_path is not None else '无（自动推断 / 命令行参数）'}",
-        grid_line,
-        f"模态与引擎 : 模态 {effective_modality} | 展开体积 ~{est_gb:.2f} GB | 引擎 {engine} | 设备 {resolved_dev}",
-        f"计划输出   : {out_path}",
-        "=" * 68,
-    ]
-    return {
-        "input_dir": str(tile_dir),
-        "num_tiles": len(tile_files),
-        "tile_shape": tile_shape,
-        "dtype": dtype_str,
-        "is_3d": is_3d,
-        "estimated_gb": round(est_gb, 3),
-        "grid_shape": list(resolved_grid),
-        "grid_source": grid_source,
-        "overlap": resolved_overlap,
-        "border_crop_px": resolved_crop,
-        "modality": effective_modality,
-        "engine": engine,
-        "device": resolved_dev,
-        "output_tif": str(out_path),
-        "context_file": str(ctx.context_path) if ctx.context_path is not None else None,
-        "summary_text": "\n".join(lines),
-    }
-
-
-def stitch_directory(
+def _build_directory_execution_plan(
     input_dir: str | Path,
     output_tif: str | Path | None = None,
     *,
     pattern: str = "auto",
     channel: str | None = None,
     positions: np.ndarray | Sequence[Sequence[float]] | None = None,
+    positions_source: str | Path | None = None,
     grid_shape: tuple[int, int] | None = None,
     overlap: float | None = None,
-    scan_order: str = "auto",
     modality: str = "auto",
     border_crop_px: int | None = None,
-    vignetting_mode: str = "auto",
-    photometry_mode: str = "auto",
-    blend_mode: str = "auto",
-    flat_field: str | Path | np.ndarray | None = None,
-    dark_field: str | Path | np.ndarray | None = None,
-    register: bool = True,
-    align_z: bool = True,
-    max_shift_px: float | None = None,
-    max_shift_z: int = 6,
-    crop_to_valid: bool = True,
-    output_dtype: str | None = None,
-    ri_to_uint16: bool = False,
+    flat_field: str | Path | np.ndarray | float | int | None = None,
+    dark_field: str | Path | np.ndarray | float | int | None = None,
     z_step_um: float | None = None,
     streaming: str = "auto",
     ram_budget_gb: float = 1.5,
-    max_reg_slices: int = 11,
     device: str = "auto",
     save_report_json: bool = True,
     save_preview: bool = True,
-    progress_callback: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """统一目录级 2D/3D 多模态拼接入口（自动识别元数据与数据规模，无缝切换内存 / 磁盘流式引擎）。"""
+    """构建并全量校验目录拼接执行计划（`--dry-run` 预检与 `stitch_directory` 严格共享此路径）。"""
     if streaming not in SUPPORTED_STREAMING_MODES:
         raise ValueError(f"不支持的流式开关 streaming={streaming!r}，可选：{SUPPORTED_STREAMING_MODES}")
 
-    t_all0 = time.perf_counter()
     in_path = Path(input_dir)
     resolved_dev = resolve_device(device)
 
-    # 先按原始目录内容完整发现输入原片，严禁因 output_tif 恰好指向原片而静默剔除原片
-    tile_dir, tile_files, ctx = discover_tile_files(in_path, pattern=pattern, channel=channel)
+    # 先识别显式校准文件，在图块发现阶段将其自动排除（防校准帧混入原片），同时保留于保护列表防覆盖
+    cal_file_paths: list[Path] = []
+    if isinstance(flat_field, (str, Path)):
+        cal_file_paths.append(Path(flat_field))
+    if isinstance(dark_field, (str, Path)):
+        cal_file_paths.append(Path(dark_field))
+
+    tile_dir, tile_files, ctx = discover_tile_files(
+        in_path, pattern=pattern, channel=channel, exclude_files=cal_file_paths
+    )
     out_path = Path(output_tif) if output_tif is not None else _default_output_path(in_path, tile_dir)
 
     planned_outputs = [out_path]
@@ -932,18 +955,34 @@ def stitch_directory(
         planned_outputs.append(preview_file)
     if save_report_json:
         planned_outputs.append(report_file)
-    protected_inputs = list(tile_files)
-    if isinstance(flat_field, (str, Path)):
-        protected_inputs.append(Path(flat_field))
-    if isinstance(dark_field, (str, Path)):
-        protected_inputs.append(Path(dark_field))
+
+    protected_inputs: list[Path] = list(tile_files) + list(cal_file_paths)
+    if positions_source is not None:
+        protected_inputs.append(Path(positions_source))
     _check_output_conflicts_with_inputs(protected_inputs, planned_outputs)
 
-    # 合并可选元数据默认值（显式参数优先；若元数据声明的网格块数与实际文件数不符则显式报错，绝不静默改几何）
-    resolved_grid = grid_shape
+    resolved_positions: np.ndarray | None = None
     if positions is not None:
+        resolved_positions = _validate_positions_array(
+            positions, expected_count=len(tile_files), source_label="positions"
+        )
+    elif positions_source is not None:
+        loaded_pos = load_positions_from_report(positions_source)
+        resolved_positions = _validate_positions_array(
+            loaded_pos, expected_count=len(tile_files), source_label=f"报告 {Path(positions_source).name}"
+        )
+
+    resolved_grid = grid_shape
+    if resolved_positions is not None:
         grid_source = "positions"
     elif resolved_grid is not None:
+        r_g, c_g = int(resolved_grid[0]), int(resolved_grid[1])
+        if r_g <= 0 or c_g <= 0 or r_g * c_g != len(tile_files):
+            raise ValueError(
+                f"显式指定的网格 {r_g}×{c_g}（需要 {r_g * c_g} 个视野）与目录 {tile_dir} "
+                f"中实际视野数 {len(tile_files)} 不匹配"
+            )
+        resolved_grid = (r_g, c_g)
         grid_source = "explicit"
     elif ctx.grid_shape is not None:
         expected_n = ctx.grid_shape[0] * ctx.grid_shape[1]
@@ -970,36 +1009,258 @@ def stitch_directory(
     else:
         resolved_overlap = 0.15
         overlap_source = "default_0.15"
+    if not np.isfinite(resolved_overlap) or not (0.0 <= resolved_overlap < 0.9):
+        raise ValueError(f"重叠比例 overlap 必须位于 [0.0, 0.9) 内，当前为 {resolved_overlap}")
+
     resolved_z_step = float(z_step_um) if z_step_um is not None else ctx.z_step_um
     effective_modality = modality
     if effective_modality == "auto":
-        ctx_mod = infer_modality_from_context(ctx, tile_dir)
-        if ctx_mod is not None:
-            effective_modality = ctx_mod
+        effective_modality = infer_modality_from_context(ctx, tile_dir) or "auto"
 
-    # 检查输入文件类型与估算体积，自动决定内存高速路径还是低内存 3D 磁盘流式路径
     all_tiff = all(p.suffix.lower() in TIFF_SUFFIXES for p in tile_files)
-    use_streaming = False
     stack_info = inspect_tiff_stack(tile_files) if all_tiff else None
-    ram_budget_bytes = int(max(float(ram_budget_gb), 0.1) * (1024**3))
-
     if stack_info is not None and stack_info.is_3d and out_path.suffix.lower() not in TIFF_SUFFIXES:
         raise ValueError(f"三维拼接结果必须保存为 .tif / .tiff 文件，当前目标后缀为 {out_path.suffix!r}")
 
+    if stack_info is not None:
+        raw_hw = (int(stack_info.raw_h), int(stack_info.raw_w))
+        tile_shape = (
+            [stack_info.z_dim, stack_info.raw_h, stack_info.raw_w]
+            if stack_info.is_3d
+            else [stack_info.raw_h, stack_info.raw_w]
+        )
+        dtype_str = str(stack_info.orig_dtype)
+        est_gb = stack_info.estimated_float32_bytes / (1024**3)
+        is_3d = stack_info.is_3d
+    else:
+        first = _read_tile_array(tile_files[0])
+        raw_hw = (int(first.shape[-2]), int(first.shape[-1]))
+        tile_shape = [int(d) for d in first.shape]
+        dtype_str = str(first.dtype)
+        est_gb = (len(tile_files) * first.size * 4) / (1024**3)
+        is_3d = first.ndim == 3
+
+    if resolved_crop < 0 or 2 * resolved_crop >= min(raw_hw[0], raw_hw[1]) - 16:
+        raise ValueError(f"裁边宽度 border_crop_px={resolved_crop} 超出单视野尺寸 {raw_hw} 合法范围")
+
+    ff_arr = _load_calibration_frame(flat_field, raw_hw, resolved_crop)
+    df_arr = _load_calibration_frame(dark_field, raw_hw, resolved_crop)
+
+    ram_budget_bytes = int(max(float(ram_budget_gb), 0.1) * (1024**3))
     if streaming == "always":
         if not all_tiff or stack_info is None or not stack_info.is_3d:
             raise ValueError("streaming='always' 仅适用于三维 (Z, Y, X) TIFF 图块目录")
         use_streaming = True
-    elif streaming == "auto" and stack_info is not None and stack_info.is_3d:
-        use_streaming = stack_info.estimated_float32_bytes > ram_budget_bytes
+    else:
+        use_streaming = (
+            streaming == "auto"
+            and stack_info is not None
+            and stack_info.is_3d
+            and stack_info.estimated_float32_bytes > ram_budget_bytes
+        )
+    engine = "streaming_3d" if use_streaming else "in_ram"
+    shape_str = "×".join(str(x) for x in tile_shape)
+    grid_desc = f"{resolved_grid[0]}×{resolved_grid[1]}" if resolved_grid is not None else "外部坐标"
+    grid_line = (
+        f"计划网格   : {grid_desc} ({grid_source}) | "
+        f"重叠 {resolved_overlap * 100.0:.1f}% | 裁边 {resolved_crop} px"
+    )
+    lines = [
+        "=" * 68,
+        "ImageStitcher 预检计划（--dry-run，未写入任何文件）",
+        "-" * 68,
+        f"输入目录   : {tile_dir}（{len(tile_files)} 个视野，单片 {shape_str} {dtype_str}）",
+        f"元数据文件 : {ctx.context_path if ctx.context_path is not None else '无（自动推断 / 命令行参数）'}",
+        grid_line,
+        f"模态与引擎 : 模态 {effective_modality} | 展开体积 ~{est_gb:.2f} GB | 引擎 {engine} | 设备 {resolved_dev}",
+        f"计划输出   : {out_path}",
+        "=" * 68,
+    ]
+    return {
+        "tile_dir": tile_dir,
+        "tile_files": tile_files,
+        "ctx": ctx,
+        "out_path": out_path,
+        "preview_file": preview_file,
+        "report_file": report_file,
+        "planned_outputs": planned_outputs,
+        "protected_inputs": protected_inputs,
+        "resolved_positions": resolved_positions,
+        "resolved_grid": resolved_grid,
+        "grid_source": grid_source,
+        "resolved_overlap": resolved_overlap,
+        "overlap_source": overlap_source,
+        "resolved_crop": resolved_crop,
+        "resolved_z_step": resolved_z_step,
+        "effective_modality": effective_modality,
+        "all_tiff": all_tiff,
+        "stack_info": stack_info,
+        "raw_hw": raw_hw,
+        "eff_hw": (raw_hw[0] - 2 * resolved_crop, raw_hw[1] - 2 * resolved_crop),
+        "ff_arr": ff_arr,
+        "df_arr": df_arr,
+        "use_streaming": use_streaming,
+        "input_dir": str(tile_dir),
+        "num_tiles": len(tile_files),
+        "tile_shape": tile_shape,
+        "dtype": dtype_str,
+        "is_3d": is_3d,
+        "estimated_gb": round(est_gb, 3),
+        "grid_shape": list(resolved_grid) if resolved_grid is not None else None,
+        "overlap": resolved_overlap,
+        "border_crop_px": resolved_crop,
+        "modality": effective_modality,
+        "engine": engine,
+        "device": resolved_dev,
+        "output_tif": str(out_path),
+        "context_file": str(ctx.context_path) if ctx.context_path is not None else None,
+        "summary_text": "\n".join(lines),
+    }
+
+
+def inspect_directory_plan(
+    input_dir: str | Path,
+    output_tif: str | Path | None = None,
+    *,
+    pattern: str = "auto",
+    channel: str | None = None,
+    positions: np.ndarray | Sequence[Sequence[float]] | None = None,
+    positions_source: str | Path | None = None,
+    grid_shape: tuple[int, int] | None = None,
+    overlap: float | None = None,
+    modality: str = "auto",
+    border_crop_px: int | None = None,
+    flat_field: str | Path | np.ndarray | float | int | None = None,
+    dark_field: str | Path | np.ndarray | float | int | None = None,
+    streaming: str = "auto",
+    ram_budget_gb: float = 1.5,
+    device: str = "auto",
+    save_report_json: bool = True,
+    save_preview: bool = True,
+) -> dict[str, Any]:
+    """只读探测目录结构、元数据与执行计划（不写入任何文件，与真实执行共享完整校验）。"""
+    plan = _build_directory_execution_plan(
+        input_dir,
+        output_tif,
+        pattern=pattern,
+        channel=channel,
+        positions=positions,
+        positions_source=positions_source,
+        grid_shape=grid_shape,
+        overlap=overlap,
+        modality=modality,
+        border_crop_px=border_crop_px,
+        flat_field=flat_field,
+        dark_field=dark_field,
+        streaming=streaming,
+        ram_budget_gb=ram_budget_gb,
+        device=device,
+        save_report_json=save_report_json,
+        save_preview=save_preview,
+    )
+    return {
+        k: plan[k]
+        for k in (
+            "input_dir",
+            "num_tiles",
+            "tile_shape",
+            "dtype",
+            "is_3d",
+            "estimated_gb",
+            "grid_shape",
+            "grid_source",
+            "overlap",
+            "border_crop_px",
+            "modality",
+            "engine",
+            "device",
+            "output_tif",
+            "context_file",
+            "summary_text",
+        )
+    }
+
+
+def stitch_directory(
+    input_dir: str | Path,
+    output_tif: str | Path | None = None,
+    *,
+    pattern: str = "auto",
+    channel: str | None = None,
+    positions: np.ndarray | Sequence[Sequence[float]] | None = None,
+    positions_source: str | Path | None = None,
+    grid_shape: tuple[int, int] | None = None,
+    overlap: float | None = None,
+    scan_order: str = "auto",
+    modality: str = "auto",
+    border_crop_px: int | None = None,
+    vignetting_mode: str = "auto",
+    photometry_mode: str = "auto",
+    blend_mode: str = "auto",
+    flat_field: str | Path | np.ndarray | float | int | None = None,
+    dark_field: str | Path | np.ndarray | float | int | None = None,
+    register: bool = True,
+    align_z: bool = True,
+    max_shift_px: float | None = None,
+    max_shift_z: int = 6,
+    crop_to_valid: bool = True,
+    output_dtype: str | None = None,
+    ri_to_uint16: bool = False,
+    z_step_um: float | None = None,
+    streaming: str = "auto",
+    ram_budget_gb: float = 1.5,
+    max_reg_slices: int = 11,
+    device: str = "auto",
+    save_report_json: bool = True,
+    save_preview: bool = True,
+    progress_callback: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """统一目录级 2D/3D 多模态拼接入口（自动识别元数据与数据规模，无缝切换内存 / 磁盘流式引擎）。"""
+    t_all0 = time.perf_counter()
+    plan = _build_directory_execution_plan(
+        input_dir,
+        output_tif,
+        pattern=pattern,
+        channel=channel,
+        positions=positions,
+        positions_source=positions_source,
+        grid_shape=grid_shape,
+        overlap=overlap,
+        modality=modality,
+        border_crop_px=border_crop_px,
+        flat_field=flat_field,
+        dark_field=dark_field,
+        z_step_um=z_step_um,
+        streaming=streaming,
+        ram_budget_gb=ram_budget_gb,
+        device=device,
+        save_report_json=save_report_json,
+        save_preview=save_preview,
+    )
+    resolved_dev = plan["device"]
+    tile_dir = plan["tile_dir"]
+    tile_files = plan["tile_files"]
+    ctx = plan["ctx"]
+    out_path = plan["out_path"]
+    preview_file = plan["preview_file"]
+    report_file = plan["report_file"]
+    resolved_positions = plan["resolved_positions"]
+    resolved_grid = plan["resolved_grid"]
+    grid_source = plan["grid_source"]
+    resolved_crop = plan["resolved_crop"]
+    resolved_overlap = plan["resolved_overlap"]
+    overlap_source = plan["overlap_source"]
+    resolved_z_step = plan["resolved_z_step"]
+    effective_modality = plan["effective_modality"]
+    stack_info = plan["stack_info"]
+    use_streaming = plan["use_streaming"]
+    ff_arr = plan["ff_arr"]
+    df_arr = plan["df_arr"]
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     if use_streaming:
         assert stack_info is not None
-        raw_hw_s = (stack_info.raw_h, stack_info.raw_w)
-        ff_arr = _load_calibration_frame(flat_field, raw_hw_s, resolved_crop)
-        df_arr = _load_calibration_frame(dark_field, raw_hw_s, resolved_crop)
         if progress_callback is not None:
             gb = stack_info.estimated_float32_bytes / (1024**3)
             progress_callback(
@@ -1011,7 +1272,7 @@ def stitch_directory(
         res = run_streaming_3d_stitching(
             tile_files,
             out_path,
-            positions=positions,
+            positions=resolved_positions,
             grid_shape=resolved_grid,
             overlap=resolved_overlap,
             scan_order=scan_order,
@@ -1050,13 +1311,11 @@ def stitch_directory(
         raw_hw = (int(tiles[0].shape[-2]), int(tiles[0].shape[-1]))
         orig_tile_dtype = np.asarray(tiles[0]).dtype
         resolved_max_shift = _resolve_in_ram_max_shift(max_shift_px, raw_hw, resolved_crop, resolved_overlap)
-        ff_arr = _load_calibration_frame(flat_field, raw_hw, resolved_crop)
-        df_arr = _load_calibration_frame(dark_field, raw_hw, resolved_crop)
 
         t1 = time.perf_counter()
         res = stitch_tiles(
             tiles,
-            positions=positions,
+            positions=resolved_positions,
             grid_shape=resolved_grid,
             overlap=resolved_overlap,
             scan_order=scan_order,

@@ -105,16 +105,16 @@ python inference.py --mode remove-seams "D:\data\old_mosaic.png" -o "D:\out\heal
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `input_path` | 必填 | 图块目录 / 多通道根目录（`stitch`），或单张图像路径（`remove-seams`） |
-| `-o` / `--output` | `<输入>/ImageStitcher_output/` | 输出文件路径（单通道）或输出目录（`--channel all`）；拒绝覆盖任意原始输入原片 |
+| `-o` / `--output` | `<输入>/ImageStitcher_output/` | 输出文件路径（单通道 / 单图去缝）或输出目录（`--channel all`）；硬拒绝覆盖原始输入原片、平场/暗场参考帧及 `--positions-from` 坐标报告 |
 | `--channel` | `None` | 指定单个通道子目录名，或 `all` 批量拼接全部通道 |
-| `--reference-channel` | `None` | 搭配 `--channel all` 使用：先配准该主通道并将坐标复用给其余通道 |
-| `--positions-from` | `None` | 从既有 `.stitch_report.json` 读取 `diagnostics.positions` 并跳过配准 |
+| `--reference-channel` | `None` | 搭配 `--channel all` 使用：先配准该主通道并将坐标复用给其余通道（批前校验各通道视野数、序号与有效横向尺寸严格一致） |
+| `--positions-from` | `None` | 从既有 `.stitch_report.json` 读取并严格校验 `diagnostics.positions` 后跳过配准 |
 | `--pattern` | `auto` | 文件名通配符（`auto` 优先 TIFF，否则 PNG/JPG/BMP） |
-| `--flat-field` / `--dark-field` | `None` | 实测平场 / 暗场参考图路径（TIFF / PNG） |
+| `--flat-field` / `--dark-field` | `None` | 实测平场 / 暗场参考图路径（TIFF / PNG；若与原片同目录会自动排除出视野列表并纳入防覆盖保护） |
 | `--output-dtype` | 同原片 | 显式指定输出位深：`uint8` / `uint16` / `float32`（统一饱和转换无回绕） |
 | `--ri-uint16` | 关闭 | 对有效定量折射率浮点数据执行 `(RI - 1.0) * 65535` 线性编码 |
 | `--z-step-um` | 元数据或空 | 写入 ImageJ 3D TIFF 文件头的轴向物理层间距（微米） |
-| `--dry-run` | 关闭 | 只探测并打印执行计划，不执行计算且不写入任何文件 |
+| `--dry-run` | 关闭 | 兼容 `stitch` 与 `remove-seams`：执行与真实运行一致的完整预检并打印计划，零计算、零文件写入 |
 | `--no-preview` / `--no-report` | 关闭 | 跳过 `_preview.png` 快速预览或 `.stitch_report.json` 报告输出 |
 
 ### 几何、模态与物理算法参数
@@ -122,7 +122,7 @@ python inference.py --mode remove-seams "D:\data\old_mosaic.png" -o "D:\out\heal
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `--rows` / `--cols` | `0`（自动） | 扫描网格行列数；无元数据时非方网格建议显式提供 |
-| `--overlap` | 元数据或 `0.15` | 标称重叠率 `0~0.85`（支持合法 `0.0` 零重叠；注意 `useRepeatRate=0.7` 对应 `overlap=0.3`） |
+| `--overlap` | 元数据或 `0.15` | 标称重叠率，合法区间 `[0, 0.9)`，常规推荐 `0~0.85`（支持合法 `0.0` 零重叠；注意 `useRepeatRate=0.7` 对应 `overlap=0.3`） |
 | `--scan-order` | `auto` | `auto` / `raster` / `snake` / `spiral` / `spiral_ccw` / `spiral_cw` |
 | `--modality` | `auto` | `auto` / `fluorescence` / `quantitative_phase` / `brightfield` |
 | `--border-crop` | 元数据或 `0` | 拼接前单视野四边裁边像素数（例如 96 / 144 / 192） |
@@ -141,6 +141,7 @@ python inference.py --mode remove-seams "D:\data\old_mosaic.png" -o "D:\out\heal
 | `--streaming` | `auto` | `auto`（超过内存预算切流式）/ `always` / `never` |
 | `--ram-budget-gb` | `1.5` | `auto` 模式下触发低内存磁盘流式 3D 的展开体积阈值（GB） |
 | `--max-reg-slices` | `11` | 流式 3D 自适应在焦配准块的最大层数 |
+| `--shading-strength` | `1.0` | `remove-seams` 模式下的共享周期暗角逆补偿强度（`0.0` 关闭暗角补偿，`1.0` 标准补偿） |
 | `--quiet` | 关闭 | 静默进度日志，仅打印最终中文汇总 |
 
 ---
@@ -228,6 +229,6 @@ stitched = res["outputs"]["image"]
 4. **载物台机械漂移极大导致部分边未锁住**：
    - 适当增大 `--max-shift`（如 `96` 或 `128`，不超过重叠带宽度 70%）。
 5. **超大单 IFD 压缩 TIFF 读取慢或内存吃紧**：
-   - 建议将原始输入保存为支持逐页随机读取的标准多 IFD TIFF；流式引擎内置 `2 GiB` 压缩解包 LRU 上限以防 OOM。
+   - 建议将原始输入保存为支持逐页随机读取的标准多 IFD TIFF；流式引擎在标定与融合全流程共享单一 `2 GiB` 有界压缩整卷缓存（单卷超 `2 GiB` 时不常驻内存，逐层按需解码以守住内存上限，但 I/O 耗时将显著增加）。
 6. **无独立显卡或 GPU 被其他软件占用**：
-   - 传 `--device cpu` 即可无缝切换，数值与 CUDA 版本严格一致。
+   - 传 `--device cpu` 即可无缝切换；CPU 与 CUDA 在归一化/定量折射率标尺下最大绝对差保持在浮点容限内（典型 `<= 1e-5`，12-bit 原始计数下 `< 0.01 counts`）。

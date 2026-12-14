@@ -967,3 +967,96 @@ def test_cli_reference_channel_positions_from_calibration_and_dry_run(tmp_path: 
         stitch_directory(root, tmp_path / "bad_cal.tif", channel="640nm", flat_field=bad_flat, device="cpu")
     with pytest.raises(ValueError, match="原始输入图块文件重合"):
         stitch_directory(root, flat_ref, channel="640nm", flat_field=flat_ref, border_crop_px=crop, device="cpu")
+
+
+def test_phase22_p0_guards_unified_dry_run_multichannel_and_calibration_exclusion(tmp_path: Path) -> None:
+    """Phase 2.2: P0 remove-seams/report overwrite guards, unified dry-run validation,
+    calibration auto-exclusion, multi-channel correspondence checks, and strict report validation."""
+    from image_stitcher import load_positions_from_report
+    from image_stitcher.cli import main as cli_main
+
+    # 1. P0-01: remove-seams --dry-run must never write files and must refuse overwriting raw input
+    raw_img = tmp_path / "raw_mosaic.tif"
+    tifffile.imwrite(str(raw_img), np.random.default_rng(7).integers(10, 220, (128, 128), dtype=np.uint8))
+    raw_bytes = raw_img.read_bytes()
+    with pytest.raises(ValueError, match="原始输入图块文件重合"):
+        cli_main([str(raw_img), "--mode", "remove-seams", "--dry-run", "-o", str(raw_img), "--device", "cpu"])
+    assert raw_img.read_bytes() == raw_bytes
+    dry_png = tmp_path / "healed_dry.png"
+    assert cli_main([str(raw_img), "--mode", "remove-seams", "--dry-run", "-o", str(dry_png), "--device", "cpu"]) == 0
+    assert not dry_png.exists()
+
+    # 2. P0-02 & P1-05 & P1-06: positions-from overwrite guard, bad crop/overlap dry-run, calibration auto-exclusion
+    tdir = tmp_path / "tiles"
+    tdir.mkdir()
+    tile = np.random.default_rng(9).integers(100, 400, (96, 96), dtype=np.uint16)
+    for k in range(2):
+        tifffile.imwrite(str(tdir / f"tile_{k}.tif"), tile)
+    # Place flat/dark calibration files INSIDE tiles/ -> must be excluded from tile discovery!
+    flat_in = tdir / "flat.tif"
+    dark_in = tdir / "dark.tif"
+    tifffile.imwrite(str(flat_in), np.ones((96, 96), dtype=np.float32))
+    tifffile.imwrite(str(dark_in), np.full((96, 96), 20.0, dtype=np.float32))
+
+    rep = tmp_path / "a.stitch_report.json"
+    rep.write_text('{"positions": [[0, 0], [0, 72]], "keep_sentinel": 1}', encoding="utf-8")
+    rep_bytes = rep.read_bytes()
+
+    # Overwriting input report via -o a.tif must be rejected in BOTH --dry-run and real run
+    for extra in (["--dry-run"], []):
+        with pytest.raises(ValueError, match="原始输入图块文件重合"):
+            cli_main([str(tdir), "--positions-from", str(rep), "-o", str(tmp_path / "a.tif"),
+                      "--flat-field", str(flat_in), "--dark-field", str(dark_in), "--device", "cpu", *extra])
+    assert rep.read_bytes() == rep_bytes
+
+    # Calibration frames inside tiles/ auto-excluded -> exactly 2 tiles stitched cleanly!
+    out_ok = tmp_path / "ok.tif"
+    rc = cli_main([str(tdir), "-o", str(out_ok), "--rows", "1", "--cols", "2", "--overlap", "0.25",
+                   "--flat-field", str(flat_in), "--dark-field", str(dark_in), "--device", "cpu", "--quiet"])
+    assert rc == 0 and out_ok.is_file()
+
+    # Unified --dry-run validation: rejects bad crop, negative crop, bad overlap with crop, mismatched grid
+    with pytest.raises(ValueError, match="裁边宽度"):
+        cli_main([str(tdir), "--flat-field", str(flat_in), "--dark-field", str(dark_in),
+                  "--border-crop", "48", "--dry-run", "--device", "cpu"])
+    with pytest.raises(ValueError, match="裁边宽度"):
+        cli_main([str(tdir), "--flat-field", str(flat_in), "--dark-field", str(dark_in),
+                  "--border-crop", "-2", "--dry-run", "--device", "cpu"])
+    with pytest.raises(ValueError, match="重叠比例"):
+        cli_main([str(tdir), "--flat-field", str(flat_in), "--dark-field", str(dark_in),
+                  "--border-crop", "8", "--overlap", "1.1", "--dry-run", "--device", "cpu"])
+    with pytest.raises(ValueError, match="不匹配"):
+        cli_main([str(tdir), "--flat-field", str(flat_in), "--dark-field", str(dark_in),
+                  "--rows", "2", "--cols", "2", "--dry-run", "--device", "cpu"])
+
+    # 3. P2-04: Strict load_positions_from_report guards
+    for bad_name, payload in [
+        ("bool.json", '{"positions": [[true, false], [false, true]]}'),
+        ("str.json", '{"positions": [["0", "0"], ["0", "72"]]}'),
+        ("dup.json", '{"positions": [[10, 10], [10, 10]]}'),
+        ("huge.json", '{"positions": [[0, 0], [0, 1e23]]}'),
+    ]:
+        bp = tmp_path / bad_name
+        bp.write_text(payload, encoding="utf-8")
+        with pytest.raises(ValueError):
+            load_positions_from_report(bp)
+
+    # 4. P1-04: Multi-channel pre-flight catches count / 1-tile / size / numbering mismatch BEFORE writing
+    def _check_mc_reject(name: str, ch1_files: list[tuple[str, tuple[int, int]]]) -> None:
+        mroot = tmp_path / name
+        (mroot / "405nm").mkdir(parents=True)
+        (mroot / "640nm").mkdir(parents=True)
+        for idx in range(2):
+            tifffile.imwrite(str(mroot / "405nm" / f"tile_{idx}.tif"), tile)
+        for fname, hw in ch1_files:
+            tifffile.imwrite(str(mroot / "640nm" / fname), np.full(hw, 200, dtype=np.uint16))
+        out_mc = tmp_path / f"out_{name}"
+        with pytest.raises(ValueError):
+            cli_main([str(mroot), "--channel", "all", "--reference-channel", "405nm",
+                      "-o", str(out_mc), "--device", "cpu", "--quiet"])
+        assert not out_mc.exists()
+
+    _check_mc_reject("mc_count", [("tile_0.tif", (96, 96)), ("tile_1.tif", (96, 96)), ("tile_2.tif", (96, 96))])
+    _check_mc_reject("mc_single", [("tile_0.tif", (96, 96))])
+    _check_mc_reject("mc_size", [("tile_0.tif", (96, 98)), ("tile_1.tif", (96, 98))])
+    _check_mc_reject("mc_shifted_idx", [("tile_1.tif", (96, 96)), ("tile_2.tif", (96, 96))])

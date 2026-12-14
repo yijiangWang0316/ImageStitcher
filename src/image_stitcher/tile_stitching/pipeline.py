@@ -48,6 +48,7 @@ from .modality import (
     get_modality_policy,
     resolve_blend_mode,
     resolve_uncertain_modality,
+    should_enforce_nonnegative_poisson,
 )
 from .periodic_dewrap import (
     PeriodicRieszDewrapPlan,
@@ -143,12 +144,15 @@ def run_tile_stitching(
 
         # 若启用了边界预裁切且未显式传入步距，仍以原始视野物理尺寸换算载物台步进距离
         eff_step_hw = step_hw
-        if eff_step_hw is None and crop > 0:
+        if eff_step_hw is None:
             if isinstance(overlap, (tuple, list)):
                 ov_y, ov_x = float(overlap[0]), float(overlap[1])
             else:
                 ov_y = ov_x = float(overlap)
-            eff_step_hw = (raw_h * (1.0 - ov_y), raw_w * (1.0 - ov_x))
+            if not (np.isfinite(ov_y) and np.isfinite(ov_x) and 0.0 <= ov_y < 0.9 and 0.0 <= ov_x < 0.9):
+                raise ValueError(f"重叠比例 overlap 必须位于 [0, 0.9) 内，当前为 {overlap}")
+            if crop > 0:
+                eff_step_hw = (raw_h * (1.0 - ov_y), raw_w * (1.0 - ov_x))
 
         if scan_order == "auto" and resolved_grid[0] >= 2 and resolved_grid[1] >= 2:
             resolved_scan_order, nominal_xy, auto_info = resolve_auto_scan_order(
@@ -332,7 +336,7 @@ def run_tile_stitching(
                 modality=resolved_modality,
                 normalization=shading_normalization,
                 bounds=shading_bounds,
-                include_linear_tilt=not is_sparse_bg,
+                include_linear_tilt=False,
                 tile_indices=obs_idx,
                 dark_is_calibrated=(dark_field is not None),
             )
@@ -462,7 +466,9 @@ def run_tile_stitching(
         n_tiles=n_tiles,
         is_sparse_bg=is_sparse_bg,
     )
-    enforce_nonneg = bool(resolved_modality == MODALITY_FLUORESCENCE and mod_stats.get("confidence") != "low")
+    enforce_nonneg = should_enforce_nonnegative_poisson(
+        resolved_modality, explicit_modality=modality, mod_stats=mod_stats
+    )
     canvas_float, weight_map = assemble_tiles_stitch(
         equalized_tiles,
         pos_for_stage45,
@@ -488,16 +494,18 @@ def run_tile_stitching(
         else:
             canvas_float = np.where(covered, canvas_float + pedestal_scalar, canvas_float)
 
-    # 按模态策略决定未覆盖边角的默认填充（定量折射率与明场填中位数避免黑边悬崖，荧光填 0）
+    # 按模态策略决定未覆盖边角的默认填充（定量折射率与明场逐层填中位数，保持 RAM 与流式引擎严格一致）
     use_median_fill = (fill_mode == "median") or (
         fill_mode == "auto" and modality_policy.default_fill_mode == "median"
     )
     if use_median_fill and not bool(covered.all()):
-        sample_plane = canvas_float[canvas_float.shape[0] // 2] if canvas_float.ndim == 3 else canvas_float
-        bg_fill = float(np.median(sample_plane[covered])) if bool(covered.any()) else 0.0
+        has_cov = bool(covered.any())
         if canvas_float.ndim == 3:
-            canvas_float = np.where(covered[None, :, :], canvas_float, bg_fill)
+            for z_idx in range(canvas_float.shape[0]):
+                bg_fill = float(np.median(canvas_float[z_idx][covered])) if has_cov else 0.0
+                canvas_float[z_idx] = np.where(covered, canvas_float[z_idx], bg_fill)
         else:
+            bg_fill = float(np.median(canvas_float[covered])) if has_cov else 0.0
             canvas_float = np.where(covered, canvas_float, bg_fill)
 
     valid_bbox = (0, canvas_float.shape[-2], 0, canvas_float.shape[-1])

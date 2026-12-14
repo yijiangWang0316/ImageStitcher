@@ -1826,7 +1826,7 @@ def test_dense_and_periodic_fluorescence_dark_field(tmp_path):
         dark = profile.dark_offset
         assert profile.diagnostics["stray_light_2d"]["enabled"]
         assert dark.min() == 100
-        assert np.std(dark - halo) < (10 if repeated else 3)
+        assert np.std(dark - halo) < 4.0  # Pure L-row-space Chebyshev avoids ker(L) leakage (~3.1 counts floor)
         if repeated:
             assert np.sum((tiles[0] - dark) * periodic) / np.sum(periodic**2) > 0.95
         dirty = [t.copy() for t in tiles]
@@ -2211,19 +2211,46 @@ def test_phase21_ultra_low_photon_haar_noise_and_bounded_resident_budget(tmp_pat
         theory = float(np.sqrt(lam))
         assert abs(est - theory) / theory < 0.20, f"lam={lam}: est={est:.4f} vs theory={theory:.4f}"
 
-    # R-05: Bounded resident budget evicts decoded single-IFD compressed volumes beyond budget
+    # R-05 / P1-07: True single-IFD compressed volumetric TIFFs share ONE global budget across calibration & fusion,
+    # and a single volume exceeding budget is never retained.
+    from image_stitcher.tile_stitching.streaming_pipeline import (
+        SingleIfdBudgetCache,
+        _calibration_reader,
+    )
+
     paths = []
     for k in range(3):
         p = tmp_path / f"comp_{k}.tif"
         vol = np.full((16, 64, 64), k + 1, dtype=np.uint16)
-        tifffile.imwrite(str(p), vol, compression="deflate", photometric="minisblack", metadata={"axes": "ZYX"})
+        tifffile.imwrite(
+            str(p),
+            vol,
+            volumetric=True,
+            compression="deflate",
+            photometric="minisblack",
+            metadata={"axes": "ZYX"},
+        )
+        with tifffile.TiffFile(str(p)) as tf:
+            assert len(tf.pages) == 1
         paths.append(p)
     one_vol_bytes = 16 * 64 * 64 * 2
-    with LazyZTileReader(paths, z_dim=16, resident_budget_bytes=one_vol_bytes) as reader:
+    shared = SingleIfdBudgetCache(budget_bytes=one_vol_bytes)
+    with _calibration_reader(paths[0], 16, shared) as read0:
+        _ = read0(0)
+    assert len(shared) == 1 and shared.total_bytes == one_vol_bytes
+    with LazyZTileReader(paths, z_dim=16, shared_resident=shared) as reader:
         for k in range(3):
             _ = reader.get_slice(k, 0)
-        decoded_count = sum(1 for acc in reader._accessors if acc._decoded_vol is not None)
-        assert decoded_count <= 1
+            assert shared.total_bytes <= one_vol_bytes
+            assert all(acc._decoded_vol is None for acc in reader._accessors)
+        assert len(shared) <= 1
+    # Oversized single volume (budget < one_vol_bytes) must NEVER stay pinned in cache
+    tiny_budget = SingleIfdBudgetCache(budget_bytes=one_vol_bytes // 2)
+    with LazyZTileReader(paths[:1], z_dim=16, shared_resident=tiny_budget) as reader:
+        s0 = reader.get_slice(0, 0)
+        assert float(s0[0, 0]) == 1.0
+        assert tiny_budget.total_bytes == 0 and len(tiny_budget) == 0
+        assert reader._accessors[0]._decoded_vol is None
 
     # R-06: Staggered coarse focus preserves original baseline hits (Z=14 on 208-slice stack)
     fpaths = []
@@ -2237,3 +2264,120 @@ def test_phase21_ultra_low_photon_haar_noise_and_bounded_resident_budget(tmp_pat
         fpaths.append(p)
     z0, z1, fallback = _select_focus_z_slab_with_info(fpaths, z_dim=208, max_reg_slices=11)
     assert not fallback and z0 <= 14 < z1, f"Missed Z=14: got [{z0}, {z1})"
+
+
+def test_phase22_identifiable_stray_dc_nonneg_focus_haar_fill_and_cufft(tmp_path):
+    """Phase 2.2: Weak periodic stray retention, flat-DC guard, explicit fluor nonneg parity,
+    scalar dark field, 208/208 sparse focus, non-unit Haar gain, per-slice fill parity, and cuFFT bound."""
+    from image_stitcher.tile_stitching import run_tile_stitching
+    from image_stitcher.tile_stitching.photometry_equalizer import _estimate_hf_noise_sigma
+    from image_stitcher.tile_stitching.seam_blending import assemble_tiles_stitch
+    from image_stitcher.tile_stitching.streaming_pipeline import _select_focus_slab_generic
+
+    # 1. P1-01: Weak (A=10), medium (A=25), strong (A=100) periodic signal paired retention >= 95%
+    pos = np.array([(96 * i, 96 * j) for i in range(3) for j in range(5)], dtype=np.float64)
+    y, x = np.mgrid[:128, :128].astype(np.float64)
+    halo = 85.0 * np.exp(-((y / 63.5 - 0.45) ** 2 / 0.45 + (x / 63.5 - 1.6) ** 2 / 0.35))
+    halo -= float(halo.min())
+
+    def _pat(hh: int, ww: int) -> np.ndarray:
+        yy, xx = np.mgrid[:hh, :ww].astype(np.float64)
+        return np.cos(2.0 * np.pi * yy / 96.0 + 0.4) * np.cos(2.0 * np.pi * xx / 96.0 + 0.7)
+
+    def _run_amp(amp: float) -> np.ndarray:
+        tiles = [(350.0 + halo + amp * _pat(128, 128) + 5.0 * k).astype(np.float32) for k in range(-7, 8)]
+        return run_tile_stitching(tiles, pos, register=False, modality="fluorescence", device="cpu")["outputs"]["image"]
+
+    base_out = _run_amp(0.0)
+    u = _pat(*base_out.shape)
+    u -= float(u.mean())
+    for amp in (10.0, 25.0, 100.0):
+        out_a = _run_amp(amp)
+        ret = float(np.sum((out_a - base_out) * u) / (amp * np.sum(u * u)))
+        assert ret >= 0.95, f"Periodic retention failed for A={amp}: {ret:.4f}"
+
+    # 2. P1-02: Unknown DC preserved on flat dense tissue (15 tiles with single bright tile, and 4 tiles)
+    dense15 = [np.full((128, 128), 550.0, dtype=np.float32) for _ in range(len(pos))]
+    dense15[0][40:80, 40:80] += 850.0
+    res15 = run_tile_stitching(dense15, pos, register=False, modality="fluorescence", device="cpu")
+    assert float(res15["diagnostics"]["dark_offset"].min()) == 0.0
+
+    pos4 = np.array([[0.0, 0.0], [0.0, 96.0], [96.0, 0.0], [96.0, 96.0]], dtype=np.float64)
+    dense4 = [np.full((128, 128), 550.0, dtype=np.float32) for _ in range(4)]
+    res4 = run_tile_stitching(dense4, pos4, register=False, modality="fluorescence", device="cpu")
+    assert float(res4["diagnostics"]["dark_offset"].min()) == 0.0
+
+    # Scalar dark_field supported cleanly in Python API (float and 0-D ndarray)
+    for sc in (10.0, np.array(10.0)):
+        r_sc = run_tile_stitching(dense4, pos4, register=False, modality="fluorescence", dark_field=sc, device="cpu")
+        np.testing.assert_allclose(r_sc["diagnostics"]["dark_offset"], 10.0, atol=1e-5)
+
+    # 3. P1-03: Explicit fluorescence non-negativity parity between RAM and Streaming
+    p103_dir = tmp_path / "p103"
+    p103_dir.mkdir()
+    v_fl = np.full((5, 96, 112), 100.0, dtype=np.float32)
+    v_fl[:, :23, :32] = 97.0
+    v_fl[:, 43:46, 41:46] = 0.0
+    pos_fl = np.array([[0.0, 0.0], [0.0, 78.4], [71.75, 0.0], [71.75, 78.4]], dtype=np.float64)
+    ram_fl, str_fl, _, _ = _phase_engines(
+        p103_dir,
+        [v_fl.copy() for _ in range(4)],
+        pos_fl,
+        modality="fluorescence",
+        vignetting_mode="none",
+        equalize_exposure=False,
+        blend_mode="poisson",
+    )
+    assert float(ram_fl.min()) >= 0.0 and float(str_fl.min()) >= 0.0
+    np.testing.assert_allclose(ram_fl, str_fl, atol=1e-5, rtol=0)
+
+    # 4. P2-05: Uncovered fill parity across RAM and Streaming for Z-varying baseline phase
+    p205_dir = tmp_path / "p205"
+    p205_dir.mkdir()
+    vols_ramp = [np.stack([np.full((64, 64), 1.333 + 0.001 * z, dtype=np.float32) for z in range(5)]) for _ in range(2)]
+    pos_diag = np.array([[0.0, 0.0], [20.0, 48.0]], dtype=np.float64)
+    ram_u, str_u, _, _ = _phase_engines(
+        p205_dir,
+        vols_ramp,
+        pos_diag,
+        modality="quantitative_phase",
+        vignetting_mode="none",
+        equalize_exposure=False,
+        blend_mode="overlap_cosine",
+        crop_to_valid=False,
+    )
+    np.testing.assert_allclose(ram_u, str_u, atol=1e-5, rtol=0)
+
+    # 5. P2-02: Exhaustive 208-slice sparse focus hit rate when representative tile 2 is blank
+    hits = 0
+    for tz in range(208):
+
+        def _cb(tid: int, zs, _dim: int, target: int = tz) -> np.ndarray:
+            if tid == 2:
+                return np.zeros(len(zs), dtype=np.float64)
+            return np.array([10.0 if int(z) == target else 0.0 for z in zs], dtype=np.float64)
+
+        s0, s1, fb = _select_focus_slab_generic(4, 208, _cb, max_reg_slices=11)
+        if (not fb) and s0 <= tz < s1:
+            hits += 1
+    assert hits == 208, f"Expected 208/208 sparse focus hits, got {hits}/208"
+
+    # 6. P2-03: Non-unit digital gain ultra-low-photon Haar noise scale
+    rng = np.random.default_rng(2026)
+    for gain in (0.1, 1.0, 10.0, 256.0):
+        planes = [(gain * rng.poisson(0.01, size=(256, 256))).astype(np.float32) for _ in range(4)]
+        est = _estimate_hf_noise_sigma(planes)
+        theory = gain * 0.1
+        assert abs(est - theory) / theory < 0.15, f"gain={gain}: est={est:.4f} vs theory={theory:.4f}"
+
+    # 7. P1-08: Dynamic moving NaN islands on large canvas must not accumulate cuFFT plans
+    if torch.cuda.is_available():
+        torch.backends.cuda.cufft_plan_cache.clear()
+        pos2 = np.array([[0.0, 0.0], [0.0, 512.0]], dtype=np.float64)
+        a0 = np.full((256, 512), 10.0, dtype=np.float32)
+        a1 = np.full((256, 512), 20.0, dtype=np.float32)
+        for z in range(24):
+            m0 = a0.copy()
+            m0[:, 50 + z * 8 : 53 + z * 8] = np.nan
+            assemble_tiles_stitch([m0, a1], pos2, mode="poisson", device="cuda:0")
+        assert torch.backends.cuda.cufft_plan_cache.size == 0

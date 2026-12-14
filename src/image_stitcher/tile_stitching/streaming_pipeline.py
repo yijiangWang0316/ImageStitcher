@@ -20,7 +20,7 @@ from __future__ import annotations
 import gc
 import os
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
@@ -63,6 +63,7 @@ from .modality import (
     get_modality_policy,
     resolve_blend_mode,
     resolve_uncertain_modality,
+    should_enforce_nonnegative_poisson,
 )
 from .periodic_dewrap import (
     PeriodicRieszDewrapPlan,
@@ -313,14 +314,62 @@ class _SingleTileZAccessor:
 _DEFAULT_RESIDENT_BUDGET_BYTES = 2 * (1024**3)
 
 
+class SingleIfdBudgetCache:
+    """跨标定与流式融合全流程共享的单一有界 LRU 解码整卷预算管理器。
+
+    - 整个 `run_streaming_3d_stitching` 生命周期仅持有一份全局预算（默认 2 GiB），
+      彻底避免标定与融合各自维护独立缓存导致合计超预算；
+    - 单卷字节数超过 `budget_bytes` 时拒绝长期常驻（严格遵守 `total_bytes <= budget_bytes`）。
+    """
+
+    def __init__(self, budget_bytes: int = _DEFAULT_RESIDENT_BUDGET_BYTES) -> None:
+        self.budget_bytes = max(0, int(budget_bytes))
+        self._items: OrderedDict[Path, np.ndarray] = OrderedDict()
+        self._total_bytes = 0
+
+    @property
+    def total_bytes(self) -> int:
+        return self._total_bytes
+
+    def __contains__(self, path: object) -> bool:
+        return path in self._items
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __getitem__(self, path: Path) -> np.ndarray:
+        self._items.move_to_end(path)
+        return self._items[path]
+
+    def store(self, path: Path, vol: np.ndarray) -> bool:
+        nbytes = int(vol.nbytes)
+        if path in self._items:
+            old = self._items.pop(path)
+            self._total_bytes -= int(old.nbytes)
+        if nbytes > self.budget_bytes:
+            return False
+        while self._items and (self._total_bytes + nbytes > self.budget_bytes):
+            _, evicted = self._items.popitem(last=False)
+            self._total_bytes -= int(evicted.nbytes)
+        self._items[path] = vol
+        self._total_bytes += nbytes
+        return True
+
+    def clear(self) -> None:
+        self._items.clear()
+        self._total_bytes = 0
+
+
 def _store_resident_bounded(
-    resident: dict[Path, np.ndarray],
+    resident: SingleIfdBudgetCache | dict[Path, np.ndarray],
     path: Path,
     vol: np.ndarray,
     *,
     budget_bytes: int = _DEFAULT_RESIDENT_BUDGET_BYTES,
 ) -> bool:
-    """将单 IFD 压缩整卷写入有界 LRU 常驻缓存，防止大规模压缩体栈无限制常驻撑爆内存。"""
+    """将单 IFD 压缩整卷写入全局有界 LRU 常驻缓存，严格满足总字节数不超过预算上限。"""
+    if isinstance(resident, SingleIfdBudgetCache):
+        return resident.store(path, vol)
     nbytes = int(vol.nbytes)
     if nbytes > budget_bytes:
         return False
@@ -328,9 +377,8 @@ def _store_resident_bounded(
     if path in resident:
         resident.pop(path, None)
     while resident and (cur_bytes + nbytes > budget_bytes):
-        _, evicted = next(iter(resident.items()))
         first_key = next(iter(resident))
-        resident.pop(first_key, None)
+        evicted = resident.pop(first_key)
         cur_bytes -= int(evicted.nbytes)
     resident[path] = vol
     return True
@@ -340,11 +388,11 @@ def _store_resident_bounded(
 def _calibration_reader(
     path: Path,
     depth: int,
-    resident: dict[Path, np.ndarray],
+    resident: SingleIfdBudgetCache | dict[Path, np.ndarray],
     *,
     budget_bytes: int = _DEFAULT_RESIDENT_BUDGET_BYTES,
 ):
-    """Retain only volumes which tifffile cannot decode one Z plane at a time (within RAM budget)."""
+    """Retain only volumes which tifffile cannot decode one Z plane at a time (within global RAM budget)."""
     if path in resident:
         yield resident[path].__getitem__
         return
@@ -352,15 +400,18 @@ def _calibration_reader(
     try:
         yield acc.read_plane_raw
         if acc._decoded_vol is not None:
-            _store_resident_bounded(resident, path, acc._decoded_vol, budget_bytes=budget_bytes)
+            vol = acc._decoded_vol
+            acc._decoded_vol = None
+            _store_resident_bounded(resident, path, vol, budget_bytes=budget_bytes)
     finally:
         acc.close()
 
 
 class LazyZTileReader:
-    """带受控滑动缓存的 3D TIFF 惰性切片读取器。
+    """带受控滑动缓存与全局单 IFD 内存预算的 3D TIFF 惰性切片读取器。
 
-    - 多 IFD TIFF 逐页读取；单 IFD 无压缩 TIFF 走 OS 内存映射；压缩单 IFD TIFF 每个视野最多只解码一次；
+    - 多 IFD TIFF 逐页读取；单 IFD 无压缩 TIFF 走 OS 内存映射；
+    - 压缩单 IFD TIFF 接入全局 `SingleIfdBudgetCache`，单卷超预算绝不常驻，预算内复用不重复解码；
     - 写入缓存前始终创建独立的 float32 拷贝，绝不通过数组视图锁死整卷内存；
     - 默认保留最近 `cache_slices`（2~3）层，单遍流式扫描全栈时每个磁盘页仅读取一次。
     """
@@ -374,14 +425,19 @@ class LazyZTileReader:
         cache_slices: int = 2,
         plane_transform: Callable[[np.ndarray], np.ndarray] | None = None,
         resident_budget_bytes: int = _DEFAULT_RESIDENT_BUDGET_BYTES,
+        shared_resident: SingleIfdBudgetCache | None = None,
     ) -> None:
         self._paths = [Path(p) for p in paths]
         self._z_dim = int(z_dim)
         self._crop = int(border_crop_px)
         self._cache_slices = max(1, int(cache_slices))
         self._plane_transform = plane_transform
-        self._resident_budget_bytes = max(0, int(resident_budget_bytes))
-        self._decoded_lru: list[int] = []
+        self._owns_resident = shared_resident is None
+        self._shared_resident = (
+            shared_resident
+            if shared_resident is not None
+            else SingleIfdBudgetCache(budget_bytes=resident_budget_bytes)
+        )
         self._accessors: list[_SingleTileZAccessor] = []
         self._cache: list[dict[int, np.ndarray]] = [{} for _ in self._paths]
         try:
@@ -404,25 +460,18 @@ class LazyZTileReader:
         if z_clamped in cache:
             return cache[z_clamped]
 
-        acc = self._accessors[tile_idx]
-        had_decoded = acc._decoded_vol is not None
-        arr = acc.read_plane_raw(z_clamped)
-        if acc._decoded_vol is not None and not had_decoded:
-            # 单 IFD 压缩体栈按有界 LRU 预算控制解码整卷常驻上限，避免超大规模压缩数据无界占满 RAM
-            if tile_idx in self._decoded_lru:
-                self._decoded_lru.remove(tile_idx)
-            self._decoded_lru.append(tile_idx)
-            total_dec = sum(
-                int(self._accessors[i]._decoded_vol.nbytes)
-                for i in self._decoded_lru
-                if self._accessors[i]._decoded_vol is not None
-            )
-            while len(self._decoded_lru) > 1 and total_dec > self._resident_budget_bytes:
-                evict_idx = self._decoded_lru.pop(0)
-                ev_vol = self._accessors[evict_idx]._decoded_vol
-                if ev_vol is not None:
-                    total_dec -= int(ev_vol.nbytes)
-                    self._accessors[evict_idx]._decoded_vol = None
+        path = self._paths[tile_idx]
+        if path in self._shared_resident:
+            vol = self._shared_resident[path]
+            arr = vol[z_clamped] if vol.ndim == 3 else vol
+        else:
+            acc = self._accessors[tile_idx]
+            arr = acc.read_plane_raw(z_clamped)
+            if acc._decoded_vol is not None:
+                # 立即接管解码整卷到统一全局有界预算管理器；单卷超预算则仅取当前切片后立即释放整卷
+                vol = acc._decoded_vol
+                acc._decoded_vol = None
+                self._shared_resident.store(path, vol)
         if self._plane_transform is not None:
             # 线性裁边前预处理（如周期 FFT Riesz 边界去卷绕）：每张磁盘页仅变换一次，随后立即裁边缓存
             arr = self._plane_transform(arr)
@@ -457,6 +506,8 @@ class LazyZTileReader:
             acc.close()
         self._accessors.clear()
         self._cache.clear()
+        if self._owns_resident:
+            self._shared_resident.clear()
 
 
 def _plane_focus_score(plane: np.ndarray, border_crop_px: int, target_dim: int = 256) -> float:
@@ -513,6 +564,8 @@ def _select_focus_slab_generic(
     # 保留居中代表视野与锚点视野（t_pos==1）在原始粗网格上以保证既有命中零回归，其余视野交错偏移提升覆盖
     rep_pos = len(sample_tile_ids) // 2
     anchor_pos = 1 if len(sample_tile_ids) >= 3 and rep_pos != 1 else rep_pos
+    sampled_zs_per_tile: list[list[int]] = []
+    sampled_scores_per_tile: list[np.ndarray] = []
     curves = []
     for t_pos, tid in enumerate(sample_tile_ids):
         if t_pos in (rep_pos, anchor_pos):
@@ -522,9 +575,10 @@ def _select_focus_slab_generic(
             if shift == 0:
                 shift = 1 if t_pos < rep_pos else -1
             zs = np.clip(np.asarray(sample_zs) + shift, 0, z_dim - 1)
-        scores = read_score_batch(tid, zs.tolist(), 256)
-        if t_pos == rep_pos:
-            rep_curve = scores
+        zs_list = zs.tolist()
+        scores = read_score_batch(tid, zs_list, 256)
+        sampled_zs_per_tile.append(zs_list)
+        sampled_scores_per_tile.append(scores)
         curves.append(np.interp(np.arange(z_dim), zs, scores))
 
     def _aggregate_and_check(curves: np.ndarray) -> tuple[np.ndarray, bool]:
@@ -544,25 +598,35 @@ def _select_focus_slab_generic(
 
     full_scores, has_coarse_peak = _aggregate_and_check(np.stack(curves))
     if not has_coarse_peak:
-        # 粗抽样未发现峰（如 64 层共聚焦只有单个孤立焦层落在抽样缝隙中）：
-        # 对单个居中代表视野补扫全部未采样 Z 层，确保任意 Z=0..z_dim-1 绝不漏检，且仅增加最多 z_dim - 16 页 I/O。
-        sample_set = set(sample_zs)
-        extra = [z for z in range(int(z_dim)) if z not in sample_set]
-        if not extra:
+        # 粗抽样未发现峰（如极稀疏共聚焦仅单个孤立焦层落在抽样缝隙中，且居中代表视野恰好为空白）：
+        # 先补扫居中代表视野全部未采样 Z 层；若该视野整栈为空白，再依次补扫其余候选代表视野，命中即停。
+        candidate_order = [rep_pos] + [p for p in range(len(sample_tile_ids)) if p != rep_pos]
+        found_dense = False
+        for cand_pos in candidate_order:
+            cand_tid = sample_tile_ids[cand_pos]
+            cand_zs = sampled_zs_per_tile[cand_pos]
+            cand_scores = sampled_scores_per_tile[cand_pos]
+            cand_set = set(cand_zs)
+            extra = [z for z in range(int(z_dim)) if z not in cand_set]
+            full_cand = np.empty(int(z_dim), dtype=np.float64)
+            for z_i, val in zip(cand_zs, cand_scores, strict=True):
+                full_cand[z_i] = val
+            if extra:
+                extra_scores = read_score_batch(cand_tid, extra, 128)
+                for z_i, val in zip(extra, extra_scores, strict=True):
+                    full_cand[z_i] = val
+            agg_dense, has_dense_peak = _aggregate_and_check(full_cand[None, :])
+            if has_dense_peak:
+                full_scores = agg_dense
+                found_dense = True
+                break
+            # 若当前代表视野本身已有非零梯度结构（只是沿 Z 均匀无峰），无需再扫描其他视野浪费 I/O；
+            # 仅当当前代表视野整栈全为空白（max <= 1e-9）时，才继续探测下一个候选视野。
+            if float(np.max(full_cand)) > 1e-9:
+                break
+        if not found_dense:
             mid_start = (z_dim - win) // 2
             return mid_start, mid_start + win, True
-        rep_tid = sample_tile_ids[rep_pos]
-        extra_scores = read_score_batch(rep_tid, extra, 128)
-        full_rep = np.empty(int(z_dim), dtype=np.float64)
-        for z_i, val in zip(sample_zs, rep_curve, strict=True):
-            full_rep[z_i] = val
-        for z_i, val in zip(extra, extra_scores, strict=True):
-            full_rep[z_i] = val
-        agg_dense, has_dense_peak = _aggregate_and_check(full_rep[None, :])
-        if not has_dense_peak:
-            mid_start = (z_dim - win) // 2
-            return mid_start, mid_start + win, True
-        full_scores = agg_dense
 
     cumsum = np.concatenate([[0.0], np.cumsum(full_scores)])
     window_sums = cumsum[win:] - cumsum[:-win]
@@ -601,12 +665,12 @@ def _select_focus_z_slab_with_info(
     z_dim: int,
     border_crop_px: int = 0,
     max_reg_slices: int = 11,
-    resident: dict[Path, np.ndarray] | None = None,
+    resident: SingleIfdBudgetCache | dict[Path, np.ndarray] | None = None,
 ) -> tuple[int, int, bool]:
     """自适应定位最在焦连续 Z 块，返回 `(z_start, z_end, used_uniform_fallback)`。"""
     paths = [Path(p) for p in tile_paths]
     if resident is None:
-        resident = {}
+        resident = SingleIfdBudgetCache()
 
     def _score_disk(tid: int, zs: Sequence[int], target_dim: int) -> np.ndarray:
         with _calibration_reader(paths[tid], z_dim, resident) as read:
@@ -850,7 +914,7 @@ def run_streaming_3d_stitching(
     tile_hw = (ht, wt)
 
     # 步骤 1：自适应定位最清晰在焦 Z 块（粗扫无峰时自动加密补扫），仅将该块载入内存
-    resident: dict[Path, np.ndarray] = {}
+    resident = SingleIfdBudgetCache(budget_bytes=_DEFAULT_RESIDENT_BUDGET_BYTES)
     requested_blend_mode = blend_mode
 
     def _calibrate_focus():
@@ -903,6 +967,8 @@ def run_streaming_3d_stitching(
                 ov_y, ov_x = float(overlap[0]), float(overlap[1])
             else:
                 ov_y = ov_x = float(overlap)
+            if not (np.isfinite(ov_y) and np.isfinite(ov_x) and 0.0 <= ov_y < 0.9 and 0.0 <= ov_x < 0.9):
+                raise ValueError(f"重叠比例 overlap 必须位于 [0, 0.9) 内，当前为 {overlap}")
             eff_step_hw = step_hw if step_hw is not None else (raw_h * (1.0 - ov_y), raw_w * (1.0 - ov_x))
             resolved_max_shift = _resolve_streaming_max_shift(max_shift_px, tile_hw, eff_step_hw)
 
@@ -1070,7 +1136,13 @@ def run_streaming_3d_stitching(
     def _open_reader():
         if all(p in resident for p in paths):
             return nullcontext(None)
-        return LazyZTileReader(paths, z_dim=z_dim, border_crop_px=reader_crop, cache_slices=2)
+        return LazyZTileReader(
+            paths,
+            z_dim=z_dim,
+            border_crop_px=reader_crop,
+            cache_slices=2,
+            shared_resident=resident,
+        )
 
     def _aligned_planes(reader: LazyZTileReader | None, z: int) -> tuple[list[np.ndarray], dict]:
         raw = []
@@ -1166,7 +1238,7 @@ def run_streaming_3d_stitching(
                     modality=resolved_modality,
                     normalization=shading_normalization,
                     bounds=shading_bounds,
-                    include_linear_tilt=not is_sparse_bg,
+                    include_linear_tilt=False,
                     tile_indices=obs_idx,
                     dark_is_calibrated=(dark_field is not None),
                 )
@@ -1320,8 +1392,8 @@ def run_streaming_3d_stitching(
                         eq_z = apply_photometry(corr_z, phot_z, inplace=True)
                         phot_rms_list.append(float(phot_z.residual_rms))
 
-                    enforce_nonneg = bool(
-                        resolved_modality == MODALITY_FLUORESCENCE and mod_stats.get("confidence") != "low"
+                    enforce_nonneg = should_enforce_nonnegative_poisson(
+                        resolved_modality, explicit_modality=modality, mod_stats=mod_stats
                     )
                     canvas_f, weight_map = assemble_tiles_stitch(
                         eq_z,
@@ -1395,6 +1467,7 @@ def run_streaming_3d_stitching(
                 f"（中位重叠低频 RMS：{lf_b:.4g} -> {lf_a:.4g}）"
             )
 
+    resident.clear()
     t_stream = time.perf_counter() - t_stream0
     t_total = time.perf_counter() - t_total_0
     mean_rbncc = float(np.mean([lk.rbncc for lk in valid_links])) if valid_links else 0.0

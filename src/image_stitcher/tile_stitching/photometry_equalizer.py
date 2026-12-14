@@ -63,15 +63,15 @@ def _estimate_hf_noise_sigma(planes: list[np.ndarray]) -> float:
                 clipped = np.minimum(fin, cap)
                 sigs.append(0.5 * float(np.sqrt(np.mean(clipped**2, dtype=np.float64))))
             elif float(np.max(fin)) > 0.0:
-                # 极低光子稀疏计数（如 0.003–0.02 photons/px）下 median 与 p90 均为 0：
-                # 仅在离散非负计数图像上采用泊松零事件率估计 sigma = sqrt(-ln P(X=0))。
-                fin_sub = sub[np.isfinite(sub)]
-                if fin_sub.size >= 64 and float(np.min(fin_sub)) >= 0.0:
-                    p_zero = float(np.mean(fin_sub == 0.0))
-                    if 0.0 < p_zero < 1.0:
-                        sigs.append(float(np.sqrt(max(-np.log(p_zero), 0.0))))
-                    else:
-                        sigs.append(0.5 * float(np.sqrt(np.mean(fin.astype(np.float64) ** 2))))
+                # 极低光子稀疏计数（如 0.003–0.02 photons/px，且允许任意数字增益 g 与常值暗偏置 D）：
+                # 对 Y = D + g * Poisson(lam)，Haar HH 差分消去 D；2x2 块零差分率 P(dh==0) ≈ exp(-4*lam)，
+                # 非零 Haar 差分中位数直接估计单光子数字增益 g，进而 sigma = g * sqrt(-ln P(dh==0) / 4)。
+                p_zero_dh = float(np.mean(fin == 0.0))
+                nz = fin[fin > 0.0]
+                if 0.0 < p_zero_dh < 1.0 and nz.size > 0:
+                    gain_est = float(np.median(nz))
+                    lam_est = max(-float(np.log(p_zero_dh)) / 4.0, 0.0)
+                    sigs.append(gain_est * float(np.sqrt(lam_est)))
                 else:
                     sigs.append(0.5 * float(np.sqrt(np.mean(fin.astype(np.float64) ** 2))))
             else:

@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -723,6 +724,36 @@ def _gradient_bands(
     return low, high, _box_mean_2d_batch(high.square(), window) / count
 
 
+_ISLAND_SHAPE_HITS: OrderedDict[tuple[int, int], int] = OrderedDict()
+_ISLAND_CUDA_PROMOTED: OrderedDict[tuple[int, int], None] = OrderedDict()
+_MAX_TRACKED_ISLAND_SHAPES = 64
+_MAX_PROMOTED_ISLAND_CUDA_SHAPES = 16
+
+
+def _should_run_island_on_cuda(ih: int, iw: int) -> bool:
+    """动态多岛屿场景下的 cuFFT 计划缓存护栏。
+
+    - 面积 <= 65,536 px（256×256）直接走 CPU（毫秒级、零 cuFFT 计划）；
+    - 更大岛屿仅在该确切尺寸 `(ih, iw)` 至少重复出现 2 次（稳定多岛屿 3D 栈）且已晋升尺寸数 <= 16 时
+      才启用 CUDA，避免逐层动态微变岛屿持续累积上千个一次性 cuFFT 计划推高 WDDM 进程内存。
+    """
+    if ih * iw <= 65_536:
+        return False
+    key = (int(ih), int(iw))
+    if key in _ISLAND_CUDA_PROMOTED:
+        _ISLAND_CUDA_PROMOTED.move_to_end(key)
+        return True
+    count = _ISLAND_SHAPE_HITS.get(key, 0) + 1
+    _ISLAND_SHAPE_HITS[key] = count
+    _ISLAND_SHAPE_HITS.move_to_end(key)
+    while len(_ISLAND_SHAPE_HITS) > _MAX_TRACKED_ISLAND_SHAPES:
+        _ISLAND_SHAPE_HITS.popitem(last=False)
+    if count >= 2 and len(_ISLAND_CUDA_PROMOTED) < _MAX_PROMOTED_ISLAND_CUDA_SHAPES:
+        _ISLAND_CUDA_PROMOTED[key] = None
+        return True
+    return False
+
+
 def _poisson_components(
     tiles: list[np.ndarray],
     pos_z: np.ndarray,
@@ -775,14 +806,13 @@ def _poisson_components(
         if len(indices) == 1 and not local_pos.any() and pos_z[indices[0]] == 0:
             np.copyto(result[..., ys, xs], pieces[0][..., sy, sx], where=labels[ys, xs] == component)
             continue
-        # 小型动态岛屿（如 <= 256x256 的局部 NaN 分隔域）直接在 CPU 求解，
-        # 避免逐层尺寸微变持续创建上千个一次性 cuFFT 计划推高 WDDM 进程内存。
+        # 动态多岛屿场景下结合面积与尺寸复用率决定是否启用 CUDA，防止一次性岛屿尺寸持续累积 cuFFT 计划
         comp_options = dict(options)
         comp_dev = comp_options.get("device")
         if (
             isinstance(comp_dev, torch.device)
             and comp_dev.type == "cuda"
-            and (sy.stop - sy.start) * (sx.stop - sx.start) <= 65_536
+            and not _should_run_island_on_cuda(sy.stop - sy.start, sx.stop - sx.start)
         ):
             comp_options["device"] = torch.device("cpu")
         local, _ = _assemble_poisson_zyx(
